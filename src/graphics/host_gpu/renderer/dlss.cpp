@@ -285,16 +285,35 @@ void RenderExecutor::NoteFrameGenCamera(const PreparedBindings& stage) {
 	if (!FrameGen::CameraWanted()) {
 		return;
 	}
-	// The game's per-view constants: a perspective projection (16:9) at offset 128 of a 576-byte
-	// buffer, followed by the view matrix and the inverse projection (frameGen.h).
+	// The game's per-view constants: a perspective projection at offset 128 of a 576-byte buffer,
+	// followed by the view matrix and the inverse projection (frameGen.h). The projection's
+	// horizontal/vertical scale ratio (m[5]/m[0]) is the render aspect, which the AstroHybrid
+	// ultrawide patch sets to the display aspect: 16:9 (1.778), 21:9 (2.389) or 32:9 (3.556).
+	// Accept every aspect from square (1.0) to 32:9 and a little beyond so ultrawide displays keep
+	// the camera matrices frame generation needs; the remaining checks already pin the shape.
+	constexpr float kMinCameraAspect = 1.0f;
+	constexpr float kMaxCameraAspect = 4.0f;
 	for (const auto& source: stage.buffer_sources) {
 		if (source.address == 0 || source.size != 576) {
 			continue;
 		}
 		const auto* m = reinterpret_cast<const float*>(source.address + 128);
 		const auto zero = [](float v) { return std::fabs(v) < 1e-6f; };
-		if (!(m[0] > 0.2f && m[5] > 0.2f) || m[5] / m[0] < 1.6f || m[5] / m[0] > 1.9f || !zero(m[1]) ||
-		    !zero(m[4]) || !zero(m[15]) || std::fabs(std::fabs(m[11]) - 1.0f) > 1e-5f) {
+		const auto aspect = m[5] / m[0];
+		const bool shape  = m[0] > 0.2f && m[5] > 0.2f && zero(m[1]) && zero(m[4]) && zero(m[15]) &&
+		                   std::fabs(std::fabs(m[11]) - 1.0f) <= 1e-5f;
+		// Diagnostic (first few candidates per session): the projection the game submits, so a
+		// render-aspect patch can be checked from the log (m[5] is the vertical scale: a hor+ patch
+		// keeps it fixed while m[0] shrinks with 1/aspect).
+		static int probe_printed = 0;
+		if (shape && probe_printed < 3) {
+			probe_printed++;
+			std::printf("DLSS-G: camera projection m[0]=%.6f m[5]=%.6f aspect=%.6f vfov=%.4f deg\n",
+			            static_cast<double>(m[0]), static_cast<double>(m[5]), static_cast<double>(aspect),
+			            2.0 * std::atan(1.0 / static_cast<double>(m[5])) * 57.29577951308232);
+			std::fflush(stdout);
+		}
+		if (!shape || aspect < kMinCameraAspect || aspect > kMaxCameraAspect) {
 			continue;
 		}
 		FrameGen::SetCamera(m);
