@@ -833,6 +833,9 @@ void WindowContext::Run() {
 			continue;
 		}
 		ProcessEvent(timer.GetTimeS());
+		for (int drained = 0; drained < 1024 && !loop.need_exit && HostInputDrainEvent(&loop.event); ++drained) {
+			ProcessEvent(timer.GetTimeS());
+		}
 	}
 }
 

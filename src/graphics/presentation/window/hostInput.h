@@ -37,6 +37,7 @@ void               HostInputDisconnectGamepadTouchPad(int id);
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
 void               HostInputToggleMouseToJoystick();
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
+[[nodiscard]] bool HostInputDrainEvent(SDL_Event* event);
 
 } // namespace Libs::Graphics
 
