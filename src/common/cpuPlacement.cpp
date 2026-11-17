@@ -490,10 +490,16 @@ namespace {
 
 // The process default CPU sets now (sorted CPU set ids; empty: none assigned).
 std::vector<ULONG> ProcessDefaultCpuSets() {
+	// Resolve dynamically so older Windows builds and Wine/Proton without Kernel32 export do not abort at load (#48, #59).
+	using GetProcessDefaultCpuSetsFn = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+	static const auto fn = reinterpret_cast<GetProcessDefaultCpuSetsFn>(
+	    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessDefaultCpuSets"));
+	if (!fn) {
+		return {};
+	}
 	std::vector<ULONG> ids(256);
 	ULONG              count = 0;
-	if (GetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), static_cast<ULONG>(ids.size()),
-	                             &count) == 0) {
+	if (fn(GetCurrentProcess(), ids.data(), static_cast<ULONG>(ids.size()), &count) == 0) {
 		count = 0;
 	}
 	ids.resize(count);
