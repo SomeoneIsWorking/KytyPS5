@@ -607,6 +607,12 @@ void RendererThread() {
 		options.present_mode  = PresentModeFromEnvironment();
 		options.shader_optimization_type = ShaderOptimizationFromEnvironment();
 		options.vblank_frequency         = EnvironmentSize("KYTY_GPU_VBLANK_HZ", 60);
+		// KYTY_GPU_INDEX=<n>: use the n-th Vulkan physical device, which is what the launcher's
+		// adapter picker writes. Unset or out of range keeps Kyty's automatic choice.
+		if (const char* gpu_index = std::getenv("KYTY_GPU_INDEX"); gpu_index != nullptr && gpu_index[0] != '\0') {
+			const long value = std::strtol(gpu_index, nullptr, 10);
+			options.gpu_index = value >= 0 && value < 64 ? static_cast<int32_t>(value) : -1;
+		}
 		// KYTY_GPU_FULLSCREEN=1: start in desktop fullscreen with the cursor hidden (F11 or Alt+Enter
 		// still toggles it).
 		if (const char* fullscreen = std::getenv("KYTY_GPU_FULLSCREEN"); fullscreen != nullptr && fullscreen[0] == '1') {
