@@ -130,6 +130,7 @@ public:
 	void SetMotionSensorState(bool enable);
 	void ResetOrientation();
 	void ToggleGyroEmulation(int id);
+	void SetGyroEmulation(int id, bool enabled);
 	void ResetInputState();
 	void GetConnectionInfo(bool* flag, int* count);
 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
@@ -154,6 +155,8 @@ private:
 	void AddState();
 	// Emulated tilt: the right stick drives pitch and roll instead of the stick axes.
 	void UpdateEmulatedTilt();
+	[[nodiscard]] bool GyroEmulationApplies(int id) const;
+	void               ApplyGyroEmulation(bool enabled);
 	struct VibrationRequest {
 		int      active_id   = -1;
 		uint8_t  large_motor = 0;
@@ -889,18 +892,35 @@ void GameController::UpdateEmulatedTilt() {
 
 void GameController::ToggleGyroEmulation(int id) {
 	Common::LockGuard lock(m_mutex);
+	if (GyroEmulationApplies(id)) {
+		ApplyGyroEmulation(!m_gyro_emulation);
+	}
+}
+
+void GameController::SetGyroEmulation(int id, bool enabled) {
+	Common::LockGuard lock(m_mutex);
+	if (GyroEmulationApplies(id) && m_gyro_emulation != enabled) {
+		ApplyGyroEmulation(enabled);
+	}
+}
+
+bool GameController::GyroEmulationApplies(int id) const {
 	if (id != HOST_INPUT_CONTROLLER_ID && id != m_active_id) {
-		return;
+		return false;
 	}
 	// Pads with a real gyroscope report it directly.
 	if (m_active_id != HOST_INPUT_CONTROLLER_ID) {
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 		if (pad != nullptr && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) {
-			return;
+			return false;
 		}
 	}
+	return true;
+}
 
-	m_gyro_emulation = !m_gyro_emulation;
+// Called with m_mutex held.
+void GameController::ApplyGyroEmulation(bool enabled) {
+	m_gyro_emulation = enabled;
 	m_emulated_time  = 0;
 	m_state.time     = LibKernel::KernelGetProcessTime();
 	if (m_gyro_emulation) {
@@ -1474,6 +1494,13 @@ void ToggleGyroEmulation(int id) {
 	Common::LockGuard lock(g_router_mutex);
 	if (auto* player = PlayerForDevice(id)) {
 		player->ToggleGyroEmulation(id);
+	}
+}
+
+void SetGyroEmulation(int id, bool enabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetGyroEmulation(id, enabled);
 	}
 }
 

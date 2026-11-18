@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -640,14 +641,31 @@ std::array<int, 2> GamepadLeftStick(int id) {
 	return {value(SDL_GAMEPAD_AXIS_LEFTX), value(SDL_GAMEPAD_AXIS_LEFTY)};
 }
 
+// A pad's GyroToggle button (View/Back by default) tilts only while it is held. As a toggle, one
+// accidental press of View left the right stick driving the tilt instead of the camera, with no sign
+// on screen: "the right stick stops working, restarting fixes it" (pcportastrobot #128).
+// ASTROHYBRID_TILT_TOGGLE=1 restores the press-to-toggle behaviour.
+bool PadTiltIsToggle() {
+	static const bool toggle = [] {
+		const auto* value = std::getenv("ASTROHYBRID_TILT_TOGGLE");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return toggle;
+}
+
 void ApplyPadControl(int id, std::size_t control, std::size_t source, bool down) {
 	if (control == INVALID_CONTROL) {
 		return;
 	}
 	const auto& info = CONTROL_INFO[control];
 	if (info.gyro) {
-		if (down) {
-			Controller::ToggleGyroEmulation(id);
+		if (PadTiltIsToggle()) {
+			if (down) {
+				Controller::ToggleGyroEmulation(id);
+			}
+		} else {
+			Common::HostInputTrace("tilt-hold", id, down ? 1 : 0);
+			Controller::SetGyroEmulation(id, down);
 		}
 	} else if (info.touchpad_mode) {
 		if (down) {
