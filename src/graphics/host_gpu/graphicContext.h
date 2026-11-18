@@ -261,7 +261,10 @@ struct GraphicContext {
 	// because sampled views span non-resident levels) access the levels being bound.
 	[[nodiscard]] bool     CreateSparseImage(const vk::ImageCreateInfo& info, uint32_t first_level,
 	                                         VulkanImage& image);
-	void                   BindSparseImageLevels(VulkanImage& image, uint32_t first_level,
+	// Out of video memory, the bind retries after releasing retained images and then in any memory
+	// type the image allows (KYTY_IMAGE_SYSMEM_FALLBACK). False when no memory was found: nothing
+	// was bound and the image keeps its current levels.
+	bool                   BindSparseImageLevels(VulkanImage& image, uint32_t first_level,
 	                                             vk::Semaphore wait_semaphore = nullptr,
 	                                             uint64_t      wait_value     = 0);
 	// The timeline semaphore image binds signal, and the newest value signalled by a bind that may
@@ -345,6 +348,9 @@ struct VulkanImage {
 		uint64_t                   block_size       = 0;
 		uint32_t                   memory_type_bits = 0;
 		uint64_t                   bytes            = 0;
+		// No memory could be found for a later bind (video and system memory full): the image keeps
+		// the levels it has and no further bind is tried for it.
+		bool                       bind_failed      = false;
 		std::vector<VmaAllocation> allocations;
 	};
 	std::unique_ptr<SparseState> sparse;
