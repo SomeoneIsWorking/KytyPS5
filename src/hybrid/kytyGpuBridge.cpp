@@ -931,6 +931,16 @@ extern "C" KYTY_GPU_EXPORT uint64_t KytyGpuQueuePadAudio(uint32_t freq, int is_s
 	if (data == nullptr || frames == 0 || channels == 0 || freq == 0) {
 		return 0;
 	}
+	// ASTROHYBRID_DS_SPEAKER=0 (pcportastrobot #143): the controller speaker stays silent, wired or
+	// Bluetooth. The audio counts as played (its duration), so the game's audio keeps its pace and the
+	// sound is not moved to the main output instead.
+	static const bool speaker_muted = [] {
+		const char* value = std::getenv("ASTROHYBRID_DS_SPEAKER");
+		return value != nullptr && value[0] == '0';
+	}();
+	if (is_speaker != 0 && speaker_muted) {
+		return std::max<uint64_t>(1, static_cast<uint64_t>(frames) * 1000000u / freq);
+	}
 	std::lock_guard lock(g_pad_audio_mutex);
 	const int controller = ResolvePadAudioController(is_speaker != 0);
 	if (controller <= 0) {

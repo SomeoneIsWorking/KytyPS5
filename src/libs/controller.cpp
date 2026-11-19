@@ -855,7 +855,13 @@ static Quat QuatMultiply(const Quat& a, const Quat& b) {
 }
 
 void GameController::UpdateEmulatedTilt() {
-	constexpr float max_angle = 0.7853982f; // 45 degrees at full stick deflection
+	// 45 degrees at full stick deflection, scaled by ASTROHYBRID_TILT_STRENGTH (percent, 25-200,
+	// default 100): where the game wants small, steady movements (pcportastrobot #146).
+	static const float max_angle = [] {
+		const char* value   = std::getenv("ASTROHYBRID_TILT_STRENGTH");
+		const long  percent = value != nullptr ? std::strtol(value, nullptr, 10) : 100;
+		return 0.7853982f * static_cast<float>(std::clamp(percent > 0 ? percent : 100L, 25L, 200L)) / 100.0f;
+	}();
 	const auto      angle     = [](int value) {
         return std::clamp((value - 128) / 127.0f, -1.0f, 1.0f) * max_angle;
 	};
