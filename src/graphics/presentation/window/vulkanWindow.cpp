@@ -197,6 +197,34 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			LOGF("Vulkan GPU index %d is unavailable; selecting automatically\n",
 			     Config::GetGpuIndex());
 		}
+	} else if (const char* wanted = std::getenv("ANYPS5_GPU"); wanted != nullptr && wanted[0] != '\0') {
+		// ANYPS5_GPU=<part of a name> (the AstroHybrid launcher's graphics card choice, pcportastrobot
+		// #24): the devices whose name contains it, ignoring case. The launcher lists cards through
+		// Windows, whose order need not be Vulkan's, so it names the card instead of numbering it. No
+		// match keeps the automatic choice (AnyPS5's own renderer stops instead).
+		const auto lower = [](std::string text) {
+			std::transform(text.begin(), text.end(), text.begin(),
+			               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return text;
+		};
+		const std::string                needle = lower(wanted);
+		std::vector<vk::PhysicalDevice> named;
+		std::string                      names;
+		for (const auto& device: devices) {
+			vk::PhysicalDeviceProperties properties {};
+			device.getProperties(&properties);
+			const std::string name = properties.deviceName.data();
+			names += (names.empty() ? "" : ", ") + name;
+			if (lower(name).find(needle) != std::string::npos) {
+				named.push_back(device);
+			}
+		}
+		if (!named.empty()) {
+			devices = named;
+		}
+		std::printf("Kyty GPU: ANYPS5_GPU=\"%s\" %s (devices: %s)\n", wanted,
+		            named.empty() ? "matches no device, selecting automatically" : "selects the matching device",
+		            names.c_str());
 	} else if (vk::PhysicalDevice headset; Vr::OpenXrPhysicalDevice(instance, headset)) {
 		devices = {headset}; // The headset runtime renders on this GPU.
 	}
