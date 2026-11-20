@@ -334,7 +334,14 @@ float GameController::GetSettingScale(Setting setting) const {
 	if (setting == Setting::VibrationIntensity) {
 		return INTENSITY[step] * (Config::GetControllerVibrationIntensity() / 100.0f);
 	}
-	return INTENSITY[step];
+	// ASTROHYBRID_TRIGGER_STRENGTH (percent, 0-100, default 100): the adaptive triggers' resistance and
+	// vibration, from the launcher (pcportastrobot #160; 0 = off). The in-game hotkey still cycles on top.
+	static const float trigger_strength = [] {
+		const char* value   = std::getenv("ASTROHYBRID_TRIGGER_STRENGTH");
+		const long  percent = value != nullptr && value[0] != '\0' ? std::strtol(value, nullptr, 10) : 100;
+		return static_cast<float>(std::clamp(percent, 0L, 100L)) / 100.0f;
+	}();
+	return INTENSITY[step] * trigger_strength;
 }
 
 static uint8_t Scale(uint8_t value, float scale) {
