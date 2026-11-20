@@ -41,4 +41,16 @@ void ProbeBinaryImport(const char* when);
 
 } // namespace Libs::Graphics::Dlss
 
+// ASTROHYBRID_FSR=1 (needs a build with KYTY_FFX_SDK_DIR): AMD FSR upscaling in place of the same
+// temporal upscale pass (RenderExecutor::TryFsrUpscale, fsr.inc), through the AMD FSR SDK 2.4 runtime
+// (amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll in ASTROHYBRID_FSR_PATH).
+// ASTROHYBRID_FSR_VERSION=auto|4|3|2 (default auto: FSR 4.1.2 where the device supports it, else 3.1.6,
+// else 2.3.4); ASTROHYBRID_FSR_SHARPNESS=0..1 (default 0). It shares ASTROHYBRID_DLSS_PASS,
+// _JITTER_SIGN and _DEPTH_INVERTED. DLSS wins when both are requested. One "FSR 10s:" line every 10 s.
+namespace Libs::Graphics::Fsr {
+
+[[nodiscard]] bool Requested();
+
+} // namespace Libs::Graphics::Fsr
+
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_H_

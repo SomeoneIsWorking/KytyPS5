@@ -4166,15 +4166,17 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// ASTROHYBRID_DLSS (dlss.h): depth attachments by colour target, and the game's temporal
 	// upscale replaced by DLSS Super Resolution. A replaced draw records nothing else; like a
 	// skipped one (KYTY_PIPELINE_SKIP below) no run record may be continued across it.
-	if (Dlss::Requested() || FrameGen::Requested()) [[unlikely]] {
+	if (Dlss::Requested() || FrameGen::Requested() || Fsr::Requested()) [[unlikely]] {
 		NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
 		                state.depth_info.image_id);
 		if (FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
 			NoteFrameGenCamera(*bindings.pixel);
 			TagFrameGen(buffer, *bindings.pixel);
 		}
-		if (Dlss::Requested() && state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
-		    TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) {
+		if (state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
+		    ((Dlss::Requested() && TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
+		     (!Dlss::Requested() && Fsr::Requested() &&
+		      TryFsrUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
 			m_run.valid        = false;
 			m_run_active       = false;
 			m_run_targets_kept = false;

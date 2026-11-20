@@ -1187,6 +1187,8 @@ private:
 	void NoteDlssTargets(std::span<const RenderColorInfo> colors, ImageId depth);
 	[[nodiscard]] bool TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
 	                                  ImageId output);
+	// ASTROHYBRID_FSR (dlss.h): the same pass replaced by AMD FSR (true: recorded, the draw is done).
+	[[nodiscard]] bool TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output);
 	// ASTROHYBRID_DLSSG (frameGen.h): the camera from a draw's bound constants, and the frame's
 	// depth, motion vectors and constants at the temporal upscale pass.
 	void NoteFrameGenCamera(const PreparedBindings& stage);

@@ -9,6 +9,16 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#if KYTY_FFX
+#ifndef _WINDOWS
+#define _WINDOWS
+#endif
+#include <ffx_api.h>
+#include <ffx_api_loader.h>
+#include <ffx_upscale.h>
+#include <vk/ffx_api_vk.h>
+#endif
+
 #if KYTY_NGX
 #include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_vk.h>
@@ -22,6 +32,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -30,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -398,7 +410,7 @@ void RenderExecutor::TagFrameGen(CommandBuffer& buffer, PreparedBindings& pixel)
 }
 
 void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, ImageId depth) {
-	if ((!Dlss::Requested() && !FrameGen::Requested()) || !depth) {
+	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::Requested()) || !depth) {
 		return;
 	}
 	auto& s = Get();
@@ -640,5 +652,7 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
 	return true;
 #endif
 }
+
+#include "graphics/host_gpu/renderer/fsr.inc"
 
 } // namespace Libs::Graphics
