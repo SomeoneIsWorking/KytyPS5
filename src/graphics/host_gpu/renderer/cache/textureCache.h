@@ -219,6 +219,8 @@ public:
 	// The image of a slot id, or nullptr when the slot is free (GPU thread).
 	[[nodiscard]] Image* TryGetImage(ImageId id) noexcept { return m_slot_images.try_get(id); }
 	void RunGarbageCollector();
+	// GraphicContext::relieve_memory_pressure: images unused for 2+ frames, oldest first, up to `bytes`.
+	uint64_t RelieveMemoryPressure(uint64_t bytes);
 	// KYTY_VRAM_STATS report lines (vramStats.h): images by binding kind, frame age, residency,
 	// render-target sizes and aliases, the largest images, the GC thresholds (GPU thread).
 	void ReportVram();

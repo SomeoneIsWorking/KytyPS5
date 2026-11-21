@@ -141,11 +141,22 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		const auto* value = std::getenv("KYTY_DEBUG_FAIL_BUFFER_ALLOC");
 		return value != nullptr ? std::strtoll(value, nullptr, 10) : int64_t {0};
 	}()};
+	// KYTY_DEBUG_FAIL_BUFFER_ALLOC_AFTER=M (test): those failures start only after M video-memory
+	// buffer allocations, so they happen in play, when the texture cache holds images it can evict.
+	static std::atomic<int64_t> debug_fail_after {[] {
+		const auto* value = std::getenv("KYTY_DEBUG_FAIL_BUFFER_ALLOC_AFTER");
+		return value != nullptr ? std::strtoll(value, nullptr, 10) : int64_t {0};
+	}()};
 	const auto create = [&] {
 		if (allocation_info.usage != VMA_MEMORY_USAGE_AUTO_PREFER_HOST &&
+		    debug_fail_after.load(std::memory_order_relaxed) <= 0 &&
 		    debug_fail_remaining.load(std::memory_order_relaxed) > 0 &&
 		    debug_fail_remaining.fetch_sub(1, std::memory_order_relaxed) > 0) {
 			return vk::Result::eErrorOutOfDeviceMemory;
+		}
+		if (allocation_info.usage != VMA_MEMORY_USAGE_AUTO_PREFER_HOST &&
+		    debug_fail_after.load(std::memory_order_relaxed) > 0) {
+			debug_fail_after.fetch_sub(1, std::memory_order_relaxed);
 		}
 		return static_cast<vk::Result>(vmaCreateBuffer(
 		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
@@ -159,6 +170,16 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		graphics.LogMemoryBudget();
 		const auto released = graphics.ReleaseRetainedMemory();
 		result              = create();
+		uint64_t evicted    = 0;
+		if (result != vk::Result::eSuccess && graphics.relieve_memory_pressure) {
+			// Free unused cached images now (TextureCache::RelieveMemoryPressure), then retry in video
+			// memory before going past the budget or to system memory.
+			evicted = graphics.relieve_memory_pressure(size + size / 2);
+			if (evicted != 0) {
+				(void)graphics.ReleaseRetainedMemory();
+				result = create();
+			}
+		}
 		bool over_budget    = false;
 		bool system_memory  = false;
 		if (result != vk::Result::eSuccess) {
@@ -182,9 +203,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		static std::atomic<uint32_t> reported {0};
 		if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
 			Log::WriteToConsoleAndLog(fmt::format(
-			    "Kyty VRAM: a {}-byte buffer did not fit the memory budget; released {} retained bytes "
-			    "and retried: {}\n",
-			    size, released,
+			    "Kyty VRAM: a {}-byte buffer did not fit the memory budget; released {} retained bytes, "
+			    "evicted {} bytes of unused images and retried: {}\n",
+			    size, released, evicted,
 			    result != vk::Result::eSuccess
 			        ? vk::to_string(result)
 			        : std::string(system_memory ? "created in system memory (slower)"

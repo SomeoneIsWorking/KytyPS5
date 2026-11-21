@@ -53,6 +53,15 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	// False, without waiting, when another thread holds the lock or this thread already does.
+	[[nodiscard]] bool try_lock() noexcept {
+		const auto thread = CurrentThread();
+		if (m_owner.load(std::memory_order_relaxed) == thread || !m_lock.try_lock()) {
+			return false;
+		}
+		m_owner.store(thread, std::memory_order_relaxed);
+		return true;
+	}
 	void unlock() noexcept {
 		if (m_owner.load(std::memory_order_relaxed) != CurrentThread()) {
 			EXIT("region tracking lock released by non-owner\n");
