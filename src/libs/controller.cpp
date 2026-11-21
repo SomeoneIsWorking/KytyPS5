@@ -11,6 +11,7 @@
 #include "kernel/pthread.h"
 #include "libs/dualSenseHaptics.h"
 #include "libs/errno.h"
+#include "libs/gyroBias.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
 
@@ -177,6 +178,7 @@ private:
 	int              m_connected_count = 0;
 	bool             m_motion_enabled  = true;
 	uint64_t         m_gyro_time       = 0;
+	GyroBias         m_gyro_bias;
 	bool             m_gyro_emulation  = false;
 	uint64_t         m_emulated_time   = 0;
 	std::array<int, 2> m_emulated_stick {128, 128};
@@ -592,6 +594,7 @@ void GameController::SetDevices(int active_id) {
 	m_connected     = new_connected;
 	m_state         = {};
 	m_gyro_time     = 0;
+	m_gyro_bias     = {};
 	m_gyro_emulation = false;
 	m_emulated_time  = 0;
 	m_emulated_stick = {128, 128};
@@ -787,7 +790,17 @@ void GameController::Motion(int id, Sensor sensor, const float* data, uint64_t t
 			m_up_reference_valid = true;
 		}
 	} else {
-		std::copy_n(data, 3, m_state.gyro.begin());
+		// Remove the pad's zero-rate offset, learned whenever it lies still (libs/gyroBias.h).
+		const bool learned_before = m_gyro_bias.Valid();
+		if (m_gyro_bias.Add(data, m_state.accel, time_us) && !learned_before) {
+			const auto& bias = m_gyro_bias.Value();
+			std::fprintf(stderr,
+			             "[astrohybrid 0] controller %d: gyro offset at rest %.2f %.2f %.2f deg/s, removed from now on\n",
+			             id, bias[0] * 57.29578f, bias[1] * 57.29578f, bias[2] * 57.29578f);
+		}
+		float gyro[3] {data[0], data[1], data[2]};
+		m_gyro_bias.Apply(gyro);
+		std::copy_n(gyro, 3, m_state.gyro.begin());
 		// Mahony tilt correction; heading is unobservable and reported gyro values stay raw.
 		auto        rate      = m_state.gyro;
 		const float magnitude = Length(m_state.accel);
