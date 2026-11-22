@@ -1005,6 +1005,23 @@ void WindowContext::UpdateIcon() {
 		if (Loader::SystemContentGetIconPath(&icon_path)) {
 			WindowLoadPngIcon(icon_path, &icon);
 		}
+		// AstroHybrid: fall back to ASTROHYBRID_WINDOW_ICON or app0/sce_sys/icon0.png when system
+		// content is not loaded by Kyty.
+		if (icon.surface == nullptr) {
+			std::error_code ec;
+			const char*     custom = std::getenv("ASTROHYBRID_WINDOW_ICON");
+			for (const std::filesystem::path candidate: {
+			         custom != nullptr && custom[0] != '\0' ? std::filesystem::u8path(custom)
+			                                                : std::filesystem::path {},
+			         std::filesystem::path("app0") / "sce_sys" / "icon0.png"}) {
+				if (!candidate.empty() && std::filesystem::exists(candidate, ec)) {
+					WindowLoadPngIcon(candidate, &icon);
+					if (icon.surface != nullptr) {
+						break;
+					}
+				}
+			}
+		}
 		icon_loaded = true;
 	}
 
