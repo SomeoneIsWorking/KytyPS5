@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/hangWatchdog.h"
+#include "common/hostStats.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -1529,6 +1530,20 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		}
 		std::fflush(stdout);
 		return nullptr;
+	}
+
+	// The performance overlay's host statistics describe this adapter (hostStats.h): laptops and
+	// handhelds list more than one, and Windows names them by LUID.
+	{
+		vk::PhysicalDeviceIDProperties id_properties {};
+		vk::PhysicalDeviceProperties2  id_query {};
+		id_query.pNext = &id_properties;
+		physical_device.getProperties2(&id_query);
+		const auto& device_properties = id_query.properties;
+		Common::SetHostGpuAdapter(
+		    id_properties.deviceLUIDValid == VK_TRUE ? id_properties.deviceLUID.data() : nullptr,
+		    device_properties.deviceName.data(), device_properties.vendorID, device_properties.deviceID,
+		    device_properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu);
 	}
 
 	if (DeviceFaultDiagnosticsEnabled()) {

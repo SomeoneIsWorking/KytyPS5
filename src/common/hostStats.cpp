@@ -1,6 +1,9 @@
 #include "common/hostStats.h"
 
 #include "common/config.h"
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include "common/hostGpuWindows.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -67,9 +70,11 @@ uint64_t FileTimeTo100Ns(const FILETIME& time) {
 	return (static_cast<uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
 }
 
-struct PlatformState {};
+struct PlatformState {
+	HostGpuSampler gpu; // hostGpuWindows.cpp
+};
 
-void SamplePlatform(PlatformState& /*state*/, HostStats& stats, Counters& now) {
+void SamplePlatform(PlatformState& state, HostStats& stats, Counters& now) {
 	const auto process = GetCurrentProcess();
 	FILETIME   creation {};
 	FILETIME   exit {};
@@ -107,6 +112,8 @@ void SamplePlatform(PlatformState& /*state*/, HostStats& stats, Counters& now) {
 		                            : system.dwMemoryLoad >= 80 ? MemoryPressure::Warning
 		                                                        : MemoryPressure::Normal;
 	}
+
+	state.gpu.Sample(stats);
 }
 
 #else
