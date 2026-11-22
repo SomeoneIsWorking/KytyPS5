@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/frameGen.h"
 
+#include "graphics/host_gpu/renderer/fsr.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,18 +31,26 @@
 
 namespace Libs::Graphics::FrameGen {
 
-bool Requested() {
+namespace {
+// DLSS Frame Generation through Streamline. ASTROHYBRID_FSRFG (fsr.h) is the other frame
+// generator: it is off when this one is requested, and takes these hooks otherwise.
+bool StreamlineRequested() {
 	static const bool requested = [] {
 		const char* value = std::getenv("ASTROHYBRID_DLSSG");
 		return value != nullptr && std::strcmp(value, "1") == 0;
 	}();
 	return requested;
 }
+} // namespace
+
+bool Requested() {
+	return StreamlineRequested() || Fsr::FrameGenRequested();
+}
 
 #if !KYTY_STREAMLINE
 
 PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
-	if (Requested()) {
+	if (StreamlineRequested()) {
 		std::printf("DLSS-G: not built in (KYTY_STREAMLINE_DIR)\n");
 	}
 	return nullptr;
@@ -50,24 +60,33 @@ bool Loaded() {
 	return false;
 }
 bool Active() {
-	return false;
+	return Fsr::FrameGenActive();
 }
 void GuestFrameEnd(uint64_t) {}
-void RenderSubmitted(uint64_t) {}
-void PresentStart(uint64_t) {}
-void PresentEnd(uint64_t) {}
+void RenderSubmitted(uint64_t frame) {
+	Fsr::RenderSubmitted(frame);
+}
+void PresentStart(uint64_t frame) {
+	Fsr::PresentStart(frame);
+}
+void PresentEnd(uint64_t frame) {
+	Fsr::PresentEnd(frame);
+}
 uint64_t CurrentFrame() {
-	return 0;
+	return Fsr::CurrentFrame();
 }
 bool CameraWanted() {
-	return false;
+	return Fsr::CameraWanted();
 }
 double ShownPerGameFrame() {
-	return 1.0;
+	return Fsr::ShownPerGameFrame();
 }
-void SetCamera(const float*) {}
-bool TagFrame(VkCommandBuffer, const ImageInput&, const ImageInput&, const float*, uint32_t, uint32_t) {
-	return false;
+void SetCamera(const float* constants) {
+	Fsr::SetCamera(constants);
+}
+bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& motion, const float* jitter_uv,
+              uint32_t width, uint32_t height) {
+	return Fsr::TagFrame(cmd, depth, motion, jitter_uv, width, height);
 }
 
 #else
@@ -252,7 +271,7 @@ void Summary() {
 } // namespace
 
 PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
-	if (!Requested()) {
+	if (!StreamlineRequested()) {
 		return nullptr;
 	}
 	auto&        s          = Get();
@@ -380,12 +399,12 @@ bool Loaded() {
 }
 
 bool Active() {
-	return Get().active.load(std::memory_order_acquire);
+	return Get().active.load(std::memory_order_acquire) || Fsr::FrameGenActive();
 }
 
 void GuestFrameEnd(uint64_t frame) {
 	auto& s = Get();
-	if (!Active()) {
+	if (!s.active.load(std::memory_order_acquire)) {
 		return;
 	}
 	Marker(sl::PCLMarker::eSimulationEnd, frame);
@@ -398,6 +417,7 @@ void GuestFrameEnd(uint64_t frame) {
 
 void RenderSubmitted(uint64_t frame) {
 	auto& s = Get();
+	Fsr::RenderSubmitted(frame);
 	s.cp_frame.store(frame, std::memory_order_release);
 	Marker(sl::PCLMarker::eRenderSubmitEnd, frame);
 	Marker(sl::PCLMarker::eRenderSubmitStart, frame + 1);
@@ -447,12 +467,20 @@ void Adapt() {
 } // namespace
 
 void PresentStart(uint64_t frame) {
+	if (Fsr::FrameGenActive()) {
+		Fsr::PresentStart(frame);
+		return;
+	}
 	Marker(sl::PCLMarker::ePresentStart, frame);
 }
 
 void PresentEnd(uint64_t frame) {
+	if (Fsr::FrameGenActive()) {
+		Fsr::PresentEnd(frame);
+		return;
+	}
 	Marker(sl::PCLMarker::ePresentEnd, frame);
-	if (Active()) {
+	if (Get().active.load(std::memory_order_acquire)) {
 		auto&              s = Get();
 		sl::ViewportHandle viewport {0};
 		sl::DLSSGState     state {};
@@ -471,20 +499,33 @@ void PresentEnd(uint64_t frame) {
 }
 
 uint64_t CurrentFrame() {
+	if (Fsr::FrameGenActive()) {
+		return Fsr::CurrentFrame();
+	}
 	return Get().cp_frame.load(std::memory_order_acquire) + 1;
 }
 
 double ShownPerGameFrame() {
-	return Active() ? Get().shown_ratio.load(std::memory_order_relaxed) : 1.0;
+	if (Fsr::FrameGenActive()) {
+		return Fsr::ShownPerGameFrame();
+	}
+	return Get().active.load(std::memory_order_acquire) ? Get().shown_ratio.load(std::memory_order_relaxed) : 1.0;
 }
 
 bool CameraWanted() {
+	if (Fsr::CameraWanted()) {
+		return true;
+	}
 	auto& s = Get();
-	return Active() && s.camera_wanted;
+	return s.active.load(std::memory_order_acquire) && s.camera_wanted;
 }
 
 void SetCamera(const float* c) {
-	auto&            s = Get();
+	Fsr::SetCamera(c);
+	auto& s = Get();
+	if (!s.active.load(std::memory_order_acquire)) {
+		return;
+	}
 	std::scoped_lock lock(s.camera_mutex);
 	Mat projection {};
 	Mat view {};
@@ -500,8 +541,11 @@ void SetCamera(const float* c) {
 
 bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& motion,
               const float jitter_uv[2], uint32_t width, uint32_t height) {
+	if (Fsr::FrameGenActive()) {
+		return Fsr::TagFrame(cmd, depth, motion, jitter_uv, width, height);
+	}
 	auto& s = Get();
-	if (!Active()) {
+	if (!s.active.load(std::memory_order_acquire)) {
 		return false;
 	}
 	const uint64_t frame = CurrentFrame();
