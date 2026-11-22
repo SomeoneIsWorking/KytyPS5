@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
+#include "graphics/host_gpu/renderer/xess.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -495,8 +496,19 @@ void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
 	}
 }
 
+ImageId RenderExecutor::UpscalerDepthFor(ImageId color) const {
+	ImageId depth {};
+	for (const auto& pair: Get().depth_pairs) {
+		if (pair.color == color) {
+			depth = pair.depth;
+		}
+	}
+	return depth;
+}
+
 void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, ImageId depth) {
-	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::Requested()) || !depth) {
+	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::Requested() && !Xess::Requested()) ||
+	    !depth) {
 		return;
 	}
 	auto& s = Get();

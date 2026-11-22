@@ -2610,6 +2610,9 @@ if(KYTY_STREAMLINE_DIR)
 	target_compile_definitions(kyty_emulator PRIVATE KYTY_STREAMLINE=1)
 	target_include_directories(kyty_emulator PRIVATE "${KYTY_STREAMLINE_DIR}/include")
 endif()
+# AstroHybrid: Intel XeSS Super Resolution (renderer/xess.cpp). The SDK's public headers are in
+# 3rdparty/xess (MIT); libxess.dll is loaded at run time, so nothing is linked.
+target_include_directories(kyty_emulator PRIVATE "${KYTY_THIRD_PARTY_DIR}/xess/inc")
 target_include_directories(kyty_emulator PRIVATE ${inc_headers})
 
 clang_tidy_check(kyty_emulator "" "${check_headers}" "${inc_headers}")
