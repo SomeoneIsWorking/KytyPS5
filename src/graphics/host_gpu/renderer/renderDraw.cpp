@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
@@ -4169,6 +4170,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (Dlss::Requested() || FrameGen::Requested() || Fsr::Requested()) [[unlikely]] {
 		NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
 		                state.depth_info.image_id);
+		// ASTROHYBRID_FSRFG (fsr.h): the display buffers' cache images, for the HUD-less copy.
+		if (state.color_count != 0 && Fsr::FrameGenActive()) {
+			NoteHudlessTarget(state.color_info[0]);
+		}
 		if (FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
 			NoteFrameGenCamera(*bindings.pixel);
 			TagFrameGen(buffer, *bindings.pixel);
@@ -4892,6 +4897,9 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	if (!DrawHasValidVertexShader(sh_ctx)) {
 		return;
 	}
+	if (Fsr::FrameGenActive()) [[unlikely]] {
+		NoteHudlessDraw(buffer);
+	}
 
 	if (graphics_debug_dump_enabled()) {
 		LOGF("GraphicsRenderDrawIndex():Shader:\n");
@@ -5044,6 +5052,9 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
 		return;
+	}
+	if (Fsr::FrameGenActive()) [[unlikely]] {
+		NoteHudlessDraw(buffer);
 	}
 
 	if (graphics_debug_dump_enabled()) {
@@ -5270,6 +5281,9 @@ bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffe
 	}
 	if (!DrawHasValidVertexShader(sh_ctx)) {
 		return true;
+	}
+	if (Fsr::FrameGenActive()) [[unlikely]] {
+		NoteHudlessDraw(buffer);
 	}
 
 	if (graphics_debug_dump_enabled()) {

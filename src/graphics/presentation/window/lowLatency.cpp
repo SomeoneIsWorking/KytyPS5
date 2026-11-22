@@ -205,7 +205,8 @@ bool WantExtensions(bool has_low_latency2, bool has_present_id) {
 		return false;
 	}
 	if (FrameGen::Requested()) {
-		std::printf("LowLatency: DLSS-G takes over the markers through Streamline's Reflex\n");
+		std::printf("LowLatency: frame generation takes over the frame markers (DLSS-G: Streamline's Reflex; "
+		            "FSR: none)\n");
 		return false;
 	}
 	if (!has_low_latency2 || !has_present_id) {

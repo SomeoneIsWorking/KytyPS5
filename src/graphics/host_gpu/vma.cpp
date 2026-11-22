@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/vramBudget.h"
 #include "graphics/host_gpu/vramStats.h"
 
@@ -831,7 +832,15 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 		budget = std::min(budget, cap);
 	}
 	if (discrete) {
-		return budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+		uint64_t reserve = std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+		// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame generation context and swapchain, the
+		// copies of depth and motion vectors, and DLSS's own memory are allocated outside the
+		// caches that plan with this budget. As much again is left for them, so that the image
+		// cache does not fill the card to the point where the driver moves memory off it.
+		if (Fsr::FrameGenRequested()) {
+			reserve += std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+		}
+		return budget - reserve;
 	}
 	constexpr uint64_t system_reserve = 8ull * 1024 * 1024 * 1024;
 	const auto         available      = budget > usage ? budget - usage : uint64_t {0};

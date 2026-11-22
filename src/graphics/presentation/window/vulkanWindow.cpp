@@ -34,6 +34,7 @@
 #include "graphics/presentation/window/lowLatency.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -692,6 +693,13 @@ static void PrintGpuCapabilities(GraphicContext& graphics, const vk::PhysicalDev
 	            automatic ? "on (NVIDIA Turing)" : "off");
 }
 
+// ASTROHYBRID_FSRFG (renderer/fsr.h): the queues of the graphics family created for FSR's
+// swapchain (after the game queue and the side queue), and the context whose queue_mutex guards
+// the game queue.
+static uint32_t        g_fsr_first_queue = 0;
+static uint32_t        g_fsr_queue_count = 0;
+static GraphicContext* g_fsr_graphics    = nullptr;
+
 static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                 const std::vector<const char*>& device_extensions) {
 	const auto physical_device = graphics.physical_device;
@@ -722,12 +730,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	       graphics.side_queue_index != 0 ? "queue 1" : "shared with queue 0", queue_family,
 	       family_queue_count);
 
-	const std::array<float, 2> queue_priorities {1.0f, 1.0f};
+	const std::array<float, 8> queue_priorities {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
 	auto&                      queue_create_info = queue_create_infos[0];
 	queue_create_info.queueFamilyIndex = queue_family;
 	queue_create_info.queueCount       = graphics.side_queue_index != 0 ? 2u : 1u;
 	queue_create_info.pQueuePriorities = queue_priorities.data();
+	g_fsr_first_queue = queue_create_info.queueCount;
+	g_fsr_queue_count = Fsr::ExtraQueues(family_queue_count, queue_create_info.queueCount);
+	queue_create_info.queueCount += g_fsr_queue_count;
 	// KYTY_UPLOAD_DMA: one queue of a transfer-only family (the copy engines), for UploadDma.
 	// Not under RenderDoc, whose captures of the extra queue are not needed for analysis.
 	graphics.transfer_queue_family = static_cast<uint32_t>(-1);
@@ -2286,6 +2297,29 @@ void WindowContext::CreateVulkan() {
 		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 0,
 		                            &graphic_ctx.transfer_queue);
 		EXIT_IF(graphic_ctx.transfer_queue == nullptr);
+	}
+	// ASTROHYBRID_FSRFG (renderer/fsr.h): the device and the queues for FSR frame generation.
+	{
+		g_fsr_graphics = &graphic_ctx;
+		Fsr::DeviceInfo fsr {};
+		fsr.physical_device = static_cast<VkPhysicalDevice>(graphic_ctx.physical_device);
+		fsr.device          = static_cast<VkDevice>(graphic_ctx.device);
+		fsr.queue_family    = graphic_ctx.queue_family;
+		fsr.game_queue      = static_cast<VkQueue>(graphic_ctx.queue);
+		for (uint32_t i = 0; i < g_fsr_queue_count && i < 3; i++) {
+			vk::Queue queue = nullptr;
+			graphic_ctx.device.getQueue(graphic_ctx.queue_family, g_fsr_first_queue + i, &queue);
+			fsr.extra_queues[i] = static_cast<VkQueue>(queue);
+			fsr.extra_count     = i + 1;
+		}
+		fsr.queue_lock = [](bool lock) {
+			if (lock) {
+				g_fsr_graphics->queue_mutex.Lock();
+			} else {
+				g_fsr_graphics->queue_mutex.Unlock();
+			}
+		};
+		Fsr::OnDeviceReady(fsr);
 	}
 	if (graphic_ctx.gpu_breadcrumbs_requested) {
 		GpuBreadcrumbs::Initialize(graphic_ctx, graphic_ctx.device_coherent_memory_enabled);

@@ -1193,6 +1193,10 @@ private:
 	// depth, motion vectors and constants at the temporal upscale pass.
 	void NoteFrameGenCamera(const PreparedBindings& stage);
 	void TagFrameGen(CommandBuffer& buffer, PreparedBindings& pixel);
+	// ASTROHYBRID_FSRFG (fsr.h): the HUD-less copy of the display buffer, taken before the draw
+	// that starts the HUD is prepared; and the cache image of a display buffer a draw targets.
+	void NoteHudlessDraw(CommandBuffer& buffer);
+	void NoteHudlessTarget(const RenderColorInfo& color);
 	void                      ResetBindings();
 	// `site` names the caller's stage and table kind; it only selects the entry checked first.
 	// *fresh (optional): set when the returned range was allocated by this call (no earlier upload
