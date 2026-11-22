@@ -34,6 +34,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/lowLatency.h"
 #include "graphics/host_gpu/renderer/dlss.h"
+#include "graphics/host_gpu/renderer/xess.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -1518,6 +1519,16 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	create_info.ppEnabledExtensionNames = device_extensions.data();
 	create_info.pEnabledFeatures        = &device_features;
 
+	// ASTROHYBRID_XESS (renderer/xess.h): the features XeSS needs, merged into this chain; the
+	// merger owns the structures it appends until the device exists.
+	Xess::DeviceFeatures xess_features;
+	if (Xess::Requested()) {
+		xess_features.Merge(static_cast<VkInstance>(graphics.instance),
+		                    static_cast<VkPhysicalDevice>(physical_device),
+		                    reinterpret_cast<VkDeviceCreateInfo&>(create_info),
+		                    reinterpret_cast<VkPhysicalDeviceFeatures&>(device_features));
+	}
+
 	vk::Device device = nullptr;
 
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
@@ -1691,6 +1702,15 @@ static void VulkanGetExtensions(VulkanExtensions& r) {
 			if (HasExtension(r.available_extensions, name) && !HasExtension(r.required_extensions, name)) {
 				r.required_extensions.push_back(name);
 			}
+		}
+	}
+
+	// ASTROHYBRID_XESS (renderer/xess.h): XeSS's instance extensions, where available.
+	for (const auto* name: Xess::InstanceExtensions()) {
+		if (HasExtension(r.available_extensions, name) && !HasExtension(r.required_extensions, name)) {
+			r.required_extensions.push_back(name);
+		} else if (!HasExtension(r.available_extensions, name)) {
+			std::printf("XeSS: instance extension %s unavailable\n", name);
 		}
 	}
 
@@ -2270,6 +2290,16 @@ void WindowContext::CreateVulkan() {
 				}
 			}
 		}
+		// ASTROHYBRID_XESS (renderer/xess.h): XeSS's device extensions, where available.
+		for (const auto* name: Xess::DeviceExtensions(static_cast<VkInstance>(graphic_ctx.instance),
+		                                              static_cast<VkPhysicalDevice>(graphic_ctx.physical_device))) {
+			if (HasExtension(available_extensions, name) && !HasExtension(device_extensions, name)) {
+				std::printf("XeSS: device extension %s enabled\n", name);
+				device_extensions.push_back(name);
+			} else if (!HasExtension(available_extensions, name)) {
+				std::printf("XeSS: device extension %s unavailable\n", name);
+			}
+		}
 		// ASTROHYBRID_LOW_LATENCY (lowLatency.h): VK_NV_low_latency2 with present IDs.
 		if (LowLatency::WantExtensions(
 		        HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME),
@@ -2311,6 +2341,9 @@ void WindowContext::CreateVulkan() {
 		LowLatency::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device));
 	}
 	FrameGen::OnDeviceReady();
+	Xess::OnDeviceReady(static_cast<VkInstance>(graphic_ctx.instance),
+	                    static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
+	                    static_cast<VkDevice>(graphic_ctx.device));
 	// Diagnostic only (KYTY_GPU_OP_PROFILE / KYTY_GPU_OP_COUNTERS): wraps dispatcher entries.
 	GpuOpProfiler::InstallHooks(graphic_ctx);
 	// KYTY_CP_RECORDER_VERIFY ownership hooks wrap the GpuOpProfiler's.
