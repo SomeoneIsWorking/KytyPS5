@@ -308,6 +308,115 @@ void TransferRow(const Snapshot& shown, const char* label, Counter upload, Count
 	    Throughput(Rate(shown, upload)) + " up / " + Throughput(Rate(shown, download)) + " down");
 }
 
+// ImGui's default font covers Latin-1, so the degree sign is drawn.
+constexpr const char* DEGREES_C = "\xC2\xB0"
+                                  "C";
+
+std::string Temperature(const Common::HostStats& host) {
+	if (!host.gpu_temperature_c) {
+		return "n/a";
+	}
+	return Fmt("%.0f%s%s", *host.gpu_temperature_c, DEGREES_C,
+	           host.gpu_temperature_is_soc ? " (SoC, ACPI)" : "");
+}
+
+// "45%  1850 MHz  12.3 W  68 C": the GPU line of the compact panel.
+std::string GpuSummary(const Common::HostStats& host) {
+	std::string text = Percent(host.gpu_percent);
+	if (host.gpu_clock_mhz) {
+		text += Fmt("  %.0f MHz", *host.gpu_clock_mhz);
+	}
+	if (host.gpu_power_w) {
+		text += Fmt("  %.1f W", *host.gpu_power_w);
+	}
+	if (host.gpu_temperature_c) {
+		text += Fmt("  %.0f%s%s", *host.gpu_temperature_c, DEGREES_C,
+		            host.gpu_temperature_is_soc ? " SoC" : "");
+	}
+	return text;
+}
+
+std::string GpuDevice(const Common::HostStats& host, const GraphicContext& graphics) {
+	std::string text = host.gpu_model.empty()
+	                       ? std::string(graphics.GetPhysicalDeviceProperties().deviceName.data())
+	                       : host.gpu_model;
+	std::string details = host.gpu_kind;
+	if (host.gpu_cores) {
+		details += Fmt("%s%u %s", details.empty() ? "" : ", ", *host.gpu_cores,
+		               host.gpu_core_name.empty() ? "cores" : host.gpu_core_name.c_str());
+	}
+	return details.empty() ? text : text + " (" + details + ")";
+}
+
+// Windows (hostGpuWindows.cpp): utilization by engine kind, clock, power, temperature.
+void GpuHostRows(const Common::HostStats& host) {
+	if (!host.gpu_driver.empty()) {
+		Row("Driver", (host.gpu_vendor.empty() ? std::string() : host.gpu_vendor + " ") + host.gpu_driver);
+	}
+	std::string engines;
+	const auto  engine = [&](const char* name, const std::optional<double>& percent) {
+		if (percent) {
+			engines += Fmt("%s%s %.0f%%", engines.empty() ? "" : "  ", name, *percent);
+		}
+	};
+	engine("3D", host.gpu_3d_percent);
+	engine("Compute", host.gpu_compute_percent);
+	engine("Copy", host.gpu_copy_percent);
+	engine("Video", host.gpu_video_percent);
+	if (!engines.empty()) {
+		Row("Engines", engines);
+	}
+	if (host.gpu_process_percent) {
+		Row("Emulator's share", Percent(host.gpu_process_percent));
+	}
+	if (host.gpu_clock_mhz || host.gpu_max_clock_mhz) {
+		std::string clock = host.gpu_clock_mhz ? Fmt("%.0f", *host.gpu_clock_mhz) : std::string("n/a");
+		clock += host.gpu_max_clock_mhz ? Fmt(" / %.0f MHz", *host.gpu_max_clock_mhz) : std::string(" MHz");
+		if (!host.gpu_throttle.empty()) {
+			clock += "  limited: " + host.gpu_throttle;
+		}
+		Row("Clock", clock, host.gpu_throttle.empty() ? std::nullopt : std::optional(MEDIUM));
+	}
+	if (host.gpu_power_w || host.gpu_power_percent) {
+		std::string power = host.gpu_power_w ? Fmt("%.1f W", *host.gpu_power_w) : std::string();
+		if (host.gpu_power_percent) {
+			power += Fmt("%s%.0f%% of limit", power.empty() ? "" : "  ", *host.gpu_power_percent);
+		}
+		Row("Power", power);
+	}
+	if (host.gpu_temperature_c) {
+		Row("Temperature", Temperature(host), LevelColor(*host.gpu_temperature_c, 80, 90));
+	}
+	if (host.gpu_fan_rpm) {
+		Row("Fan", Fmt("%u RPM", *host.gpu_fan_rpm));
+	}
+}
+
+// Windows: the device's dedicated and shared memory, and the emulator's own.
+void GpuHostMemoryRows(const Common::HostStats& host) {
+	const auto used_of = [](std::optional<uint64_t> used, std::optional<uint64_t> total) {
+		return total ? Bytes(used) + " / " + Bytes(*total) : Bytes(used);
+	};
+	const auto share = [](std::optional<uint64_t> used, std::optional<uint64_t> total) {
+		return used && total && *total != 0
+		           ? std::optional(LevelColor(static_cast<double>(*used) / static_cast<double>(*total) * 100.0, 80, 95))
+		           : std::nullopt;
+	};
+	// An integrated GPU has (almost) no dedicated memory: everything is shared system RAM.
+	if (host.gpu_dedicated_used && (host.gpu_kind != "integrated" || *host.gpu_dedicated_used != 0)) {
+		Row("Dedicated (VRAM)", used_of(host.gpu_dedicated_used, host.gpu_dedicated_total),
+		    share(host.gpu_dedicated_used, host.gpu_dedicated_total));
+	}
+	if (host.gpu_shared_used) {
+		Row("Shared (system RAM)", used_of(host.gpu_shared_used, host.gpu_shared_total),
+		    share(host.gpu_shared_used, host.gpu_shared_total));
+	}
+	if (host.gpu_process_dedicated || host.gpu_process_shared) {
+		Row("Emulator on GPU", Bytes(host.gpu_process_dedicated.value_or(0)) + " dedicated + " +
+		                           Bytes(host.gpu_process_shared.value_or(0)) + " shared");
+	}
+}
+
 void GpuActivityRows(const Snapshot& shown) {
 	const auto draws = Rate(shown, Counter::Draws);
 	Row("Draw calls", Fmt("%.0f/frame  %.0f/s", draws / std::max(shown.fps, 1.0), draws));
@@ -388,11 +497,17 @@ void DrawCompact(const Snapshot& shown) {
 	Row("CPU", host.process_cpu_percent
 	               ? Fmt("%.0f%%  of %u threads", *host.process_cpu_percent, host.logical_cores)
 	               : std::string("n/a"));
-	Row("GPU", Percent(host.gpu_percent));
+	Row("GPU", GpuSummary(host),
+	    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
 	GpuActivityRows(shown);
 	CompilationRows(shown);
 	if (shown.device_memory) {
 		Row("GPU memory", Bytes(*shown.device_memory) + " / " + Bytes(shown.device_budget));
+	}
+	if (host.gpu_kind == "integrated" && host.gpu_shared_used) {
+		Row("GPU shared RAM", host.gpu_shared_total
+		                          ? Bytes(*host.gpu_shared_used) + " / " + Bytes(*host.gpu_shared_total)
+		                          : Bytes(*host.gpu_shared_used));
 	}
 	TransferRow(shown, "Texture transfers", Counter::TextureUploadBytes,
 	            Counter::TextureDownloadBytes);
@@ -467,13 +582,10 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 	const auto& host = shown.host;
 	if (BeginSection("GPU")) {
-		Row("Device", host.gpu_model.empty()
-		                  ? std::string(graphics.GetPhysicalDeviceProperties().deviceName.data())
-		              : host.gpu_cores
-		                  ? Fmt("%s (%u cores)", host.gpu_model.c_str(), *host.gpu_cores)
-		                  : host.gpu_model);
+		Row("Device", GpuDevice(host, graphics));
 		Row("Utilization", Percent(host.gpu_percent),
 		    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
+		GpuHostRows(host);
 		if (host.gpu_renderer_percent || host.gpu_tiler_percent) {
 			Row("Renderer / tiler",
 			    Percent(host.gpu_renderer_percent) + " / " + Percent(host.gpu_tiler_percent));
@@ -499,6 +611,7 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 		ImGui::EndTable();
 	}
 	if (BeginSection("GPU memory")) {
+		GpuHostMemoryRows(host);
 		if (shown.device_memory) {
 			const double share = shown.device_budget != 0
 			                         ? static_cast<double>(*shown.device_memory) /
