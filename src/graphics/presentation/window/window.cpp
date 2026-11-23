@@ -885,6 +885,11 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
+	if (const auto* prep = std::getenv("KYTY_PIPELINE_LIST_PREPARE");
+	    prep != nullptr && *prep != '\0' && std::strcmp(prep, "0") != 0) {
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN);
+		window_flags &= ~static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
+	}
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {
