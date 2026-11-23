@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/spirvLocalArrays.h"
 #include "graphics/host_gpu/vramStats.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include <spirv-tools/libspirv.hpp>
 
@@ -220,7 +221,10 @@ std::vector<uint32_t> ShrinkFunctionArrays(std::span<const uint32_t> code, uint6
 			messages += "; ";
 		}
 	});
-	const bool valid = tools.Validate(shrunk);
+	spvtools::ValidatorOptions validator_options;
+	validator_options.SetUniformBufferStandardLayout(
+	    ShaderRecompiler::Spirv::GetHostBufferRobustness().uniform_dword_loads_return_zero);
+	const bool valid = tools.Validate(shrunk.data(), shrunk.size(), validator_options);
 	static std::mutex                   log_mutex;
 	static std::set<std::string>        logged;
 	std::string                         arrays;
