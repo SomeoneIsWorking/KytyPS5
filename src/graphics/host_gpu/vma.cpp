@@ -540,6 +540,11 @@ bool GraphicContext::BindSparseImageLevels(VulkanImage& image, uint32_t first_le
 		// any memory type the image allows (system memory: slower to sample, but the game goes on).
 		ReleaseRetainedMemory();
 		result = allocate();
+		if (result != vk::Result::eSuccess && relieve_memory_pressure) {
+			if (relieve_memory_pressure(std::max<uint64_t>(64ull * 1024ull * 1024ull, bytes)) != 0) {
+				result = allocate();
+			}
+		}
 		if (result != vk::Result::eSuccess && ImageSystemMemoryFallbackEnabled()) {
 			create.requiredFlags  = 0;
 			create.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -905,6 +910,16 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			// Retained objects are optional. Release them before one allocation retry.
 			ClearRetiredImages();
 			result = allocate();
+		}
+		if (memory_failure(result) && relieve_memory_pressure) {
+			const uint64_t approx_bytes = std::max<uint64_t>(
+			    64ull * 1024ull * 1024ull,
+			    static_cast<uint64_t>(image_info.extent.width) * image_info.extent.height *
+			        std::max<uint32_t>(1u, image_info.extent.depth) *
+			        std::max<uint32_t>(1u, image_info.arrayLayers) * 4ull);
+			if (relieve_memory_pressure(approx_bytes) != 0) {
+				result = allocate();
+			}
 		}
 		if (memory_failure(result) && ImageSystemMemoryFallbackEnabled()) {
 			// From chenxiao07/KytyPS5 86910c0d2: out of video memory, the image goes to any memory
