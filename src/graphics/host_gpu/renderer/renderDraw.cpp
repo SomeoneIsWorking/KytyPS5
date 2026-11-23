@@ -3404,6 +3404,20 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  draw.index_count, index_addr);
 }
 
+static bool IsAbsurdDraw(uint32_t count, uint32_t instance_count, const char* kind) {
+	constexpr uint64_t kMaxVertexInvocations = 1ull << 30;
+	const uint64_t     invocations           = static_cast<uint64_t>(count) * instance_count;
+	if (invocations < kMaxVertexInvocations) [[likely]] {
+		return false;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::fprintf(stderr, "Kyty draw guard: dropped absurd %s (%u x %u = %llu invocations)\n",
+		             kind, count, instance_count, static_cast<unsigned long long>(invocations));
+	}
+	return true;
+}
+
 static void EmitDrawPrimitives(const HW::UserConfig& ucfg, const CommandSink& vk_buffer,
                                const DrawCallInfo& draw, const DrawEmitInfo& emit) {
 	switch (ucfg.GetPrimType()) {
@@ -4882,7 +4896,8 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	// KYTY_DRAW_RUN: only a draw that records through the eligible path seeds the next continuation.
 	BeginDrawRun();
 	CommitStats::StepMark(CommitStats::Step::BeginRun);
-	if (args.index_count == 0 || args.instance_count == 0) {
+	if (args.index_count == 0 || args.instance_count == 0 ||
+	    IsAbsurdDraw(args.index_count, args.instance_count, "DrawIndex")) {
 		return;
 	}
 
@@ -5038,7 +5053,8 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	// KYTY_DRAW_RUN: only a draw that records through the eligible path seeds the next continuation.
 	BeginDrawRun();
 	CommitStats::StepMark(CommitStats::Step::BeginRun);
-	if (args.vertex_count == 0 || args.instance_count == 0) {
+	if (args.vertex_count == 0 || args.instance_count == 0 ||
+	    IsAbsurdDraw(args.vertex_count, args.instance_count, "DrawIndexAuto")) {
 		return;
 	}
 
