@@ -703,6 +703,33 @@ static void PrintGpuCapabilities(GraphicContext& graphics, const vk::PhysicalDev
 static uint32_t        g_fsr_first_queue = 0;
 static uint32_t        g_fsr_queue_count = 0;
 static GraphicContext* g_fsr_graphics    = nullptr;
+// The family FSR's queues come from: the graphics family, or (when it has too few queues, as on
+// Intel Arc with one graphics queue) a compute family that can present to the window
+// (FsrQueueFamily). g_fsr_surface is the window surface, set before the device is created.
+static uint32_t     g_fsr_queue_family = static_cast<uint32_t>(-1);
+static VkSurfaceKHR g_fsr_surface      = VK_NULL_HANDLE;
+
+// A family other than the graphics family with compute, presentation to the window surface and at
+// least three queues, for FSR's async compute, present and image acquire queues; -1 if none.
+static uint32_t FsrQueueFamily(vk::PhysicalDevice physical_device, uint32_t graphics_family,
+                               const std::vector<vk::QueueFamilyProperties>& families) {
+	if (g_fsr_surface == VK_NULL_HANDLE || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceSupportKHR == nullptr) {
+		return static_cast<uint32_t>(-1);
+	}
+	for (uint32_t family = 0; family < families.size(); family++) {
+		const auto flags = families[family].queueFlags;
+		if (family == graphics_family || families[family].queueCount < 3 || !(flags & vk::QueueFlagBits::eCompute)) {
+			continue;
+		}
+		VkBool32 present = VK_FALSE;
+		if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceSupportKHR(
+		        static_cast<VkPhysicalDevice>(physical_device), family, g_fsr_surface, &present) == VK_SUCCESS &&
+		    present == VK_TRUE) {
+			return family;
+		}
+	}
+	return static_cast<uint32_t>(-1);
+}
 
 static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                 const std::vector<const char*>& device_extensions) {
@@ -735,14 +762,35 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	       family_queue_count);
 
 	const std::array<float, 8> queue_priorities {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
+	std::array<vk::DeviceQueueCreateInfo, 3> queue_create_infos {};
 	auto&                      queue_create_info = queue_create_infos[0];
 	queue_create_info.queueFamilyIndex = queue_family;
 	queue_create_info.queueCount       = graphics.side_queue_index != 0 ? 2u : 1u;
 	queue_create_info.pQueuePriorities = queue_priorities.data();
-	g_fsr_first_queue = queue_create_info.queueCount;
-	g_fsr_queue_count = Fsr::ExtraQueues(family_queue_count, queue_create_info.queueCount);
-	queue_create_info.queueCount += g_fsr_queue_count;
+	g_fsr_first_queue  = queue_create_info.queueCount;
+	g_fsr_queue_family = queue_family;
+	g_fsr_queue_count  = 0;
+	// ASTROHYBRID_FSRFG: three more graphics-family queues, else three of a compute family that can
+	// present (a GPU with a single graphics queue, e.g. Intel Arc).
+	if (Fsr::FrameGenRequested() && family_queue_count < queue_create_info.queueCount + 3) {
+		uint32_t count = 0;
+		physical_device.getQueueFamilyProperties(&count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(count);
+		physical_device.getQueueFamilyProperties(&count, families.data());
+		const uint32_t other = FsrQueueFamily(physical_device, queue_family, families);
+		if (other != static_cast<uint32_t>(-1)) {
+			g_fsr_queue_family = other;
+			g_fsr_first_queue  = 0;
+			g_fsr_queue_count  = 3;
+			std::printf("FSR FG: the graphics family has %u queue(s); using 3 queues of family %u (compute, presents)\n",
+			            family_queue_count, other);
+			std::fflush(stdout);
+		}
+	}
+	if (g_fsr_queue_family == queue_family) {
+		g_fsr_queue_count = Fsr::ExtraQueues(family_queue_count, queue_create_info.queueCount);
+		queue_create_info.queueCount += g_fsr_queue_count;
+	}
 	// KYTY_UPLOAD_DMA: one queue of a transfer-only family (the copy engines), for UploadDma.
 	// Not under RenderDoc, whose captures of the extra queue are not needed for analysis.
 	graphics.transfer_queue_family = static_cast<uint32_t>(-1);
@@ -769,6 +817,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		transfer.queueFamilyIndex = graphics.transfer_queue_family;
 		transfer.queueCount       = 1;
 		transfer.pQueuePriorities = queue_priorities.data();
+	}
+	if (g_fsr_queue_count != 0 && g_fsr_queue_family != queue_family) {
+		// A compute family: never the transfer-only family above.
+		auto& fsr_queues            = queue_create_infos[queue_create_count++];
+		fsr_queues.queueFamilyIndex = g_fsr_queue_family;
+		fsr_queues.queueCount       = g_fsr_queue_count;
+		fsr_queues.pQueuePriorities = queue_priorities.data();
 	}
 	std::printf("Kyty upload DMA queue: %s (KYTY_UPLOAD_DMA)\n",
 	            graphics.transfer_queue_family != static_cast<uint32_t>(-1)
@@ -2332,6 +2387,7 @@ void WindowContext::CreateVulkan() {
 	}
 
 	Dlss::ProbeBinaryImport("before device creation");
+	g_fsr_surface      = static_cast<VkSurfaceKHR>(surface);
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
 	if (graphic_ctx.device == nullptr) {
 		EXIT("Could not create device");
@@ -2372,9 +2428,10 @@ void WindowContext::CreateVulkan() {
 		fsr.game_queue      = static_cast<VkQueue>(graphic_ctx.queue);
 		for (uint32_t i = 0; i < g_fsr_queue_count && i < 3; i++) {
 			vk::Queue queue = nullptr;
-			graphic_ctx.device.getQueue(graphic_ctx.queue_family, g_fsr_first_queue + i, &queue);
-			fsr.extra_queues[i] = static_cast<VkQueue>(queue);
-			fsr.extra_count     = i + 1;
+			graphic_ctx.device.getQueue(g_fsr_queue_family, g_fsr_first_queue + i, &queue);
+			fsr.extra_queues[i]   = static_cast<VkQueue>(queue);
+			fsr.extra_families[i] = g_fsr_queue_family;
+			fsr.extra_count       = i + 1;
 		}
 		fsr.queue_lock = [](bool lock) {
 			if (lock) {

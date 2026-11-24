@@ -12,12 +12,16 @@
 // SDK's signed Vulkan runtime is loaded at run time from ASTROHYBRID_FSR_PATH, else from the folder of
 // this module: amd_fidelityfx_loader_vk.dll (also used by FSR upscaling, fsr.inc) and
 // amd_fidelityfx_framegeneration_vk.dll next to it. Needs a build with KYTY_FFX_SDK_DIR; works on any
-// Vulkan GPU with three spare queues in its graphics family.
+// Vulkan GPU with three spare queues in its graphics family, or in a compute family that can present
+// to the window (GPUs with one graphics queue, such as Intel Arc).
 //
 // ASTROHYBRID_FSRFG=1 (default 0; off with ASTROHYBRID_DLSSG=1): FSR frame generation, one generated
 // frame per rendered frame.
 //  - Three more queues of the graphics family are created (FSR's swapchain needs its own queues for
-//    async compute, composition/present and image acquisition).
+//    async compute, composition/present and image acquisition). A graphics family with too few
+//    queues (Intel Arc has one) gives them from a compute family that presents to the window
+//    instead; the interpolation then runs on the game queue unless ASTROHYBRID_FSRFG_ASYNC=1, so
+//    Kyty's images are not used from another queue family.
 //  - Kyty's swapchain is created through FSR's frame-interpolation swapchain: acquire and present
 //    go through its replacement functions, and the presented image is left in
 //    SHADER_READ_ONLY_OPTIMAL (what that swapchain expects) instead of PRESENT_SRC.
@@ -56,6 +60,7 @@ struct DeviceInfo {
 	uint32_t         queue_family    = 0;
 	VkQueue          game_queue      = VK_NULL_HANDLE;
 	VkQueue          extra_queues[3] = {};
+	uint32_t         extra_families[3] = {}; // family of each extra queue
 	uint32_t         extra_count     = 0;
 	QueueLock        queue_lock      = nullptr;
 };
