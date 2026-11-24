@@ -627,6 +627,15 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 }
 
 void CheckVulkanResult(VkResult result) {
+	if (result >= 0) {
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("SystemOverlay Vulkan error: {} ({})\n",
+	                                      vk::to_string(static_cast<vk::Result>(result)),
+	                                      static_cast<int>(result)));
+	if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+		return;
+	}
 	EXIT_IF(result != VK_SUCCESS);
 }
 
