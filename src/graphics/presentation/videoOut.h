@@ -54,6 +54,7 @@ void                          VideoOutShutdown();
 
 [[nodiscard]] const char* FrameLimitLabel();
 bool CycleFrameLimit();
+bool ToggleFixedPhysicsStep();
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);

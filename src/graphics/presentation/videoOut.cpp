@@ -934,6 +934,8 @@ struct GameStep {
 	uint64_t  last  = 0;
 };
 
+std::atomic<bool> g_fixed_physics_step {false};
+
 // ASTROHYBRID_GAME_SPEED=1 (default off): Astro Bot advances a fixed 1/FrameRate per frame from one
 // global (eboot 0x8ff0040: f64 frame rate, f32 1/rate, u64 microseconds per frame; image +0x400000),
 // so below 60 FPS the game runs in slow motion (30 FPS = half speed). With the switch on, every
@@ -985,6 +987,14 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
 	if (step.ema == 0.0) {
 		return;
 	}
+	if (g_fixed_physics_step.load(std::memory_order_relaxed)) {
+		if (std::abs(*step.fps - 60.0) >= 0.01) {
+			*step.fps = 60.0;
+			*step.dt  = 1.0f / 60.0f;
+			*step.us  = 16666u;
+		}
+		return;
+	}
 	double rate = step.ema;
 	if (limit != 0 && std::abs(rate - limit) <= limit * 0.06) {
 		rate = limit;
@@ -1016,6 +1026,12 @@ bool CycleFrameLimit() {
 	setting.store(choice == FRAME_LIMIT_CUSTOM ? 0u : (choice + 1) % static_cast<uint32_t>(FRAME_LIMITS.size()),
 	              std::memory_order_relaxed);
 	return true;
+}
+
+bool ToggleFixedPhysicsStep() {
+	const bool next = !g_fixed_physics_step.load(std::memory_order_relaxed);
+	g_fixed_physics_step.store(next, std::memory_order_relaxed);
+	return next;
 }
 
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {

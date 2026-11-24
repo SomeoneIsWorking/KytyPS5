@@ -517,6 +517,13 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		switch (event->key.key) {
+			case SDLK_F6:
+				if (pressed) {
+					const bool on = VideoOut::ToggleFixedPhysicsStep();
+					Log::WriteToConsoleAndLog(on ? "Game speed: 60Hz fixed physics step ON (F6 to restore real-time)\n"
+					                             : "Game speed: real-time step restored\n");
+				}
+				return;
 			case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();
