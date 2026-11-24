@@ -1134,6 +1134,13 @@ void AdvanceFrame() noexcept {
 				std::printf("Kyty fault cost: write tracking is slow on this PC (tightening protection calls %.1f us "
 				            "each beyond their pages for %d periods in a row): level %d\n",
 				            fixed, SlowLevelTracker::PeriodsNeeded, level);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+				if (level >= 1) {
+					std::printf("Kyty fault cost: on Windows, even with Memory Integrity off, active VBS/Hyper-V "
+					            "(VirtualizationBasedSecurityStatus=2) adds hypervisor overhead to VirtualProtect; "
+					            "disabling the hypervisor (bcdedit /set hypervisorlaunchtype off) can restore full speed.\n");
+				}
+#endif
 				std::fflush(stdout);
 			}
 		}
