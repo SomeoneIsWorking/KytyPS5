@@ -999,7 +999,9 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
 	if (limit != 0 && std::abs(rate - limit) <= limit * 0.06) {
 		rate = limit;
 	}
-	rate = std::clamp(rate, 20.0, 120.0) / step.scale;
+	// Cap max physics/gameplay dt at 1/30 s (min rate 30 Hz) so heavy laptop/FG drops to 20-28 FPS
+	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
+	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
 	if (std::abs(rate - *step.fps) < 0.75) {
 		return;
 	}
