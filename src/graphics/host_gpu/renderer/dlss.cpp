@@ -26,6 +26,7 @@
 #include <nvsdk_ngx_vk.h>
 #endif
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -33,6 +34,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -107,6 +109,9 @@ void RequiredExtensions(std::vector<const char*>& instance, std::vector<const ch
 // ASTROHYBRID_DLSS_PROBE=1 (diagnostic): a throwaway device with only VK_NVX_binary_import,
 // created through vulkan-1.dll directly; prints whether the driver accepts it at this point.
 void ProbeBinaryImport(const char* when) {
+#if !defined(_WIN32)
+	(void)when;
+#else
 	const char* value = std::getenv("ASTROHYBRID_DLSS_PROBE");
 	if (value == nullptr || std::strcmp(value, "1") != 0) {
 		return;
@@ -186,6 +191,7 @@ void ProbeBinaryImport(const char* when) {
 		destroy_device(device, nullptr);
 	}
 	destroy_instance(instance, nullptr);
+#endif
 }
 
 } // namespace Dlss

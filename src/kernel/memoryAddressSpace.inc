@@ -1931,6 +1931,15 @@ private:
 		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
 		}};
 
+		// AstroHybrid: ranges the host's guest arena already holds as PROT_NONE reservations.
+		// Adopting them as free lets Kyty's mprotect/mmap use them without reserving them first.
+		for (const auto& [start, size]: g_host_placeholders) {
+			EXIT_IF(size == 0);
+			AddFreeUnlocked(start, size);
+			m_owned.emplace_back(start, size);
+			m_adopted.emplace_back(start, size);
+		}
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		std::vector<std::pair<uint64_t, uint64_t>> occupied;
 		FILE*                                      maps = fopen("/proc/self/maps", "r");
