@@ -509,11 +509,13 @@ private:
 	// may not free), images unused for K frames are freed the same way, once per frame, oldest
 	// first, until usage is under the trigger (K/4, at least 2, above the critical mark).
 	// m_frame_ticks: the GC tick each recent frame began at (LRU ticks are GC ticks).
-	[[nodiscard]] bool IdleRetirable(const Image& image, uint64_t frame, uint64_t min_age) const;
+	[[nodiscard]] bool IdleRetirable(const Image& image, uint64_t frame, uint64_t min_age,
+	                                 bool allow_stale_gpu = false) const;
 	void               NoteFrameTick(uint64_t frame, uint64_t tick);
 	// Returns the AccountedSize bytes freed (stops past `enough`).
 	uint64_t           RetireUnusedImages(uint64_t frame, uint64_t min_age, size_t max_count,
-	                                      uint64_t enough, bool idle_pass = false);
+	                                      uint64_t enough, bool idle_pass = false,
+	                                      bool allow_stale_gpu = false);
 	// KYTY_VRAM_IDLE_KEEP_POOLS_MB=<n> (default 0: off): the idle pass (KYTY_VRAM_IDLE_FRAMES)
 	// passes over sampled-only one-level texture arrays of n MiB and more while the device budget
 	// is 12 GiB or more; pressure and budget collection still take them.

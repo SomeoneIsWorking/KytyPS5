@@ -973,6 +973,12 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			alloc_info.requiredFlags  = 0;
 			alloc_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 			result                    = allocate();
+			if (memory_failure(result)) {
+				// Second fallback (#114): drop the device-local preference completely so VMA
+				// allocates directly in host-visible system memory instead of failing OOM.
+				alloc_info.preferredFlags = 0;
+				result                    = allocate();
+			}
 			static std::atomic<uint32_t> reported {0};
 			if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
 				std::fprintf(stderr, "Vulkan: video memory full, %s: %ux%ux%u format=%d layers=%u levels=%u "
