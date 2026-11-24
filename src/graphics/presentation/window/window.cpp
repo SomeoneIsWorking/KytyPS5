@@ -1247,6 +1247,13 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 	}
 
 	SDL_SetWindowTitle(window, text.c_str());
+
+	static const bool fps_log = std::getenv("ASTROHYBRID_FPS_LOG") != nullptr;
+	if (fps_log) {
+		std::fprintf(stderr, "[fps] frame=%llu fps=%.1f\n",
+		             static_cast<unsigned long long>(frame_num), current_fps);
+		std::fflush(stderr);
+	}
 }
 
 } // namespace Libs::Graphics

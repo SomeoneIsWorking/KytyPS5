@@ -58,6 +58,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace Libs {
@@ -90,6 +92,9 @@ KytyGpuNidInfo        g_info[g_row_count];
 KytyGpuHostCallbacks  g_host {};
 std::atomic<State>    g_state {State::Loaded};
 std::mutex            g_lifecycle;
+#if !defined(_WIN32)
+void*                 g_host_module = nullptr;
+#endif
 
 void Log(int level, const char* format, ...) {
 	char text[1024];
@@ -109,7 +114,7 @@ void Log(int level, const char* format, ...) {
 extern "C" {
 
 // One slot per export; the thunks read them with a RIP-relative indirect jump.
-__attribute__((used)) void* g_kyty_gpu_slots[g_row_count];
+__attribute__((used, visibility("hidden"))) void* g_kyty_gpu_slots[g_row_count];
 
 [[noreturn]] void KytyGpuUnboundNid(uint32_t index) {
 	const char* nid      = index < g_row_count ? g_rows[index].nid : "?";
@@ -133,6 +138,12 @@ void* KytyGpuLazyResolve(uint32_t index);
 // Microsoft x64 resolver with a 16-byte aligned stack and its shadow space, restores the
 // registers and jumps to the bound implementation, so the call proceeds as if it had gone there
 // directly. The resolver starts Kyty on first use or stops the process with the NID's name.
+#if defined(_WIN32)
+#define KYTY_GPU_TRAP_INDEX_REGISTER "movl %r11d, %ecx\n\t"
+#else
+#define KYTY_GPU_TRAP_INDEX_REGISTER "movl %r11d, %edi\n\t"
+#endif
+
 __attribute__((naked)) void KytyGpuUnboundTrap() {
 	__asm__ volatile("pushq %rdi\n\t"
 	                 "pushq %rsi\n\t"
@@ -150,7 +161,7 @@ __attribute__((naked)) void KytyGpuUnboundTrap() {
 	                 "movdqu %xmm5, 112(%rsp)\n\t"
 	                 "movdqu %xmm6, 128(%rsp)\n\t"
 	                 "movdqu %xmm7, 144(%rsp)\n\t"
-	                 "movl %r11d, %ecx\n\t"
+	                 KYTY_GPU_TRAP_INDEX_REGISTER
 	                 "callq KytyGpuLazyResolve\n\t"
 	                 "movq %rax, %r11\n\t"
 	                 "movdqu 32(%rsp), %xmm0\n\t"
@@ -577,6 +588,7 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
 		return true;
 	}();
 	bool guest_code = false;
+#if defined(_WIN32)
 	if (guest_loads && access == GpuAccess::Read) {
 		static const HMODULE game = GetModuleHandleW(nullptr);
 		HMODULE              module = nullptr;
@@ -584,6 +596,9 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
 		                                reinterpret_cast<LPCWSTR>(info.exception_address), &module) != 0 &&
 		             module == game;
 	}
+#else
+	(void)guest_loads;
+#endif
 	const GuestLoad::FaultScope guest_load(guest_code ? info.native_context : nullptr);
 	return Libs::LibKernel::Memory::HandleGpuFault(access, info.access_violation_vaddr);
 }
@@ -759,10 +774,17 @@ int ApiStartGraphics() {
 	if (g_host.publish_pad != nullptr) {
 		g_relay = std::thread(Relay);
 	}
+#if defined(_WIN32)
 	if (!Common::HostException::InstallFirstAccessHandler(BridgeGuestAccessFault)) {
 		Log(2, "start_graphics: Kyty's guest memory fault handler could not be installed");
 		return KYTY_GPU_E_STATE;
 	}
+#else
+	if (!Common::HostException::InstallHandler(BridgeGuestAccessFault)) {
+		Log(2, "start_graphics: Kyty's guest memory fault handler could not be installed");
+		return KYTY_GPU_E_STATE;
+	}
+#endif
 	g_state.store(State::Graphics);
 	Log(0, "start_graphics: Kyty renderer running (%lld ms)",
 	    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -875,14 +897,38 @@ const KytyGpuNidInfo* ApiFindNid(const char* nid) {
 std::mutex g_lazy;
 
 const KytyGpuHostCallbacks* FindHost() {
-	const char* name   = std::getenv("KYTY_GPU_HOST_MODULE");
-	HMODULE     module = LoadLibraryA(name != nullptr ? name : KYTY_GPU_HOST_MODULE_DEFAULT);
+	const char* name = std::getenv("KYTY_GPU_HOST_MODULE");
+#if defined(_WIN32)
+	HMODULE module = LoadLibraryA(name != nullptr ? name : KYTY_GPU_HOST_MODULE_DEFAULT);
 	if (module == nullptr) {
 		return nullptr;
 	}
 	const auto entry = reinterpret_cast<KytyGpuHostEntryFn>(
 	    reinterpret_cast<void*>(GetProcAddress(module, KYTY_GPU_HOST_ENTRY)));
 	return entry != nullptr ? entry() : nullptr;
+#else
+	const char* candidates[] = {
+	    name,
+	    KYTY_GPU_HOST_MODULE_DEFAULT,
+	    "libs/" KYTY_GPU_HOST_MODULE_DEFAULT,
+	    "./libs/" KYTY_GPU_HOST_MODULE_DEFAULT,
+	    "astrohybrid_host.so",
+	    "libs/astrohybrid_host.so",
+	    "./libs/astrohybrid_host.so",
+	    nullptr,
+	};
+	void* module = nullptr;
+	for (const char** candidate = candidates; *candidate != nullptr && module == nullptr; ++candidate) {
+		if (**candidate == '\0') continue;
+		module = dlopen(*candidate, RTLD_NOW | RTLD_LOCAL);
+	}
+	if (module == nullptr) {
+		return nullptr;
+	}
+	g_host_module = module;
+	const auto entry = reinterpret_cast<KytyGpuHostEntryFn>(dlsym(module, KYTY_GPU_HOST_ENTRY));
+	return entry != nullptr ? entry() : nullptr;
+#endif
 }
 
 struct Tables {
@@ -903,6 +949,36 @@ const KytyGpuApi g_api = {
 };
 
 } // namespace
+
+#if !defined(_WIN32)
+// The two libSceAgcDriver exports that are AnyPS5 host calls instead of Kyty implementations.
+// kyty_gpu.so is installed as libSceAgcDriver.prx, so it must export them too.
+extern "C" void KytyGpuAstroHdr(void* status) {
+	if (g_host_module == nullptr) {
+		(void)FindHost();
+	}
+	if (g_host_module == nullptr) {
+		return;
+	}
+	using Fn = void (*)(void*);
+	if (auto fn = reinterpret_cast<Fn>(dlsym(g_host_module, "AstroHybridHostHdr_nid_no_patch"))) {
+		fn(status);
+	}
+}
+
+extern "C" void KytyGpuAstroToneMapPeak(float nits) {
+	if (g_host_module == nullptr) {
+		(void)FindHost();
+	}
+	if (g_host_module == nullptr) {
+		return;
+	}
+	using Fn = void (*)(float);
+	if (auto fn = reinterpret_cast<Fn>(dlsym(g_host_module, "AstroHybridNoteReportedToneMapPeak_nid_no_patch"))) {
+		fn(nits);
+	}
+}
+#endif
 
 // Game code reached an export no host has bound yet: AstroBot.exe loads the shims and calls
 // straight in. Find the host module, bind the exports and start the renderer, once.
@@ -933,6 +1009,24 @@ extern "C" __attribute__((used)) void* KytyGpuLazyResolve(uint32_t index) {
 		KytyGpuUnboundNid(index);
 	}
 	return g_kyty_gpu_slots[index];
+}
+
+// A normal-name entry point for the host's libkernel: unlike the NID exports it does not put
+// the kernel memory NIDs into the ELF global scope (where they would shadow libkernel's own
+// symbols), and it binds the slot first if this is the first game call.
+extern "C" KYTY_GPU_EXPORT void* KytyGpuGetNid(const char* nid) {
+	if (nid == nullptr) {
+		return nullptr;
+	}
+	for (uint32_t i = 0; i < g_row_count; ++i) {
+		if (std::strcmp(g_rows[i].nid, nid) == 0) {
+			if (g_info[i].bound == 0) {
+				(void)KytyGpuLazyResolve(i);
+			}
+			return g_kyty_gpu_slots[i];
+		}
+	}
+	return nullptr;
 }
 
 extern "C" KYTY_GPU_EXPORT const KytyGpuApi* KytyGpuGetApi(uint32_t abi_version) {
