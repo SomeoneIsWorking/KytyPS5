@@ -13,7 +13,7 @@
 // prototypes only give the function types. Only kyty_emulator has 3rdparty/xess on its include
 // path (CMakeLists.txt); the unit-test targets that compile every renderer source get the stubs
 // at the end of this file.
-#if __has_include(<xess/xess_vk.h>)
+#if defined(_WIN32) && __has_include(<xess/xess_vk.h>)
 #define KYTY_XESS_HEADERS 1
 #include <xess/xess.h>
 #include <xess/xess_vk.h>
@@ -21,6 +21,7 @@
 #define KYTY_XESS_HEADERS 0
 #endif
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -28,6 +29,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 
 #include <array>
 #include <atomic>
