@@ -941,6 +941,13 @@ static uint32_t IdleFlushMinDraws() {
 	return static_cast<uint32_t>(g_idle_flush_draws.Get());
 }
 
+// KYTY_IDLE_FLUSH_REFRESH_US (default 200, 0 = every 4th draw as before): MaybeFlushIdleGpu
+// queries the GPU timeline (vkGetSemaphoreCounterValue, an ioctl on RADV) at most once per this
+// many microseconds. Every 4th draw made it ~420 queries per frame at the Sky Garden start.
+static Live::Switch g_idle_flush_refresh_us("KYTY_IDLE_FLUSH_REFRESH_US", [](const char* value) -> int64_t {
+	return value != nullptr ? static_cast<int64_t>(std::strtoull(value, nullptr, 10)) : 200;
+});
+
 void CommandProcessor::MaybeFlushIdleGpu() {
 	// A draw or dispatch just recorded writes a page the command processor reads back later (e.g.
 	// indirect arguments): submit it now, outside a rendering instance, so that read waits for
@@ -970,9 +977,18 @@ void CommandProcessor::MaybeFlushIdleGpu() {
 	}
 	auto& master = scheduler.GetMasterSemaphore();
 	if (master.KnownGpuTick() + 1u < current) {
-		// Refresh the timeline value only every few draws (a driver query).
+		// Refresh the timeline value only every few draws (a driver query), and at most once per
+		// KYTY_IDLE_FLUSH_REFRESH_US.
 		if ((m_idle_flush_draws % 4u) != 0) {
 			return;
+		}
+		if (const auto interval = static_cast<uint64_t>(g_idle_flush_refresh_us.Get()) * 1000u;
+		    interval != 0) {
+			const auto now = CpNowNs();
+			if (now - m_idle_flush_refresh_ns < interval) {
+				return;
+			}
+			m_idle_flush_refresh_ns = now;
 		}
 		master.Refresh();
 		if (master.KnownGpuTick() + 1u < current) {

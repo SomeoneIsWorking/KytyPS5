@@ -495,6 +495,7 @@ private:
 	// MaybeFlushIdleGpu: recording tick being counted and its draws/dispatches so far.
 	uint64_t  m_idle_flush_tick             = 0;
 	uint32_t  m_idle_flush_draws            = 0;
+	uint64_t  m_idle_flush_refresh_ns       = 0; // last timeline query (KYTY_IDLE_FLUSH_REFRESH_US)
 	// Draws recorded in the current graphics slice (MaybeYieldSlice).
 	uint32_t  m_slice_draws                 = 0;
 
