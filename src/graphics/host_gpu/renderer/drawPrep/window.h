@@ -64,6 +64,23 @@ public:
 		return m_slots[seq & m_mask].payload;
 	}
 
+	// A completed/claimed slot needs only an acquire load, not a locked
+	// read-modify-write on a worker's cache line. On a racing claim the
+	// failed CAS acquires the observed state, including Done.
+	enum class HeadResult { SelfClaimed, Done, Pending };
+
+	[[nodiscard]] HeadResult ClaimOrObserveHead() noexcept {
+		const auto head = Head();
+		auto& state = m_slots[head & m_mask].state;
+		auto observed = state.load(std::memory_order_acquire);
+		if (observed == Encode(head, State::Published) &&
+		    state.compare_exchange_strong(observed, Encode(head, State::Claimed),
+		                                  std::memory_order_acq_rel, std::memory_order_acquire)) {
+			return HeadResult::SelfClaimed;
+		}
+		return observed == Encode(head, State::Done) ? HeadResult::Done : HeadResult::Pending;
+	}
+
 	// Claims the head for the producer when no worker has; true when it did.
 	[[nodiscard]] bool TryClaimHead() noexcept {
 		const auto head     = Head();
