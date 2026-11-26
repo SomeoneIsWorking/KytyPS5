@@ -128,6 +128,15 @@ uint32_t TextureBindingMemo::SlotCount() {
 	return slots;
 }
 
+// Default and recommended memo sizes are powers of two. Use the identical
+// low-bit index without a variable integer division on every binding lookup.
+// Explicit non-power-of-two KYTY_TEXTURE_MEMO_SLOTS values keep modulo semantics.
+uint32_t TextureBindingMemo::SlotIndex(uint64_t hash) {
+	const auto count = SlotCount();
+	const auto mask = count - 1u;
+	return static_cast<uint32_t>((count & mask) == 0 ? hash & mask : hash % count);
+}
+
 TextureBindingMemo::TextureBindingMemo() = default;
 TextureBindingMemo::~TextureBindingMemo() = default;
 
@@ -229,19 +238,23 @@ bool TextureBindingMemo::FindHint(const Key& key, uint64_t hash, uint64_t& tag) 
 	if (entries == nullptr) {
 		return false;
 	}
-	const auto& entry  = entries[hash % SlotCount()];
-	const auto  packed = PackKey(key);
-	const auto  before = entry.seq.load(std::memory_order_acquire);
+	const auto& entry = entries[SlotIndex(hash)];
+	const auto before = entry.seq.load(std::memory_order_acquire);
 	if ((before & 1u) != 0) {
 		return false; // being rewritten
 	}
 	const auto found = entry.published_tag.load(std::memory_order_relaxed);
-	bool       same  = found != 0;
+	if (found == 0) {
+		return false; // empty slot: no need to pack or read the key
+	}
+	const auto packed = PackKey(key);
 	for (uint32_t i = 0; i < KeyWords; i++) {
-		same = entry.packed_key[i].load(std::memory_order_relaxed) == packed[i] && same;
+		if (entry.packed_key[i].load(std::memory_order_relaxed) != packed[i]) {
+			return false; // a miss is always safe; the CP resolves it normally
+		}
 	}
 	std::atomic_thread_fence(std::memory_order_acquire);
-	if (!same || entry.seq.load(std::memory_order_relaxed) != before) {
+	if (entry.seq.load(std::memory_order_relaxed) != before) {
 		return false;
 	}
 	tag = found;
@@ -285,7 +298,7 @@ uint32_t TextureBindingMemo::TryResolveRun(TextureCache& cache, std::span<const 
 	std::scoped_lock lock {cache.m_lock};
 	const auto       tick = cache.m_scheduler.CurrentTick();
 	for (; hits < bindings.size(); hits++) {
-		const auto slot  = static_cast<uint32_t>(hashes[hits] % SlotCount());
+		const auto slot  = SlotIndex(hashes[hits]);
 		auto&      entry = m_entries[slot];
 		if (tags[hits] == 0 || entry.tag != tags[hits]) {
 			break;
@@ -321,7 +334,7 @@ bool TextureBindingMemo::TryResolve(TextureCache& cache, const Key& key, uint64_
 		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureBindingMemoMisses);
 		return false;
 	}
-	const auto slot  = static_cast<uint32_t>(hash % SlotCount());
+	const auto slot  = SlotIndex(hash);
 	auto&      entry = m_entries[slot];
 	// A hint naming this entry's tag proves the key (FindHint); otherwise compare it.
 	const bool hinted = tag_hint != 0 && entry.tag == tag_hint;
@@ -451,7 +464,7 @@ void TextureBindingMemo::Record(TextureCache& cache, const Key& key, uint64_t ha
 		std::printf("TextureBindingMemo: %u entries (%zu KiB)\n", SlotCount(),
 		            static_cast<size_t>(SlotCount()) * sizeof(Entry) / 1024u);
 	}
-	const auto slot  = static_cast<uint32_t>(hash % SlotCount());
+	const auto slot  = SlotIndex(hash);
 	auto&      entry = m_entries[slot];
 	// FindHint's readers: odd while the key and tag change (the fence orders the odd value before
 	// the new words), even again once both are stored (release).
@@ -490,7 +503,7 @@ const TextureBindingMemo::Entry* TextureBindingMemo::ViewEntry(const TextureBind
 	    binding.desc.type != TextureCache::BindingType::Texture) {
 		return nullptr;
 	}
-	const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+	const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 	if (entry.tag != binding.memo_tag || entry.image != binding.image_id || entry.view == nullptr) {
 		return nullptr;
 	}
@@ -560,7 +573,7 @@ bool TextureBindingMemo::TryRepeatResolve(TextureCache& cache, std::span<Texture
 	}
 	// KYTY_CP_COMMIT=texdcc: DCC certificates first, outside the lock (as TryResolve checks them).
 	for (const auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		if (binding.memo_tag != 0 && entry.tag == binding.memo_tag && entry.dcc &&
 		    !DccStateHolds(cache, entry)) {
 			return false;
@@ -568,7 +581,7 @@ bool TextureBindingMemo::TryRepeatResolve(TextureCache& cache, std::span<Texture
 	}
 	std::scoped_lock lock {cache.m_lock};
 	for (const auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		if (binding.memo_tag == 0 || entry.tag != binding.memo_tag || entry.image != binding.image_id) {
 			return false;
 		}
@@ -590,7 +603,7 @@ bool TextureBindingMemo::TryRepeatResolve(TextureCache& cache, std::span<Texture
 	}
 	const auto tick = cache.m_scheduler.CurrentTick();
 	for (const auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		if (!entry.null_image) {
 			auto& image              = cache.m_slot_images[entry.image];
 			image.tick_accessed_last = tick;
@@ -613,7 +626,7 @@ uint32_t TextureBindingMemo::RepeatResolveFailure(TextureCache&                 
 		return 2;
 	}
 	for (const auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		if (binding.memo_tag != 0 && entry.tag == binding.memo_tag && entry.dcc &&
 		    !cache.MetadataStateHolds(entry.dcc_noop)) {
 			return 1;
@@ -621,7 +634,7 @@ uint32_t TextureBindingMemo::RepeatResolveFailure(TextureCache&                 
 	}
 	std::scoped_lock lock {cache.m_lock};
 	for (const auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		if (binding.memo_tag == 0 || entry.tag != binding.memo_tag || entry.image != binding.image_id) {
 			return 2;
 		}
@@ -655,7 +668,7 @@ bool TextureBindingMemo::TryRepeatViews(TextureCache& cache, std::span<TextureBi
 	}
 	std::scoped_lock lock {cache.m_lock};
 	for (const auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		if (binding.memo_tag == 0 || binding.desc.type != TextureCache::BindingType::Texture ||
 		    entry.tag != binding.memo_tag || entry.image != binding.image_id ||
 		    entry.view == nullptr) {
@@ -678,7 +691,7 @@ bool TextureBindingMemo::TryRepeatViews(TextureCache& cache, std::span<TextureBi
 		return true;
 	}
 	for (auto& binding: bindings) {
-		const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 		cache.TouchImage(cache.m_slot_images[binding.image_id]);
 		binding.image_view = entry.view;
 	}
@@ -690,7 +703,7 @@ vk::ImageView TextureBindingMemo::EntryView(const TextureBinding& binding) const
 	if (!m_entries || binding.memo_tag == 0) {
 		return nullptr;
 	}
-	const auto& entry = m_entries[binding.memo_slot % SlotCount()];
+	const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 	return entry.tag == binding.memo_tag ? entry.view : nullptr;
 }
 
@@ -699,7 +712,7 @@ void TextureBindingMemo::RecordView(const TextureBinding& binding, vk::ImageView
 	    binding.desc.type != TextureCache::BindingType::Texture) {
 		return;
 	}
-	auto& entry = m_entries[binding.memo_slot % SlotCount()];
+	auto& entry = m_entries[SlotIndex(binding.memo_slot)];
 	if (entry.tag == binding.memo_tag && entry.image == binding.image_id) {
 		entry.view = view;
 	}
