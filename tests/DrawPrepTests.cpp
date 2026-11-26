@@ -780,11 +780,16 @@ void TestWindowSingleThread() {
 	auto*    item = window.TryClaim(seq);
 	Check(item != nullptr && seq == 0 && item->input == 0, "a worker claims the oldest slot");
 	Check(!window.TryClaimHead(), "the producer cannot claim a worker's slot");
+	Check(window.ClaimOrObserveHead() == DrawPrep::Window<Item>::HeadResult::Pending,
+	      "observing a worker's claimed slot reports pending");
 	Check(!window.HeadDone(), "a claimed slot is not done");
 	window.Complete(seq);
 	Check(window.HeadDone(), "a completed head is done");
+	Check(window.ClaimOrObserveHead() == DrawPrep::Window<Item>::HeadResult::Done,
+	      "observing a completed slot does not claim it again");
 	window.Retire();
-	Check(window.TryClaimHead(), "the producer claims an unclaimed head");
+	Check(window.ClaimOrObserveHead() == DrawPrep::Window<Item>::HeadResult::SelfClaimed,
+	      "the producer claims an unclaimed head");
 	window.Retire();
 	auto* third = window.TryClaim(seq);
 	Check(third != nullptr && seq == 2, "workers skip positions the producer took");
@@ -832,14 +837,17 @@ void TestWindowConcurrent(uint32_t capacity, uint32_t workers, uint64_t items) {
 	bool     result_ok    = true;
 	const auto retire_head = [&] {
 		auto& item = window.HeadPayload();
-		if (window.TryClaimHead()) {
+		const auto result = window.ClaimOrObserveHead();
+		if (result == DrawPrep::Window<Item>::HeadResult::SelfClaimed) {
 			item.output      = Work(item.input);
 			item.prepared_by = 0;
 			item.preparations++;
 			self++;
 		} else {
-			while (!window.HeadDone()) {
-				std::this_thread::yield();
+			if (result != DrawPrep::Window<Item>::HeadResult::Done) {
+				while (!window.HeadDone()) {
+					std::this_thread::yield();
+				}
 			}
 			by_workers++;
 		}
