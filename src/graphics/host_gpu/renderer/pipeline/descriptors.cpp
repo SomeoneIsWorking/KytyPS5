@@ -1862,6 +1862,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		OwnedCounters::Add(DrawPrep::GetBindingTotals().ranges_used, 1);
 	}
 	const bool verify = use_plan && DrawPrep::BindingsVerifyMode() != 0;
+	const bool prefetch_at_find = cache.CanPrefetchReadBinding(true);
 	const auto& graphics = m_context.GetGraphics();
 	const uint64_t unbounded_read_limit = std::min<uint64_t>(
 	    uint64_t {256} * 1024 * 1024,
@@ -1944,9 +1945,11 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			// decode the V# here, so the plan and serial ranges above stay as they are.
 			size = unbounded_read_limit;
 		}
-		if (const auto& resource = program.info.buffers[i]; !resource.written && !resource.formatted) {
-			// KYTY_CP_BINDING_BATCH_PREFETCH=find (BufferCache::PrefetchReadBinding).
-			cache.PrefetchReadBinding(address, size, true);
+		if (prefetch_at_find) {
+			const auto& resource = program.info.buffers[i];
+			if (!resource.written && !resource.formatted) {
+				cache.PrefetchReadBindingHint(address, size);
+			}
 		}
 		BufferLookupStats::PartScope find_scope(BufferLookupStats::Part::FindCall);
 		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
@@ -2234,11 +2237,14 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// KYTY_CP_BINDING_BATCH_PREFETCH: the memo slots of every read binding first, so their cache
 	// misses overlap (a hint only; the lookups below are unchanged).
 	BufferLookupStats::PartScope prefetch_scope(BufferLookupStats::Part::Prefetch);
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& source   = prepared.buffer_sources[i];
-		const auto& resource = program.info.buffers[i];
-		if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted) {
-			m_context.GetBufferCache().PrefetchReadBinding(source.address, source.size);
+	auto& cache = m_context.GetBufferCache();
+	if (cache.CanPrefetchReadBinding()) {
+		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+			const auto& source   = prepared.buffer_sources[i];
+			const auto& resource = program.info.buffers[i];
+			if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted) {
+				cache.PrefetchReadBindingHint(source.address, source.size);
+			}
 		}
 	}
 	prefetch_scope.Stop();
@@ -2246,13 +2252,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
 	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		uint32_t   buffer_offset = 0;
-		const auto ranges_start  = program.info.buffers[i].written ? BufferLookupStats::Now() : 0;
-		const auto* written      = ResolveWrittenRanges(m_context, *prepared.runtime, prepared, i,
-		                                                write_ranges_evaluated, write_scratch);
-		if (ranges_start != 0) {
-			BufferLookupStats::AddPart(BufferLookupStats::Part::WriteRanges,
-			                           BufferLookupStats::Now() - ranges_start);
+		uint32_t buffer_offset = 0;
+		const std::vector<GuestRange>* written = nullptr;
+		// Read-only bindings return nullptr without consulting the write proof.
+		if (program.info.buffers[i].written) {
+			const auto ranges_start = BufferLookupStats::Now();
+			written = ResolveWrittenRanges(m_context, *prepared.runtime, prepared, i,
+			                               write_ranges_evaluated, write_scratch);
+			if (ranges_start != 0) {
+				BufferLookupStats::AddPart(BufferLookupStats::Part::WriteRanges,
+				                           BufferLookupStats::Now() - ranges_start);
+			}
 		}
 		const bool uniform_view = uniform_binding != nullptr &&
 		                          std::ranges::binary_search(uniform_binding->resources, i);
