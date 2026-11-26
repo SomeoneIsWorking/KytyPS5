@@ -378,14 +378,25 @@ private:
 		if (size == 0 || vaddr >= TRACKER_ADDRESS_SIZE || size > TRACKER_ADDRESS_SIZE - vaddr) {
 			return 0;
 		}
-		uint64_t   sum  = 0;
-		const auto last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
-		for (auto index = vaddr / TRACKER_REGION_SIZE; index <= last; index++) {
-			const auto* manager = m_regions[index].load(std::memory_order_acquire);
-			if (manager == nullptr) {
+		const auto first = vaddr / TRACKER_REGION_SIZE;
+		const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		const auto* manager = m_regions[first].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			return 0;
+		}
+		// Most small buffer bindings cover just one region. Avoid the loop's
+		// initial sum and backedge on this path. Keep exactly the same acquire
+		// reads and range order; a missing region still invalidates the sum.
+		uint64_t sum = value(*manager);
+		if (first == last) {
+			return sum;
+		}
+		for (auto index = first + 1; index <= last; index++) {
+			const auto* next = m_regions[index].load(std::memory_order_acquire);
+			if (next == nullptr) {
 				return 0;
 			}
-			sum += value(*manager);
+			sum += value(*next);
 		}
 		return sum;
 	}

@@ -2114,6 +2114,22 @@ void TestRangeSignatureAcrossRegions() {
   const auto both = span();
   Check(both != 0, "a range over two existing regions has no signature");
   const auto first_only = tracker.RangeSignature(boundary - page_size, page_size);
+  const auto second_only = tracker.RangeSignature(boundary, page_size);
+  const auto first_dirty = tracker.RangeDirtiedSignature(boundary - page_size, page_size);
+  const auto second_dirty = tracker.RangeDirtiedSignature(boundary, page_size);
+  Check(tracker.RangeSignature(boundary - 1, 1) == first_only &&
+            tracker.RangeSignature(boundary, 1) == second_only &&
+            tracker.RangeSignature(boundary - 1, 2) == first_only + second_only,
+        "one-byte and boundary-spanning signatures disagree");
+  Check(tracker.RangeDirtiedSignature(boundary - 1, 1) == first_dirty &&
+            tracker.RangeDirtiedSignature(boundary, 1) == second_dirty &&
+            tracker.RangeDirtiedSignature(boundary - 1, 2) == first_dirty + second_dirty,
+        "one-byte and boundary-spanning dirtying signatures disagree");
+  Check(tracker.RangeSignature(boundary, 0) == 0 &&
+            tracker.RangeDirtiedSignature(boundary, 0) == 0 &&
+            tracker.RangeSignature(TRACKER_ADDRESS_SIZE - 1, 2) == 0 &&
+            tracker.RangeDirtiedSignature(TRACKER_ADDRESS_SIZE - 1, 2) == 0,
+        "invalid ranges must have no signature");
   WriteFault(tracker, boundary + 8);
   const auto second = span();
   Check(second > both && tracker.RangeSignature(boundary - page_size, page_size) == first_only,
