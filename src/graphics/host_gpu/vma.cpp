@@ -63,16 +63,14 @@ uint64_t BudgetCapBytes() {
 // ~25 2048^2 BC7 images. KYTY_NATIVE_IMAGE_POOL=0 disables the pool (it is on by default);
 // KYTY_NATIVE_IMAGE_POOL_MB (default 1024, at most an eighth of the device budget) and
 // KYTY_NATIVE_IMAGE_POOL_COUNT (default 1024) bound the retained images.
-uint64_t RetiredImageByteLimit(const GraphicContext& graphics) {
+uint64_t RetiredImageByteLimit(uint64_t budget) {
 	static const uint64_t configured = [] {
 		const auto* value = std::getenv("KYTY_NATIVE_IMAGE_POOL_MB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 1024ull) * 1024ull * 1024ull;
 	}();
-	static const uint64_t limit = [&graphics] {
-		const auto budget = graphics.GetTotalMemoryBudget();
-		return budget != 0 ? std::min(configured, budget / 8) : configured;
-	}();
-	return limit;
+	// The driver budget can shrink when another application starts using VRAM.
+	// Cache only the configured ceiling, never the first device budget.
+	return budget != 0 ? std::min(configured, budget / 8) : configured;
 }
 
 size_t RetiredImageCountLimit() {
@@ -155,13 +153,20 @@ std::chrono::milliseconds RetiredImageIdleLimit() {
 // The native image pool keeps nothing while device usage is at this mark: the planning budget, or
 // with KYTY_VRAM_GC_BUDGET the image collector's trigger (it frees cached images there; holding
 // retired native images instead would only move the pressure).
-bool PoolPressure(const GraphicContext& graphics) {
+bool PoolPressure(const GraphicContext& graphics, uint64_t* planning_budget = nullptr) {
 	if (!graphics.CanReportMemoryUsage()) {
+		if (planning_budget != nullptr) {
+			*planning_budget = graphics.GetTotalMemoryBudget();
+		}
 		return false;
 	}
-	const auto budget = graphics.GetTotalMemoryBudget();
-	const auto mark   = VramBudget::GcEnabled() ? VramBudget::ImageTrigger(budget) : budget;
-	return graphics.GetDeviceMemoryUsage() >= mark;
+	uint64_t usage = 0;
+	const auto budget = graphics.GetTotalMemoryBudget(&usage);
+	if (planning_budget != nullptr) {
+		*planning_budget = budget;
+	}
+	const auto mark = VramBudget::GcEnabled() ? VramBudget::ImageTrigger(budget) : budget;
+	return usage >= mark;
 }
 
 bool CanRecycleImage(const vk::ImageCreateInfo& info) {
@@ -796,11 +801,13 @@ void GraphicContext::ReportVramStats() {
 		pool_bytes = m_retired_image_bytes;
 		pool_count = m_retired_images.size();
 	}
+	uint64_t pool_usage = 0;
+	const auto pool_budget = GetTotalMemoryBudget(&pool_usage);
 	VramStats::Line("native image pool: %.1f MiB in %zu images (limit %.1f MiB / %zu, %s); "
 	                "device usage %.1f of budget %.1f MiB (GetTotalMemoryBudget)",
-	                ToMiB(pool_bytes), pool_count, ToMiB(RetiredImageByteLimit(*this)),
+	                ToMiB(pool_bytes), pool_count, ToMiB(RetiredImageByteLimit(pool_budget)),
 	                RetiredImageCountLimit(), NativeImagePoolEnabled() ? "on" : "off",
-	                ToMiB(GetDeviceMemoryUsage()), ToMiB(GetTotalMemoryBudget()));
+	                ToMiB(pool_usage), ToMiB(pool_budget));
 	// The driver's local memory (outside VMA) follows the largest per-invocation footprint.
 	const auto function_storage = VramStats::FunctionStorageMax();
 	VramStats::Line("Function-storage arrays: largest per invocation %llu bytes declared, %llu bytes given to "
@@ -849,7 +856,10 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 	return count;
 }
 
-uint64_t GraphicContext::GetTotalMemoryBudget() const {
+uint64_t GraphicContext::GetTotalMemoryBudget(uint64_t* usage_out) const {
+	if (usage_out != nullptr) {
+		*usage_out = 0;
+	}
 	if (allocator == nullptr) {
 		return 0;
 	}
@@ -871,6 +881,9 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 			budget += CanReportMemoryUsage() ? budgets[heap].budget : properties.size;
 			usage += CanReportMemoryUsage() ? budgets[heap].usage : 0;
 		}
+	}
+	if (usage_out != nullptr) {
+		*usage_out = usage;
 	}
 	if (const auto cap = BudgetCapBytes(); cap != 0) {
 		budget = std::min(budget, cap);
@@ -1075,27 +1088,32 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	}
 	bool retained = false;
 	if (image.pool_eligible && NativeImagePoolEnabled()) {
-		const bool pressure = PoolPressure(*this);
+		uint64_t planning_budget = 0;
+		const bool pressure = PoolPressure(*this, &planning_budget);
 		if (pressure) {
 			ClearRetiredImages();
 		} else {
 			VmaAllocationInfo allocation_info {};
 			vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);
 			const auto bytes       = static_cast<uint64_t>(allocation_info.size);
-			const auto byte_limit  = RetiredImageByteLimit(*this);
+			const auto byte_limit  = RetiredImageByteLimit(planning_budget);
 			const auto count_limit = RetiredImageCountLimit();
-			if (bytes <= byte_limit && count_limit != 0) {
-				std::scoped_lock lock(m_retired_image_mutex);
-				while (!m_retired_images.empty() &&
-				       (m_retired_images.size() >= count_limit ||
-				        bytes > byte_limit - m_retired_image_bytes)) {
-					const auto oldest = m_retired_images.front();
-					DestroyNativeImage(allocator, oldest.image, oldest.allocation);
-					m_retired_image_bytes -= oldest.bytes;
-					Profiler::CountFrameEvent(Profiler::FrameEvent::NativeImagePoolRemovedBytes,
-					                          oldest.bytes);
-					m_retired_images.erase(m_retired_images.begin());
-				}
+			const bool keep        = bytes <= byte_limit && count_limit != 0;
+			std::scoped_lock lock(m_retired_image_mutex);
+			// Trim an already oversized pool even when this image is too large to keep.
+			// Check the existing byte count before subtracting to avoid unsigned underflow.
+			while (!m_retired_images.empty() &&
+			       (m_retired_image_bytes > byte_limit ||
+			        (keep && (m_retired_images.size() >= count_limit ||
+			                  bytes > byte_limit - m_retired_image_bytes)))) {
+				const auto oldest = m_retired_images.front();
+				DestroyNativeImage(allocator, oldest.image, oldest.allocation);
+				m_retired_image_bytes -= oldest.bytes;
+				Profiler::CountFrameEvent(Profiler::FrameEvent::NativeImagePoolRemovedBytes,
+				                          oldest.bytes);
+				m_retired_images.erase(m_retired_images.begin());
+			}
+			if (keep) {
 				m_retired_images.push_back({image.pool_create_info, image.image, image.allocation, bytes,
 				                            std::chrono::steady_clock::now()});
 				m_retired_image_bytes += bytes;
