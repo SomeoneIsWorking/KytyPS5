@@ -194,6 +194,7 @@ private:
 	// launches without counters were +5.7% fps (Sky Garden, ABBA) but mixed elsewhere (launch
 	// noise of 5-10% on the pirate island), so the default stays.
 	[[nodiscard]] static uint32_t SlotCount();
+	[[nodiscard]] static uint32_t SlotIndex(uint64_t hash);
 	static constexpr uint32_t KeyWords = 8;
 	using PackedKey                    = std::array<uint64_t, KeyWords>;
 
