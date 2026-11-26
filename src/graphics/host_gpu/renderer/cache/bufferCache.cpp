@@ -3909,10 +3909,17 @@ void BufferCache::PrintWrittenEpochSummary() {
 	totals.printed_ns = now;
 }
 
+bool BufferCache::CanPrefetchReadBinding(bool at_find) const noexcept {
+	return m_binding_memo != nullptr && g_binding_batch_prefetch.Get() == (at_find ? 2 : 1);
+}
+
 void BufferCache::PrefetchReadBinding(uint64_t vaddr, uint64_t size, bool at_find) const noexcept {
-	if (m_binding_memo == nullptr || g_binding_batch_prefetch.Get() != (at_find ? 2 : 1)) {
-		return;
+	if (CanPrefetchReadBinding(at_find)) {
+		PrefetchReadBindingHint(vaddr, size);
 	}
+}
+
+void BufferCache::PrefetchReadBindingHint(uint64_t vaddr, uint64_t size) const noexcept {
 	const auto* slot =
 	    &m_binding_memo[static_cast<size_t>(BindingMemoHash(vaddr, size) >> m_binding_memo_shift)];
 #if defined(__clang__) || defined(__GNUC__)

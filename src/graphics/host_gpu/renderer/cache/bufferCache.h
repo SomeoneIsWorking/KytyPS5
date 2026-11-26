@@ -167,6 +167,10 @@ public:
 	// FindBuffers for each read binding it discovers (before the stages' image work), instead of a
 	// separate pass in RebindBuffers. `at_find` says which caller asks.
 	void PrefetchReadBinding(uint64_t vaddr, uint64_t size, bool at_find = false) const noexcept;
+	// Snapshot the hint policy once per stage; memo storage has cache lifetime.
+	[[nodiscard]] bool CanPrefetchReadBinding(bool at_find = false) const noexcept;
+	// Only call after CanPrefetchReadBinding returned true for this cache.
+	void PrefetchReadBindingHint(uint64_t vaddr, uint64_t size) const noexcept;
 	// A writable binding whose shader can only write `written` (sub-ranges of [vaddr, vaddr +
 	// size), e.g. from a write-range proof): the whole range is synchronized as for any binding,
 	// but only `written` becomes GPU-owned (dirty, protected, write-ticked).
