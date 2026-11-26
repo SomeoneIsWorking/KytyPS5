@@ -1346,7 +1346,9 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadReuseHits);
 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadBytesAvoided,
 				                          data.size_bytes());
-				return last.allocation;
+				// A same-tick cache hit is not a new upload. Let descriptor reuse
+				// and push-shadow comparisons recognize its existing allocation.
+				return reused(last.allocation);
 			}
 			const auto allocation = NativeUpload(m_context, data);
 			last.words.assign(data.begin(), data.end());
