@@ -109,11 +109,16 @@ bool PlanShaderData(const CompiledShaderInfo& program, const ResourceSnapshot& r
 	     layout.MipStatsOffsetDword() + layout.mip_stats_count > dwords)) {
 		return false;
 	}
-	shader_data.clear();
-	shader_data.reserve(dwords);
-	AppendUserShaderData(program, resources, shader_data);
+	// Reset() deliberately keeps the stage's allocation and size. Overwrite
+	// the surviving user-data prefix directly and zero the remaining words
+	// once, rather than clearing, appending, resizing and zeroing again.
 	shader_data.resize(dwords);
-	std::fill(shader_data.begin() + layout.memory_offset_dword, shader_data.end(), 0);
+	const auto prefix = std::min<size_t>(layout.user_data_registers.size(),
+	                                    layout.memory_offset_dword);
+	for (size_t i = 0; i < prefix; ++i) {
+		shader_data[i] = resources.user_data[layout.user_data_registers[i] - program.user_data_base];
+	}
+	std::fill(shader_data.begin() + prefix, shader_data.end(), 0);
 	mip_stats_active = WriteMipStatsFields(program, resources, shader_data);
 	return true;
 }
