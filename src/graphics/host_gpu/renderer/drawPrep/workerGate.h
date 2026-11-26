@@ -211,7 +211,7 @@ void RunPreparationWorker(WorkerGate& gate, WindowT& window, uint32_t index, uin
                           OnColdWake&& on_cold_wake) {
 	const bool hot        = gate.Hot(index);
 	const auto spin_limit = hot ? hot_spin_ns : cold_spin_ns;
-	auto       idle_start = WorkerNowNs();
+	auto       idle_start = spin_limit != 0 ? WorkerNowNs() : uint64_t {0};
 	uint32_t   spins      = 0;
 	while (!stop.load(std::memory_order_acquire)) {
 		uint64_t seq = 0;
@@ -220,13 +220,15 @@ void RunPreparationWorker(WorkerGate& gate, WindowT& window, uint32_t index, uin
 				on_cold_wake();
 			}
 			prepare(*slot, seq);
-			idle_start = WorkerNowNs();
+			idle_start = spin_limit != 0 ? WorkerNowNs() : uint64_t {0};
 			spins      = 0;
 			continue;
 		}
-		WorkerRelax();
-		if ((++spins & 255u) != 0u || WorkerNowNs() - idle_start < spin_limit) {
-			continue;
+		if (spin_limit != 0) {
+			WorkerRelax();
+			if ((++spins & 255u) != 0u || WorkerNowNs() - idle_start < spin_limit) {
+				continue;
+			}
 		}
 		if (hot) {
 			gate.ParkHot([&window] { return window.HasClaimable(); }, stop);
@@ -234,7 +236,7 @@ void RunPreparationWorker(WorkerGate& gate, WindowT& window, uint32_t index, uin
 			gate.ParkCold([&window, &gate] { return window.Unclaimed() >= gate.WakeBacklog(); },
 			              stop);
 		}
-		idle_start = WorkerNowNs();
+		idle_start = spin_limit != 0 ? WorkerNowNs() : uint64_t {0};
 	}
 }
 

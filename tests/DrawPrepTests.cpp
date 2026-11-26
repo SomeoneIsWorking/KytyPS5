@@ -2016,6 +2016,15 @@ int main(int argc, char** argv) {
 	TestWorkerGateBasics();
 	TestAwaitHead();
 	TestWorkerGateStress();
+	{
+		PipelineConfig config;
+		config.hot = 1;
+		config.hot_spin_ns = 0;
+		config.cold_spin_ns = 0;
+		config.cold_token = true;
+		const auto result = RunPipeline(config, UniformShape(10000, 2000, 2000, 97, true));
+		Check(result.ok, "zero-spin workers preserve ordered exactly-once preparation");
+	}
 	TestColdTokenStranded();
 	TestColdTokenStress();
 	TestStealStress();
