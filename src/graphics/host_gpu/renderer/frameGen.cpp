@@ -188,6 +188,11 @@ struct State {
 	int64_t               window_ns = 0;
 	uint32_t              window_presents = 0;
 	uint32_t              lower_windows = 0;
+	// ASTROHYBRID_DLSSG_TARGET: windows in which the runtime presented fewer frames than requested
+	// in a row, and the highest request it has been seen to honour (frames_generated units; 5 is
+	// "[quote removed]", the same upper bound ASTROHYBRID_DLSSG_MAX_FRAMES accepts).
+	uint32_t              capped_windows = 0;
+	uint32_t              honoured_max = 5;
 	double                game_fps = 0.0;
 	uint32_t              switches = 0;
 };
@@ -426,7 +431,8 @@ void RenderSubmitted(uint64_t frame) {
 namespace {
 // ASTROHYBRID_DLSSG_TARGET: the smallest multiplier that keeps the screen at or above the target for
 // the game's measured frame rate (half-second windows); up after one short window, down only after
-// four windows (2 s) in which the lower multiplier would have been enough.
+// four windows (2 s) in which the lower multiplier would have been enough, and never above the
+// highest request the runtime has been seen to honour (the ceiling below).
 void Adapt() {
 	auto&      s   = Get();
 	const auto now = NowNs();
@@ -445,9 +451,35 @@ void Adapt() {
 	if (s.game_fps < 1.0) {
 		return;
 	}
+	// The runtime decides how many frames it actually generates. Dynamic multi-frame generation
+	// (RTX 50) presents what it chooses, not what was asked: a request above that changes nothing
+	// on screen, costs the game's own frame rate, and the frame rate it costs is what the next
+	// window measures, so the request hunts between multipliers. Two consecutive windows that
+	// present fewer frames than requested settle the ceiling at what the runtime honours, and the
+	// request drops to it at once instead of waiting for the four lower windows below.
+	const auto presented = static_cast<uint32_t>(
+	    std::floor(s.shown_ratio.load(std::memory_order_relaxed) + 0.25));
+	if (presented >= 2 && presented < s.frames_generated + 1) {
+		if (++s.capped_windows >= 2 && presented - 1 < s.honoured_max) {
+			s.honoured_max   = presented - 1;
+			s.capped_windows = 0;
+			s.lower_windows  = 0;
+			std::printf("DLSS-G: the runtime presents %u frames per game frame, the adaptive "
+			            "multiplier stops above %ux\n",
+			            presented, s.honoured_max + 1);
+			std::fflush(stdout);
+			if (s.frames_generated > s.honoured_max) {
+				s.frames_generated = s.honoured_max;
+				s.switches++;
+				ApplyOptions();
+			}
+		}
+	} else {
+		s.capped_windows = 0;
+	}
 	const auto wanted = static_cast<uint32_t>(std::clamp(
 	    std::ceil(static_cast<double>(s.target_fps) / s.game_fps - 0.02) - 1.0, 1.0,
-	    static_cast<double>(s.max_frames)));
+	    static_cast<double>(std::min(s.max_frames, s.honoured_max))));
 	if (wanted > s.frames_generated) {
 		s.frames_generated = wanted;
 		s.lower_windows    = 0;
