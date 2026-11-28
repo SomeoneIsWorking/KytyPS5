@@ -418,6 +418,51 @@ void TestReadSetCoalesces() {
 	      "AllClean on clean memory");
 }
 
+void TestReadSetFragmentedTails() {
+	FakeMemory memory;
+	for (size_t i = 0; i < memory.bytes.size(); i++) {
+		memory.bytes[i] = static_cast<uint8_t>((i ^ (i >> 8)) * 31u);
+	}
+
+	DrawPrep::ReadSet set;
+	for (const bool coalesce: {false, true}) {
+		set.Reset();
+		set.SetCoalesce(coalesce);
+		RecordFrom(set, memory, 0x10000, 8);
+		RecordFrom(set, memory, 0x10008, 8);  // contiguous in memory and in storage
+		RecordFrom(set, memory, 0x10300, 8);  // interrupts the stored bytes of the first range
+		RecordFrom(set, memory, 0x1000c, 12); // overlaps and extends the first range
+		RecordFrom(set, memory, 0x10016, 12); // overlaps and extends the assembled range
+		RecordFrom(set, memory, 0x10208, 8);
+		RecordFrom(set, memory, 0x10200, 8);  // second fragmented range, in reverse order
+		Check(set.Finish(), "fragmented tails finish");
+		const auto ranges = set.Ranges();
+		Check(ranges.size() == 3 && ranges[0] == Coherence::Range {0x10000, 0x10022} &&
+		          ranges[1] == Coherence::Range {0x10200, 0x10210} &&
+		          ranges[2] == Coherence::Range {0x10300, 0x10308},
+		      "fragmented tails preserve sorted range bounds");
+		for (size_t i = 0; i < ranges.size(); i++) {
+			const auto bytes = set.RangeBytes(i);
+			Check(std::memcmp(bytes.data(), memory.bytes.data() + (ranges[i].begin - memory.base),
+			                  bytes.size()) == 0,
+			      "fragmented bytes match the recorded reads");
+		}
+	}
+
+	set.Reset();
+	Check(set.Ranges().empty() && !set.Finished(), "reset clears finalized ranges");
+	RecordFrom(set, memory, 0x10300, 8);
+	RecordFrom(set, memory, 0x10000, 8);
+	Check(set.Finish() && set.Ranges().size() == 2, "a reused set finishes disjoint reads");
+	if (set.Ranges().size() == 2) {
+		Check(set.Ranges()[0] == Coherence::Range {0x10000, 0x10008} &&
+		          std::memcmp(set.RangeBytes(0).data(), memory.bytes.data(), 8) == 0 &&
+		          set.Ranges()[1] == Coherence::Range {0x10300, 0x10308} &&
+		          std::memcmp(set.RangeBytes(1).data(), memory.bytes.data() + 0x300, 8) == 0,
+		      "sorted disjoint ranges point to the correct recorded bytes after reset");
+	}
+}
+
 void TestReadSetPageBoundary() {
 	DrawPrep::ReadSet set;
 	const std::array<uint8_t, 16> bytes {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -1998,6 +2043,7 @@ int main(int argc, char** argv) {
 	TestLogConcurrentWrap();
 	TestIntersectsAny();
 	TestReadSetCoalesces();
+	TestReadSetFragmentedTails();
 	TestReadSetPageBoundary();
 	TestReadSetInconsistent();
 	TestReadSetLimits();
