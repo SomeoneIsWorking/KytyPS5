@@ -47,6 +47,7 @@ public:
 		std::vector<BdaStore> stores;
 		uint32_t              dropped      = 0;
 		uint32_t              log_overflow = 0;
+		uint32_t              log_tail = 0; // pending tail entries, zero on return from CollectBdaWrites
 		bool                  overflow     = false;
 	};
 	[[nodiscard]] BdaWrites CollectBdaWrites();
@@ -65,6 +66,8 @@ private:
 	// KYTY_BDA_WRITES only (created on first use).
 	vk::Pipeline                               m_bda_pages_pipeline = nullptr;
 	std::unique_ptr<Buffer>                    m_bda_download;
+	std::unique_ptr<Buffer>                    m_bda_tail_download;
+	void                                       FetchBdaStoreLogTail(BdaWrites& writes);
 	bool                                       m_bda_region_cleared = false;
 };
 
