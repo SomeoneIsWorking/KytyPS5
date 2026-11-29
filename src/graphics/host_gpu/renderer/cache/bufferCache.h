@@ -91,8 +91,12 @@ public:
 	static constexpr uint64_t BDA_WRITE_BITMAP_WORD   = FAULT_BITMAP_WORDS;
 	static constexpr uint64_t BDA_DROPPED_WRITES_WORD = 2 * FAULT_BITMAP_WORDS;
 	static constexpr uint64_t BDA_STORE_LOG_WORD      = BDA_DROPPED_WRITES_WORD + 4;
-	static constexpr uint64_t BDA_STORE_LOG_ENTRIES   = 4096;
+	// Match int22: retain up to 262144 raw stores, but download only the usual prefix.
+	static constexpr uint64_t BDA_STORE_LOG_ENTRIES   = 262144;
+	static constexpr uint64_t BDA_STORE_LOG_PREFIX    = 4096;
 	static constexpr uint64_t BDA_STORE_LOG_BYTES     = (4 + 4 * BDA_STORE_LOG_ENTRIES) * sizeof(uint32_t);
+	static constexpr uint64_t BDA_STORE_LOG_PREFIX_BYTES =
+	    (4 + 4 * BDA_STORE_LOG_PREFIX) * sizeof(uint32_t);
 	static constexpr uint64_t BDA_WRITES_FAULT_BUFFER_SIZE =
 	    BDA_STORE_LOG_WORD * sizeof(uint32_t) + BDA_STORE_LOG_BYTES;
 
