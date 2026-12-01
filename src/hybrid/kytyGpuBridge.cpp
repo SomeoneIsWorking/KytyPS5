@@ -12,6 +12,7 @@
 
 #define KYTY_GPU_BUILDING_DLL
 #include "graphics/host_gpu/renderer/dlss.h"
+#include "hybrid/cheats/astroCheatRuntime.h"
 #include "hybrid/kytyGpuApi.h"
 
 #include "common/abi.h"
@@ -438,7 +439,24 @@ int KYTY_SYSV_ABI BridgeVideoOutAddFlipEvent(int64_t equeue, int handle, void* u
 	return added;
 }
 
+int KYTY_SYSV_ABI BridgeAgcDriverSubmitDcb(const Libs::Graphics::Gen5Driver::Packet* packet) {
+	astro::cheats::runtime::GameThreadTick();
+	return Libs::Graphics::Gen5Driver::AgcDriverSubmitDcb(packet);
+}
+
+int KYTY_SYSV_ABI BridgeAgcDriverSubmitAcb(uint32_t queue,
+                                           const Libs::Graphics::Gen5Driver::Packet* packet) {
+	astro::cheats::runtime::GameThreadTick();
+	return Libs::Graphics::Gen5Driver::AgcDriverSubmitAcb(queue, packet);
+}
+
 void* BridgeFunction(const char* name) {
+	if (std::strcmp(name, "BridgeAgcDriverSubmitDcb") == 0) {
+		return reinterpret_cast<void*>(&BridgeAgcDriverSubmitDcb);
+	}
+	if (std::strcmp(name, "BridgeAgcDriverSubmitAcb") == 0) {
+		return reinterpret_cast<void*>(&BridgeAgcDriverSubmitAcb);
+	}
 	if (std::strcmp(name, "BridgeAgcDriverAddEqEvent") == 0) {
 		return reinterpret_cast<void*>(&BridgeAgcDriverAddEqEvent);
 	}
@@ -765,6 +783,7 @@ void ClosePadAudioStreams() {
 }
 
 void ApiShutdown() {
+	astro::cheats::runtime::Shutdown();
 	std::lock_guard lock(g_lifecycle);
 	g_shutdown_requested.store(true, std::memory_order_release);
 	ClosePadAudioStreams();
@@ -809,6 +828,7 @@ int ApiSubmitDcb(const KytyGpuPacket* packet) {
 	if (g_state.load() != State::Graphics) {
 		return KYTY_GPU_E_STATE;
 	}
+	astro::cheats::runtime::GameThreadTick();
 	return Libs::Graphics::Gen5Driver::AgcDriverSubmitDcb(
 	    reinterpret_cast<const Libs::Graphics::Gen5Driver::Packet*>(packet));
 }
@@ -817,6 +837,7 @@ int ApiSubmitAcb(uint32_t queue, const KytyGpuPacket* packet) {
 	if (g_state.load() != State::Graphics) {
 		return KYTY_GPU_E_STATE;
 	}
+	astro::cheats::runtime::GameThreadTick();
 	return Libs::Graphics::Gen5Driver::AgcDriverSubmitAcb(
 	    queue, reinterpret_cast<const Libs::Graphics::Gen5Driver::Packet*>(packet));
 }

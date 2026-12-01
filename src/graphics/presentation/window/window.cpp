@@ -1,4 +1,4 @@
-﻿#include "graphics/presentation/window.h"
+#include "graphics/presentation/window.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -21,11 +21,13 @@
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowFit.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "hybrid/cheats/astroCheatMenu.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -443,6 +445,9 @@ void WindowContext::RefreshSizeFromWindow() {
 	}
 }
 
+static void ReleaseGameKeysForMenu(double time_s);
+static void SyncMenuCapture(double time_s);
+
 /// Dispatches a single SDL window event and keeps `minimized` up to date.
 /// Sets `minimized = true` on HIDDEN/MINIMIZED or non-positive sizes;
 /// clears it on RESTORED/MAXIMIZED, positive PIXEL_SIZE_CHANGED, SHOWN, or EXPOSED.
@@ -528,6 +533,8 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_LOST:
 			LOGF("Window %" PRIu32 " lost keyboard focus\n", window_event.windowID);
+			astro::cheats::menu::ForceClose("focus lost");
+			SyncMenuCapture(0.0);
 			break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
@@ -563,26 +570,108 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+// Opening or closing the cheat menu changes who consumes keyboard events. Release every key
+// the game still believes is held so a key-up swallowed by the menu cannot leave Astro moving.
+static void ReleaseGameKeysForMenu(double time_s) {
+	const bool* state = SDL_GetKeyboardState(nullptr);
+	if (state == nullptr) return;
+	for (int scancode = 0; scancode < SDL_SCANCODE_COUNT; ++scancode) {
+		if (!state[scancode]) continue;
+		EventKeyboard key {};
+		key.down              = false;
+		key.up                = true;
+		key.pressed           = false;
+		key.released          = true;
+		key.repeat            = false;
+		key.scan_code         = scancode;
+		key.key_code          = SDL_GetKeyFromScancode(static_cast<SDL_Scancode>(scancode),
+		                                              SDL_KMOD_NONE, false);
+		key.timestamp_seconds = time_s;
+		GameEventKeyboard(key);
+	}
+}
+
+// The pad state the game last saw is gone after a menu: give it what the sticks and triggers
+// really hold, so a held stick does not stay at rest until it moves.
+static void ResyncGamepadAxes(double time_s) {
+	int            count = 0;
+	SDL_JoystickID* ids  = SDL_GetGamepads(&count);
+	if (ids == nullptr) {
+		return;
+	}
+	for (int i = 0; i < count; ++i) {
+		auto* pad = SDL_GetGamepadFromID(ids[i]);
+		if (pad == nullptr) {
+			continue;
+		}
+		for (const auto axis: {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX,
+		                       SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+		                       SDL_GAMEPAD_AXIS_RIGHT_TRIGGER}) {
+			EventController c {};
+			c.id                = ids[i];
+			c.button            = SDL_GAMEPAD_BUTTON_INVALID;
+			c.axis_id           = axis;
+			c.axis_value        = SDL_GetGamepadAxis(pad, axis);
+			c.axis              = true;
+			c.timestamp_seconds = time_s;
+			GameEventController(c);
+		}
+	}
+	SDL_free(ids);
+}
+
+static void ZeroGamepadGyro() {
+	int            count = 0;
+	SDL_JoystickID* ids  = SDL_GetGamepads(&count);
+	if (ids == nullptr) {
+		return;
+	}
+	const float rest[3] = {0.0f, 0.0f, 0.0f};
+	for (int i = 0; i < count; ++i) {
+		Controller::SetSensor(ids[i], Controller::Sensor::Gyro, rest, SDL_GetTicksNS() / 1000u);
+	}
+	SDL_free(ids);
+}
+
+// While the cheat menu captures input the game sees nothing from the keyboard, mouse and pads, and
+// the mouse-to-stick poll is off. Runs on the window thread, before and after every event.
+static void SyncMenuCapture(double time_s) {
+	static bool applied = false;
+	const bool  captures = astro::cheats::menu::Captures();
+	if (captures == applied) {
+		return;
+	}
+	applied = captures;
+	HostInputSetMenuCapture(captures);
+	ReleaseGameKeysForMenu(time_s);
+	Controller::ResetInputState();
+	if (captures) {
+		ZeroGamepadGyro();
+	} else {
+		ResyncGamepadAxes(time_s);
+	}
+}
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
+		const bool game_key = pressed && !astro::cheats::menu::Captures();
 		switch (event->key.key) {
 			case SDLK_F6:
-				if (pressed) {
+				if (game_key) {
 					const bool on = VideoOut::ToggleFixedPhysicsStep();
 					Log::WriteToConsoleAndLog(on ? "Game speed: 60Hz fixed physics step ON (F6 to restore real-time)\n"
 					                             : "Game speed: real-time step restored\n");
 				}
 				return;
 			case SDLK_F7:
-				if (pressed) {
+				if (game_key) {
 					HostInputToggleMouseToJoystick();
 				}
 				return;
 			case SDLK_F8:
-				if (pressed) {
+				if (game_key) {
 					Controller::CycleKeyboardPlayer();
 				}
 				return;
@@ -608,6 +697,11 @@ void WindowContext::ProcessEvent(double time_s) {
 				return;
 			default: break;
 		}
+	}
+	const bool menu_handled = astro::cheats::menu::ProcessEvent(*event);
+	SyncMenuCapture(time_s);
+	if (menu_handled) {
+		return;
 	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
@@ -867,6 +961,7 @@ void WindowContext::Run() {
 	auto               title_frames      = loop.presented_frames.load(std::memory_order_relaxed);
 
 	while (!loop.need_exit) {
+		SyncMenuCapture(timer.GetTimeS());
 		if (loop.paused.load(std::memory_order_acquire)) {
 			if (!timer.IsPaused()) {
 				timer.Pause();

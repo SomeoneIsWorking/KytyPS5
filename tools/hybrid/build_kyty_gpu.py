@@ -8,13 +8,16 @@ build directory is only read. Runs inside the Visual Studio x64 environment (vcv
 Usage: python tools/hybrid/build_kyty_gpu.py <kyty build dir> <out dir>
 """
 
+import os
 import pathlib
 import re
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-VCVARS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+VCVARS = os.environ.get(
+    "VCVARS64", r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+)
 # Kyty core sources the hybrid branch changes: compiled here with kyty_emulator's flags, their
 # objects replace the emulator's in the link (the emulator build directory stays as it is).
 HYBRID_SOURCES = (

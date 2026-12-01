@@ -10,6 +10,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "hybrid/cheats/astroCheatMenu.h"
+#include "hybrid/cheats/astroCheatRuntime.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -718,10 +720,12 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
+	const bool cheat_menu    = astro::cheats::menu::Captures();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            (cursor.enabled && cursor.cursor_visible),
+	            cheat_menu || (cursor.enabled && cursor.cursor_visible),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
-	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
+	            (splash ? 2u : 0u) + (cheat_menu ? 8u : 0u) +
+	            static_cast<decltype(core.revision)>(cursor.revision) +
 	            PerformanceOverlayRevision()};
 }
 
@@ -1803,12 +1807,14 @@ struct SystemOverlay::Impl {
 	}
 
 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
+		astro::cheats::runtime::Initialize();
 		OverlaySnapshot snapshot;
 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
+		    !astro::cheats::menu::Captures()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1827,6 +1833,7 @@ struct SystemOverlay::Impl {
 			io.ClearInputMouse();
 		}
 		DrainInput(snapshot.session);
+		astro::cheats::menu::DrainInput();
 
 		auto& io       = ImGui::GetIO();
 		io.DisplaySize = {static_cast<float>(frame_extent.width),
@@ -1840,6 +1847,7 @@ struct SystemOverlay::Impl {
 		ImGui::NewFrame();
 		DrawSplash(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
+		astro::cheats::menu::Draw(performance_bottom);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {
 			if (snapshot.session.kind == OverlayKind::Dialog) {

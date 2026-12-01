@@ -1077,8 +1077,35 @@ void HostInputToggleMouseToJoystick() {
 	LOGF("Mouse to right stick: enabled (F7 to release)\n");
 }
 
+// The cheat menu draws its own cursor and needs plain mouse positions: the mouse-to-stick mode and the OS cursor step aside while it captures input.
+static bool g_menu_capture          = false;
+static bool g_menu_restore_relative = false;
+
+void HostInputSetMenuCapture(bool capture) {
+	if (capture == g_menu_capture) {
+		return;
+	}
+	g_menu_capture = capture;
+	if (capture) {
+		g_menu_restore_relative = g_mouse.enabled;
+		if (g_mouse.enabled) {
+			SetRelativeMouseMode(false);
+			CenterMouseStick();
+		}
+		SDL_HideCursor();
+		return;
+	}
+	g_mouse.next_poll = 0;
+	if (g_menu_restore_relative && g_mouse.enabled) {
+		SetRelativeMouseMode(true);
+	} else if (!g_mouse.enabled && !TouchPadModeActive() && !Config::HideCursorEnabled() && !SDL_ShowCursor()) {
+		LOGF("Failed to restore mouse cursor after the cheat menu: %s\n", SDL_GetError());
+	}
+	g_menu_restore_relative = false;
+}
+
 static void FinishHostEvent(SDL_Event* event, bool has_event) {
-	if (Config::HideCursorEnabled() && !TouchPadModeActive()) {
+	if (Config::HideCursorEnabled() && !TouchPadModeActive() && !g_menu_capture) {
 		const auto now_ms = SDL_GetTicks();
 		if (has_event && !g_mouse.enabled && IsCursorActivity(*event) &&
 		    SDL_GetWindowFromEvent(event) == g_mouse_window) {
@@ -1102,7 +1129,7 @@ static void FinishHostEvent(SDL_Event* event, bool has_event) {
 bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	// -1 waits without a deadline (until max_wait_ms below).
 	int timeout = g_input_pulse.Poll(SDL_GetTicks(), ApplyHostKey);
-	if (!g_mouse.enabled || SDL_GetKeyboardFocus() != g_mouse_window) {
+	if (!g_mouse.enabled || g_menu_capture || SDL_GetKeyboardFocus() != g_mouse_window) {
 		g_mouse.next_poll = 0;
 		CenterMouseStick();
 	} else {
