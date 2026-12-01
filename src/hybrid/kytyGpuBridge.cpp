@@ -48,8 +48,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 
 #if defined(_WIN32)
@@ -626,6 +628,22 @@ void RendererThread() {
 		if (const char* rumble = std::getenv("ASTROHYBRID_RUMBLE_SCALE"); rumble != nullptr && rumble[0] != '\0') {
 			options.controller_vibration_intensity =
 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
+		}
+		// ASTROHYBRID_KEYMAP=<file>: keyboard/mouse/pad bindings written by the launcher, one
+		// Control=Input per line (the syntax of Kyty's --keymap; '#' starts a comment). Any binding
+		// replaces the whole default keyboard layout, so the file lists every key.
+		if (const char* path = std::getenv("ASTROHYBRID_KEYMAP"); path != nullptr && path[0] != '\0') {
+			std::ifstream file(path);
+			for (std::string line; std::getline(file, line);) {
+				if (!line.empty() && line.back() == '\r') {
+					line.pop_back();
+				}
+				if (!line.empty() && line[0] != '#') {
+					options.keymap.push_back(line);
+				}
+			}
+			Log(0, "input: %zu bindings from %s%s", options.keymap.size(), path,
+			    file.is_open() ? "" : " (could not open it)");
 		}
 		subsystems.Initialize<Config::Lifecycle>();
 		Config::Load(options);

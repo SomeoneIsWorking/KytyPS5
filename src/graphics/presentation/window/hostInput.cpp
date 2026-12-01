@@ -215,9 +215,11 @@ uint8_t MouseButtonFromName(std::string_view name) {
 	return button != buttons.end() ? button->second : 0;
 }
 
+// A control may have several keys (ASTROHYBRID_KEYMAP lists a main and a second key); a key or mouse
+// button drives one control, so a later binding of the same key replaces the earlier one.
+// shortcut: two keys held on one button release it when either is let go; track per-key state if that matters.
 bool Conflicts(const Binding& first, const Binding& second) {
-	return first.control == second.control ||
-	       (first.key != SDLK_UNKNOWN && first.key == second.key) ||
+	return (first.key != SDLK_UNKNOWN && first.key == second.key) ||
 	       (first.mouse_button != 0 && first.mouse_button == second.mouse_button);
 }
 
@@ -260,7 +262,8 @@ public:
 				}
 			}
 
-			const bool reserved = binding.key == SDLK_ESCAPE || binding.key == SDLK_F1 ||
+			// Escape is free for the game (Options): system dialogs read it before the bindings do.
+			const bool reserved = binding.key == SDLK_F1 ||
 			                      binding.key == SDLK_F2 || binding.key == SDLK_F7 ||
 			                      binding.key == SDLK_F8 || binding.key == SDLK_F11;
 			if (binding.control == INVALID_CONTROL || reserved ||
@@ -348,7 +351,7 @@ private:
 		m_bindings[m_size++] = binding;
 	}
 
-	std::array<Binding, CONTROL_INFO.size()> m_bindings {};
+	std::array<Binding, CONTROL_INFO.size() * 2> m_bindings {};
 	std::array<std::size_t, PAD_SOURCES.size()> m_pad_controls = [] {
 		std::array<std::size_t, PAD_SOURCES.size()> a {};
 		a.fill(INVALID_CONTROL);
@@ -787,6 +790,11 @@ void HostInputInit(SDL_Window* window) {
 	}
 	if (Config::HideCursorEnabled()) {
 		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
+	}
+	// ASTROHYBRID_MOUSE_CAMERA=1 (the launcher's Keyboard & Mouse mode): the mouse drives the camera
+	// from the start, as F7 would turn it on; F7 still releases the cursor.
+	if (const char* value = std::getenv("ASTROHYBRID_MOUSE_CAMERA"); value != nullptr && std::strcmp(value, "1") == 0) {
+		HostInputToggleMouseToJoystick();
 	}
 }
 
