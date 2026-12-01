@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
 #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -2720,6 +2721,11 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
 		}
 	}
 	if (upload) {
+		// AstroHybrid button prompts: the keyboard or the game's version of a button texture, before
+		// its bytes are read (the button textures are BC7).
+		if (image.info.pixel_format == vk::Format::eBc7SrgbBlock || image.info.pixel_format == vk::Format::eBc7UnormBlock) {
+			ButtonPrompts::OnTextureUpload(image.info.data.address, image.info.data.size);
+		}
 		Profiler::ScopedFrameWait upload_time(Profiler::FrameWait::TextureUpload);
 		const CpGaps::Scope       upload_gap(CpGaps::Cat::TextureUpload);
 		// Attribution only: why this refresh happens and how much of the image was dirtied.

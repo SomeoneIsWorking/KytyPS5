@@ -1,4 +1,6 @@
 #include "graphics/presentation/window/hostInput.h"
+
+#include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
 #include "graphics/presentation/window/hostInputPulse.h"
 
 #include <SDL3/SDL.h>
@@ -746,12 +748,18 @@ int PollGamepadTouchPad(uint64_t now_ms) {
 } // namespace
 
 void HostInputPadButton(int id, int button, bool down) {
+	if (down) {
+		ButtonPrompts::NoteDevice(false);
+	}
 	const auto  source = InputMap::SourceFromButton(button);
 	const auto& map    = GetInputMap();
 	ApplyPadControl(id, map.PadControl(source), source, down);
 }
 
 void HostInputPadTrigger(int id, bool left, int value) {
+	if (value > 128) {
+		ButtonPrompts::NoteDevice(false);
+	}
 	const auto  source     = left ? LEFT_TRIGGER_SOURCE : RIGHT_TRIGGER_SOURCE;
 	const auto  control    = GetInputMap().PadControl(source);
 	if (control == INVALID_CONTROL) {
@@ -824,10 +832,16 @@ void HostInputShutdown() {
 
 void HostInputKey(int key_code, bool down) {
 	Common::HostInputTrace("host-key", key_code, down);
+	if (down) {
+		ButtonPrompts::NoteDevice(true);
+	}
 	g_input_pulse.Key(key_code, down, SDL_GetTicks(), ApplyHostKey);
 }
 
 void HostInputMouseButton(uint8_t mouse_button, bool down) {
+	if (down) {
+		ButtonPrompts::NoteDevice(true);
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom() && mouse_button != 0) {
 		SetControl(map.FindMouseButton(mouse_button), down);
