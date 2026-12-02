@@ -13,6 +13,9 @@
 #include "hybrid/cheats/astroCheatMenu.h"
 #include "hybrid/cheats/astroCheatRuntime.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "hybrid/trophies/astroTrophyNoticeDraw.h"
+#include "hybrid/trophies/astroTrophyRelay.h"
+#include "hybrid/trophies/astroTrophySound.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h"
@@ -240,49 +243,14 @@ bool                         g_input_lifecycle_active     = false;
 bool                         g_controller_captured        = false;
 OverlaySession               g_session;
 SDL_Window*                  g_input_window               = nullptr;
-struct TrophyNotification {
-	std::string            name;
-	int32_t                grade;
-	std::vector<std::byte> icon_png;
-};
-std::mutex                     g_trophy_notification_mutex;
-std::deque<TrophyNotification> g_trophy_notifications;
+namespace TrophyNotice = astro::trophies::notice;
+std::mutex                         g_trophy_notification_mutex;
+std::deque<TrophyNotice::Notice>   g_trophy_notifications;
 std::atomic<bool>              g_trophy_notification_active {false};
 std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
 bool                                 g_splash_fast = false;
-
-std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_size, float width) {
-	std::vector<std::string_view> lines;
-	auto* const                  font = ImGui::GetFont();
-	for (;;) {
-		const auto newline   = text.find('\n');
-		const auto paragraph = text.substr(0, newline);
-		auto       line      = paragraph.substr(0, 0);
-		for (auto start = paragraph.find_first_not_of(" \t\r"); start != std::string_view::npos;) {
-			const auto end  = std::min(paragraph.find_first_of(" \t\r", start), paragraph.size());
-			const auto word = paragraph.substr(start, end - start);
-			const std::string_view candidate(line.empty() ? word.begin() : line.begin(),
-			                                 word.end());
-			// Keep an oversized word intact; the toast's clip rectangle handles overflow.
-			if (!line.empty() && font->CalcTextSizeA(font_size, std::numeric_limits<float>::max(),
-			                                       0.0f, candidate.data(),
-			                                       candidate.data() + candidate.size()).x > width) {
-				lines.push_back(line);
-				line = word;
-			} else {
-				line = candidate;
-			}
-			start = paragraph.find_first_not_of(" \t\r", end);
-		}
-		lines.push_back(line);
-		if (newline == std::string_view::npos) {
-			return lines;
-		}
-		text.remove_prefix(newline + 1);
-	}
-}
 
 // ImGui's built-in font covers Latin only. Merge installed fonts for the selected console language.
 void AddSystemFontFallbacks(ImGuiIO& io) {
@@ -857,12 +825,20 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 	}
 }
 
-void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
-                          std::span<const std::byte> icon_png) {
+void QueueTrophyNotice(astro::trophies::notice::Notice notice) {
 	std::scoped_lock lock(g_trophy_notification_mutex);
-	g_trophy_notifications.push_back(
-	    {std::string(name), grade, std::vector<std::byte>(icon_png.begin(), icon_png.end())});
+	g_trophy_notifications.push_back(std::move(notice));
 	g_trophy_notification_active.store(true, std::memory_order_release);
+}
+
+void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
+						  std::span<const std::byte> icon_png) {
+	TrophyNotice::Notice notice;
+	notice.id    = -1;
+	notice.name  = std::string(name);
+	notice.grade = TrophyNotice::GradeOf(grade);
+	notice.icon  = astro::trophies::DecodeIcon(icon_png);
+	QueueTrophyNotice(std::move(notice));
 }
 
 struct SystemOverlay::Impl {
@@ -883,11 +859,7 @@ struct SystemOverlay::Impl {
 	explicit Impl(GraphicContext& context): graphics(context) {}
 
 	~Impl() {
-		SDL_DestroyAudioStream(trophy_sound_stream);
-		SDL_free(trophy_sound_data);
-		if (trophy_sound_initialized) {
-			SDL_QuitSubSystem(SDL_INIT_AUDIO);
-		}
+		trophy_sound.Close();
 		ReleaseVulkan();
 		if (imgui_context != nullptr) {
 			ImGui::SetCurrentContext(imgui_context);
@@ -930,44 +902,6 @@ struct SystemOverlay::Impl {
 		style.ItemSpacing    = {8.0f, 8.0f};
 		hand_cursor_image    = LoadTouchCursorImage("hand.png");
 		drawing_cursor_image = LoadTouchCursorImage("drawing.png");
-	}
-
-	void PlayTrophySound() {
-		if (!trophy_sound_attempted) {
-			trophy_sound_attempted   = true;
-			trophy_sound_initialized = SDL_InitSubSystem(SDL_INIT_AUDIO);
-			if (!trophy_sound_initialized) {
-				LOGF("[Trophy] could not initialize audio: %s\n", SDL_GetError());
-				return;
-			}
-			const char* base_path = SDL_GetBasePath();
-			if (base_path == nullptr) {
-				LOGF("[Trophy] could not locate sound: %s\n", SDL_GetError());
-				return;
-			}
-			const std::string path = std::string(base_path) + "assets/sounds/trophy-unlock.wav";
-			SDL_AudioSpec     spec {};
-			if (!SDL_LoadWAV(path.c_str(), &spec, &trophy_sound_data, &trophy_sound_size)) {
-				LOGF("[Trophy] could not load %s: %s\n", path.c_str(), SDL_GetError());
-				return;
-			}
-			if (trophy_sound_size > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-				LOGF("[Trophy] sound is too large: %s\n", path.c_str());
-				return;
-			}
-			trophy_sound_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-			                                                &spec, nullptr, nullptr);
-			if (trophy_sound_stream == nullptr) {
-				LOGF("[Trophy] could not open audio stream: %s\n", SDL_GetError());
-				return;
-			}
-		}
-		if (trophy_sound_stream != nullptr &&
-		    (!SDL_PutAudioStreamData(trophy_sound_stream, trophy_sound_data,
-		                             static_cast<int>(trophy_sound_size)) ||
-		     !SDL_ResumeAudioStreamDevice(trophy_sound_stream))) {
-			LOGF("[Trophy] could not play sound: %s\n", SDL_GetError());
-		}
 	}
 
 	std::unique_ptr<ImTextureData> LoadTouchCursorImage(std::string_view filename) {
@@ -1019,35 +953,21 @@ struct SystemOverlay::Impl {
 		return texture;
 	}
 
-	std::unique_ptr<ImTextureData> LoadTrophyIcon(std::span<const std::byte> encoded) {
-		if (encoded.empty() ||
-		    encoded.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-			return nullptr;
-		}
-
-		const auto* data   = reinterpret_cast<const stbi_uc*>(encoded.data());
-		const int   size   = static_cast<int>(encoded.size());
-		int         width  = 0;
-		int         height = 0;
-		if (!stbi_info_from_memory(data, size, &width, &height, nullptr) || width <= 0 ||
-		    height <= 0 || width > 512 || height > 512) {
-			LOGF("[Trophy] invalid icon or dimensions exceed 512x512\n");
-			return nullptr;
-		}
-		auto* pixels = stbi_load_from_memory(data, size, &width, &height, nullptr, 4);
-		if (pixels == nullptr) {
-			LOGF("[Trophy] could not decode trophy icon: %s\n", stbi_failure_reason());
-			return nullptr;
-		}
-
+	static std::unique_ptr<ImTextureData> CreateIconTexture(const TrophyNotice::Icon& icon) {
 		auto texture = std::make_unique<ImTextureData>();
-		texture->Create(ImTextureFormat_RGBA32, width, height);
-		std::memcpy(texture->Pixels, pixels,
-		            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
+		texture->Create(ImTextureFormat_RGBA32, icon.width, icon.height);
+		std::memcpy(texture->Pixels, icon.rgba.data(), icon.rgba.size());
 		texture->UseColors = true;
-		stbi_image_free(pixels);
 		ImGui::RegisterUserTexture(texture.get());
 		return texture;
+	}
+
+	void RetireTrophyImage() {
+		if (trophy_notification_image) {
+			// Keep the texture registered until the backend retires in-flight frames.
+			trophy_notification_image->WantDestroyNextFrame = true;
+			retired_trophy_images.push_back(std::move(trophy_notification_image));
+		}
 	}
 
 	void FinishSplash() {
@@ -1676,7 +1596,8 @@ struct SystemOverlay::Impl {
 		}
 	}
 
-	void DrawTrophyNotification(vk::Extent2D frame_extent, Clock::time_point now, float min_top) {
+	void DrawTrophyNotification(vk::Extent2D frame_extent, Clock::time_point now,
+								const std::vector<TrophyNotice::Rect>& avoid) {
 		std::erase_if(retired_trophy_images, [](const auto& texture) {
 			if (texture->Status != ImTextureStatus_Destroyed) {
 				return false;
@@ -1684,126 +1605,52 @@ struct SystemOverlay::Impl {
 			ImGui::UnregisterUserTexture(texture.get());
 			return true;
 		});
-		const float TOAST_LIFETIME = static_cast<float>(Config::GetTrophyDurationSeconds());
-		if (trophy_notification &&
-		    std::chrono::duration<float>(now - trophy_notification_born).count() >=
-		        TOAST_LIFETIME) {
+		const auto& settings = astro::trophies::Settings();
+		{
+			std::scoped_lock lock(g_trophy_notification_mutex);
+			for (auto& incoming: g_trophy_notifications) {
+				trophy_queue.Push(std::move(incoming));
+			}
+			g_trophy_notifications.clear();
+		}
+		const auto now_ms =
+			std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+		const auto step = trophy_queue.Advance(now_ms, settings);
+		if (step.started) {
+			RetireTrophyImage();
+			trophy_notification = *step.notice;
+			trophy_card_key     = {};
+			if (trophy_notification->icon && !trophy_notification->icon->rgba.empty()) {
+				trophy_notification_image = CreateIconTexture(*trophy_notification->icon);
+			}
+			if (settings.sound && !trophy_sound.Play(TrophyNotice::VolumeGain(settings)) &&
+			    trophy_sound.Problem()[0] != '\0' && !trophy_sound_reported) {
+				trophy_sound_reported = true;
+				LOGF("[Trophy] notification sound unavailable: %s\n", trophy_sound.Problem());
+			}
+		}
+		if (step.notice == nullptr) {
 			trophy_notification.reset();
-			if (trophy_notification_image) {
-				// Keep the texture registered until the backend retires in-flight frames.
-				trophy_notification_image->WantDestroyNextFrame = true;
-				retired_trophy_images.push_back(std::move(trophy_notification_image));
-			}
+			RetireTrophyImage();
+			std::scoped_lock lock(g_trophy_notification_mutex);
+			g_trophy_notification_active.store(
+				!retired_trophy_images.empty() || !g_trophy_notifications.empty(), std::memory_order_release);
+			return;
 		}
-		if (!trophy_notification) {
-			{
-				std::scoped_lock lock(g_trophy_notification_mutex);
-				if (g_trophy_notifications.empty()) {
-					g_trophy_notification_active.store(!retired_trophy_images.empty(),
-					                                   std::memory_order_release);
-					return;
-				}
-				trophy_notification = std::move(g_trophy_notifications.front());
-				g_trophy_notifications.pop_front();
-			}
-			trophy_notification_subtitle = PrepareTrophySubtitle(Config::GetConsoleLanguage());
-			trophy_notification_born     = now;
-			trophy_notification_image    = LoadTrophyIcon(trophy_notification->icon_png);
-			PlayTrophySound();
+		const TrophyCardKey key {frame_extent.width, frame_extent.height, avoid.size(),
+								 avoid.empty() ? 0.0f : avoid.front().y1, true};
+		if (!(key == trophy_card_key)) {
+			trophy_card = TrophyNotice::PrepareCard(
+				ImGui::GetFont(),
+				TrophyNotice::Rect {0.0f, 0.0f, static_cast<float>(frame_extent.width),
+									static_cast<float>(frame_extent.height)},
+				settings, *trophy_notification, PrepareTrophySubtitle(Config::GetConsoleLanguage()), avoid);
+			trophy_card_key = key;
 		}
-		const float age = std::chrono::duration<float>(now - trophy_notification_born).count();
-		const float screen_scale =
-		    std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
-		                        static_cast<float>(frame_extent.height) / 1080.0f),
-		               0.65f, 1.25f);
-		const float width = std::max(
-		    0.0f, std::min(520.0f * screen_scale, static_cast<float>(frame_extent.width) - 32.0f));
-		constexpr std::array GRADE_COLORS {
-		    IM_COL32(161, 225, 245, 255), IM_COL32(255, 207, 82, 255), IM_COL32(211, 220, 232, 255),
-		    IM_COL32(211, 142, 91, 255)};
-		const int   grade        = trophy_notification->grade;
-		const bool  has_grade    = grade > 0 && grade <= static_cast<int>(GRADE_COLORS.size());
-		const float pad          = 10.0f * screen_scale;
-		const float base_height  = 104.0f * screen_scale;
-		const float icon_size    = base_height - 2.0f * pad;
-		const float text_offset  = trophy_notification_image != nullptr
-		                               ? pad + icon_size + 18.0f * screen_scale
-		                               : 20.0f * screen_scale;
-		const float title_offset = text_offset + (has_grade ? 30.0f * screen_scale : 0.0f);
-		const float title_size   = 26.0f * screen_scale;
-		const float line_height  = 30.0f * screen_scale;
-		const float text_padding = 16.0f * screen_scale;
-		const auto  title_lines  = WrapTrophyTitle(trophy_notification->name, title_size,
-		                                           width - title_offset - text_padding);
-		const float block_height =
-		    static_cast<float>(title_lines.size()) * line_height + 28.0f * screen_scale;
-		const float  height   = std::max(base_height, block_height + 2.0f * text_padding);
-		const float  rounding = 14.0f * screen_scale;
-		const float  fade_in  = std::clamp(age / 0.22f, 0.0f, 1.0f);
-		const float  fade_out = std::clamp((TOAST_LIFETIME - age) / 0.4f, 0.0f, 1.0f);
-		const float  alpha    = std::min(fade_in, fade_out);
-		const float  slide    = (1.0f - fade_in) * (width + 24.0f);
-		const ImVec2 top_left {static_cast<float>(frame_extent.width) - 32.0f - width + slide,
-		                       std::max(32.0f, min_top + 12.0f)};
-		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
-		auto*        draw = ImGui::GetForegroundDrawList();
-		const auto   fade = [alpha](int r, int g, int b, int a) {
-            return IM_COL32(r, g, b, static_cast<int>(static_cast<float>(a) * alpha));
-		};
-		draw->AddRectFilled({top_left.x + 3.0f, top_left.y + 5.0f},
-		                    {bottom_right.x + 3.0f, bottom_right.y + 5.0f}, fade(0, 0, 0, 90),
-		                    rounding);
-		draw->AddRectFilled(top_left, bottom_right, fade(24, 26, 32, 235), rounding);
-		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), rounding,
-		              ImDrawFlags_RoundCornersAll, 1.0f);
-
-		const float text_left = top_left.x + text_offset;
-		if (trophy_notification_image != nullptr) {
-			const ImVec2 icon_min {top_left.x + pad, top_left.y + (height - icon_size) * 0.5f};
-			const ImVec2 icon_max {icon_min.x + icon_size, icon_min.y + icon_size};
-			draw->AddImageRounded(trophy_notification_image->GetTexRef(), icon_min, icon_max,
-			                      {0, 0}, {1, 1}, fade(255, 255, 255, 255), 8.0f * screen_scale);
-			draw->AddRect(icon_min, icon_max, fade(255, 255, 255, 40), 8.0f * screen_scale,
-			              ImDrawFlags_RoundCornersAll, 1.0f);
-		}
-
-		const float title_y = top_left.y + (height - block_height) * 0.5f;
-		const float title_x = top_left.x + title_offset;
-		if (has_grade) {
-			// Small cup glyph tinted with the trophy grade.
-			const ImU32 cup = ImGui::GetColorU32(GRADE_COLORS[grade - 1], alpha);
-			const float u   = screen_scale;
-			const float cx  = text_left + 9.0f * u;
-			const float cy  = title_y + 15.0f * u;
-			draw->AddRectFilled({cx - 8.0f * u, cy - 11.0f * u}, {cx + 8.0f * u, cy + 2.0f * u},
-			                    cup, 2.0f * u, ImDrawFlags_RoundCornersBottom);
-			draw->AddRect({cx - 11.0f * u, cy - 9.0f * u}, {cx - 6.0f * u, cy - 3.0f * u}, cup,
-			              2.0f * u, ImDrawFlags_RoundCornersLeft, 1.8f * u);
-			draw->AddRect({cx + 6.0f * u, cy - 9.0f * u}, {cx + 11.0f * u, cy - 3.0f * u}, cup,
-			              2.0f * u, ImDrawFlags_RoundCornersRight, 1.8f * u);
-			draw->AddRectFilled({cx - 1.5f * u, cy + 2.0f * u}, {cx + 1.5f * u, cy + 7.0f * u}, cup);
-			draw->AddRectFilled({cx - 5.0f * u, cy + 7.0f * u}, {cx + 5.0f * u, cy + 10.0f * u}, cup,
-			                    1.5f * u);
-		}
-		draw->PushClipRect(top_left, {bottom_right.x - text_padding, bottom_right.y}, true);
-		float line_y = title_y;
-		for (const auto line : title_lines) {
-			draw->AddText(nullptr, title_size, {title_x, line_y}, fade(255, 255, 255, 255),
-			              line.data(), line.data() + line.size());
-			line_y += line_height;
-		}
-		const float subtitle_size = 20.0f * screen_scale;
-		const float subtitle_width =
-		    ImGui::GetFont()
-		        ->CalcTextSizeA(subtitle_size, std::numeric_limits<float>::max(), 0.0f,
-		                        trophy_notification_subtitle.c_str())
-		        .x;
-		const float available_width = std::max(1.0f, width - text_offset - text_padding);
-		const float fitted_size = std::max(
-		    1.0f, subtitle_size * std::min(1.0f, available_width / std::max(1.0f, subtitle_width)));
-		draw->AddText(nullptr, fitted_size, {text_left, line_y + 8.0f * screen_scale},
-		              fade(176, 180, 192, 255), trophy_notification_subtitle.c_str());
-		draw->PopClipRect();
+		const ImTextureRef texture =
+			trophy_notification_image ? trophy_notification_image->GetTexRef() : ImTextureRef();
+		TrophyNotice::DrawCard(ImGui::GetForegroundDrawList(), ImGui::GetFont(), trophy_card, step.frame,
+							   trophy_notification_image ? &texture : nullptr);
 	}
 
 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
@@ -1846,7 +1693,8 @@ struct SystemOverlay::Impl {
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
 		DrawSplash(frame_extent);
-		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
+		float       performance_left   = 0.0f;
+		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent, &performance_left);
 		astro::cheats::menu::Draw(performance_bottom);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {
@@ -1856,7 +1704,11 @@ struct SystemOverlay::Impl {
 				DrawIme(snapshot.ime, frame_extent);
 			}
 		}
-		DrawTrophyNotification(frame_extent, now, performance_bottom);
+		std::vector<TrophyNotice::Rect> avoid;
+		if (performance_bottom > 0.0f) {
+			avoid.push_back({performance_left, 0.0f, static_cast<float>(frame_extent.width), performance_bottom});
+		}
+		DrawTrophyNotification(frame_extent, now, avoid);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
 		ImGui::Render();
 		extent = frame_extent;
@@ -1925,17 +1777,24 @@ struct SystemOverlay::Impl {
 	std::vector<TouchTrailSegment>              trail_segments;
 	static constexpr std::size_t                MAX_TOUCH_PARTICLES      = 64;
 	static constexpr std::size_t                MAX_TOUCH_TRAIL_SEGMENTS = 128;
-	std::optional<TrophyNotification>           trophy_notification;
-	std::string                                 trophy_notification_subtitle;
-	Clock::time_point                           trophy_notification_born;
+	struct TrophyCardKey {
+		uint32_t    width        = 0;
+		uint32_t    height       = 0;
+		std::size_t avoid        = 0;
+		float       avoid_bottom = 0.0f;
+		bool        valid        = false;
+
+		bool operator==(const TrophyCardKey&) const = default;
+	};
+	TrophyNotice::Queue                         trophy_queue;
+	std::optional<TrophyNotice::Notice>         trophy_notification;
+	TrophyNotice::Card                          trophy_card;
+	TrophyCardKey                               trophy_card_key;
+	TrophyNotice::SoundPlayer                   trophy_sound;
+	bool                                        trophy_sound_reported = false;
 	std::vector<std::unique_ptr<ImTextureData>> retired_trophy_images;
 	std::array<std::unique_ptr<DdsImage>, 2>      splash_dds;
 	Clock::time_point                             splash_born;
-	SDL_AudioStream*                            trophy_sound_stream      = nullptr;
-	uint8_t*                                    trophy_sound_data        = nullptr;
-	uint32_t                                    trophy_sound_size        = 0;
-	bool                                        trophy_sound_attempted   = false;
-	bool                                        trophy_sound_initialized = false;
 	vk::Extent2D                                extent {};
 	std::chrono::steady_clock::time_point       last_frame;
 };

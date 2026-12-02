@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define KYTY_GPU_ABI_VERSION_MAJOR 1u
-#define KYTY_GPU_ABI_VERSION_MINOR 5u
+#define KYTY_GPU_ABI_VERSION_MINOR 6u
 #define KYTY_GPU_ABI_VERSION ((KYTY_GPU_ABI_VERSION_MAJOR << 16u) | KYTY_GPU_ABI_VERSION_MINOR)
 
 #if defined(_WIN32)
@@ -111,6 +111,16 @@ typedef struct KytyGpuPadMotion {
 	float angular_velocity[3];
 } KytyGpuPadMotion;
 
+/* ABI 1.6: a trophy the game earned, as AnyPS5's trophy store saved it. tick: microseconds since
+ * 0001-01-01 UTC (AnyPS5's RTC tick), not a Unix time. */
+typedef struct KytyGpuTrophyUnlock {
+	uint32_t sequence; /* grows by one per unlock the host saw */
+	int32_t  user_id;
+	uint32_t service_label;
+	int32_t  trophy_id;
+	uint64_t tick;
+} KytyGpuTrophyUnlock;
+
 typedef struct KytyGpuHostCallbacks {
 	uint32_t struct_size; /* sizeof(KytyGpuHostCallbacks) on the host */
 	uint32_t abi_version; /* KYTY_GPU_ABI_VERSION of the host */
@@ -161,6 +171,14 @@ typedef struct KytyGpuHostCallbacks {
 	/* ABI 1.5. The pad's motion sensors, called right before publish_pad for the same port; the
 	 * host's pad library derives the orientation. May be null, as in a 1.4 host's table. */
 	void (*publish_pad_motion)(void* user, int port, const KytyGpuPadMotion* motion);
+
+	/* ABI 1.6. The oldest trophy unlock after *seen: returns 1 and fills `out` (and *seen), 0 when
+	 * there is none. The host keeps unlocks from before the renderer started. May be null. */
+	int (*fetch_trophy_unlock)(void* user, uint32_t* seen, KytyGpuTrophyUnlock* out);
+
+	/* ABI 1.6. The host path (UTF-8) of the title's trophyNN.ucp for service_label: returns its
+	 * length, 0 when there is no such file, a negative value when `size` is too small. May be null. */
+	int (*trophy_package_path)(void* user, uint32_t service_label, char* path, uint32_t size);
 } KytyGpuHostCallbacks;
 
 /* The callback table of a 1.3 host, the oldest the DLL accepts. */
@@ -216,6 +234,8 @@ typedef const KytyGpuApi* (*KytyGpuGetApiFn)(uint32_t abi_version);
 
 #if defined(__cplusplus)
 static_assert(sizeof(KytyGpuPadState) == 28, "KytyGpuPadState layout");
+static_assert(sizeof(KytyGpuTrophyUnlock) == 24, "KytyGpuTrophyUnlock layout");
+static_assert(offsetof(KytyGpuTrophyUnlock, tick) == 16, "KytyGpuTrophyUnlock layout");
 static_assert(sizeof(KytyGpuPacket) == 16, "KytyGpuPacket layout");
 static_assert(offsetof(KytyGpuPacket, dw_num) == 8, "KytyGpuPacket layout");
 static_assert(offsetof(KytyGpuPacket, flags) == 12, "KytyGpuPacket layout");
