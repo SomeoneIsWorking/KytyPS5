@@ -776,7 +776,7 @@ uint64_t PerformanceOverlayRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire);
 }
 
-float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent) {
+float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent, float* left) {
 	if (!PerformanceOverlayEnabled()) {
 		return 0.0f;
 	}
@@ -907,6 +907,9 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 #endif
 	}
 	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
+	if (left != nullptr) {
+		*left = ImGui::GetWindowPos().x;
+	}
 	ImGui::End();
 	ImGui::PopStyleVar(4);
 	ImGui::PopFont();

@@ -38,6 +38,7 @@
 #include "loader/symbolDatabase.h"
 #include "loader/timer.h"
 #include "loader/x64InstructionEmulator.h"
+#include "hybrid/trophies/astroTrophyRelay.h"
 
 #include <SDL3/SDL.h>
 
@@ -643,6 +644,13 @@ void RendererThread() {
 			options.fullscreen_enabled  = true;
 			options.hide_cursor_enabled = true;
 		}
+		// ANYPS5_LANGUAGE: the overlay's fonts and texts follow the game's console language.
+		if (const char* language = std::getenv("ANYPS5_LANGUAGE"); language != nullptr && language[0] != '\0') {
+			const long value = std::strtol(language, nullptr, 10);
+			if (value >= 0 && value <= 30) {
+				options.console_language = static_cast<uint32_t>(value);
+			}
+		}
 		if (const char* rumble = std::getenv("ASTROHYBRID_RUMBLE_SCALE"); rumble != nullptr && rumble[0] != '\0') {
 			options.controller_vibration_intensity =
 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
@@ -744,6 +752,7 @@ int ApiStartGraphics() {
 		Log(2, "start_graphics: Kyty's renderer did not come up within 120 s");
 		return KYTY_GPU_E_STATE;
 	}
+	astro::trophies::StartRelay({g_host.user, g_host.fetch_trophy_unlock, g_host.trophy_package_path});
 	if (g_host.deliver_event != nullptr && !StartProxy()) {
 		return KYTY_GPU_E_STATE;
 	}
@@ -794,6 +803,7 @@ void ApiShutdown() {
 			Log(2, "shutdown: SDL_PushEvent failed: %s", SDL_GetError());
 		}
 	}
+	astro::trophies::StopRelay();
 	StopRelay();
 	StopProxy();
 	if (g_renderer_thread.joinable()) {

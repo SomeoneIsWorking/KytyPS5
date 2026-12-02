@@ -23,7 +23,7 @@ void TogglePerformanceOverlayDetails() noexcept;
 // Must run between ImGui::NewFrame() and ImGui::Render(), on the present thread while the
 // graphics subsystem is alive. Draws in the top-right corner and returns the panel's bottom
 // edge, or 0 when hidden.
-float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent);
+float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent, float* left = nullptr);
 
 } // namespace Libs::Graphics
 

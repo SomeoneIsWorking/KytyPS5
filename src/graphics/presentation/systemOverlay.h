@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "hybrid/trophies/astroTrophyNotice.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -30,6 +31,7 @@ bool                     ProcessSystemOverlayInput(const SDL_Event& event);
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
 void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                                               std::span<const std::byte> icon_png);
+void                     QueueTrophyNotice(astro::trophies::notice::Notice notice);
 
 class SystemOverlay final {
 public:
