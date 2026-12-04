@@ -54,11 +54,27 @@ void TestPlans() {
 	Expect(!PlanImages(0, 5 * GiB, 0).retire, "no budget: no retirement");
 }
 
+void TestPendingRetirements() {
+	constexpr uint64_t budget = 8 * GiB;
+	constexpr uint64_t usage = 7 * GiB;
+	Expect(!PlanImagesWithRetirements(budget, usage, 0, GiB).retire,
+	       "pending retirement already reaches the ordinary trigger");
+	const auto partial = PlanImagesWithRetirements(budget, usage, 0, 512 * MiB);
+	Expect(partial.retire && partial.bytes == 512 * MiB, "retire only remaining excess");
+	Expect(!PlanImagesWithRetirements(budget, usage, 0, 9 * GiB).retire,
+	       "pending bytes cannot underflow usage");
+	const auto critical = PlanImagesWithRetirements(budget, Critical(budget), 0, 2 * GiB);
+	Expect(critical.retire && critical.bytes == Critical(budget) - ImageTrigger(budget),
+	       "critical pressure still uses actual driver usage");
+	Expect(!PlanImagesWithRetirements(0, usage, 0, 0).retire, "no reported budget");
+}
+
 } // namespace
 
 int main() {
 	TestMarks();
 	TestPlans();
+	TestPendingRetirements();
 	if (g_failures != 0) {
 		std::printf("%d failure(s)\n", g_failures);
 		return 1;
