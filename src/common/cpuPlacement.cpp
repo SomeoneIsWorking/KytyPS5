@@ -56,7 +56,8 @@ std::string MaskText(uint64_t mask) {
 } // namespace
 
 CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode mode,
-                           int forced_cp_logical, uint32_t min_general, uint64_t preferred_mask) {
+                           int forced_cp_logical, uint32_t min_general, uint64_t preferred_mask,
+                           bool scale_small_cpu) {
 	CpuLayout layout;
 	if (mode == CpuReserveMode::Off) {
 		layout.description = "off";
@@ -107,6 +108,59 @@ CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode m
 		if (count > best || (count == best && preferred(index) && !preferred(cache))) {
 			best  = count;
 			cache = index;
+		}
+	}
+	// Int22-inspired small-CPU reservation: preserve SMT capacity for native guest workers.
+	// The pinned hybrid predates CoreBudget; derive the same allowed-core count locally.
+	if (scale_small_cpu) {
+		uint32_t allowed_logical = 0;
+		uint32_t allowed_cores = 0;
+		for (const auto& [index, core]: cores) {
+			const auto count = std::count_if(core.processors.begin(), core.processors.end(),
+			    [](const CpuSetInfo* p) { return p->allowed; });
+			allowed_logical += static_cast<uint32_t>(count);
+			allowed_cores += count != 0;
+		}
+		if (allowed_cores < 8) {
+			if (allowed_logical < 8 || allowed_logical <= min_general) {
+				layout.description = "small CPU: no reservation (KYTY_CPU_RESERVE_SCALE)";
+				return layout;
+			}
+			const CpuSetInfo* chosen = nullptr;
+			for (const auto& set: sets) {
+				if (!set.allowed || set.group != 0 || set.logical >= 64) continue;
+				if (forced_cp_logical >= 0) {
+					if (set.logical == forced_cp_logical) chosen = &set;
+					continue;
+				}
+				if (set.cache != cache) continue;
+				if (!chosen || set.scheduling_class > chosen->scheduling_class ||
+				    (set.scheduling_class == chosen->scheduling_class &&
+				     ((chosen->core == 0 && set.core != 0) ||
+				      ((chosen->core == 0) == (set.core == 0) && set.logical < chosen->logical)))) {
+					chosen = &set;
+				}
+			}
+			if (!chosen) {
+				layout.description = "small CPU: requested CP processor is unavailable";
+				return layout;
+			}
+			for (const auto& set: sets) {
+				if (!set.allowed || set.group != 0 || set.logical >= 64) continue;
+				const auto bit = uint64_t {1} << set.logical;
+				if (&set == chosen) {
+					layout.cp_ids.push_back(set.id);
+					layout.cp_mask |= bit;
+				} else {
+					layout.general_ids.push_back(set.id);
+					layout.general_mask |= bit;
+				}
+			}
+			layout.reserved = true;
+			layout.cp_core = chosen->core;
+			layout.description = "small CPU: CP alone on logical " + MaskText(layout.cp_mask) +
+			    "; other threads on " + MaskText(layout.general_mask) + " (KYTY_CPU_RESERVE_SCALE)";
+			return layout;
 		}
 	}
 	std::vector<const Core*> candidates;
@@ -836,7 +890,9 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
 	} else {
 		// Ties between caches go to the V-cache CCD (measured, not by index).
 		state.layout = ComputeCpuLayout(state.sets, mode, ForcedCpLogical(), kMinGeneralProcessors,
-		                                state.topology.dual ? state.topology.vcache_mask : 0);
+		                                state.topology.dual ? state.topology.vcache_mask : 0,
+		                                [] { const auto* v = EnvValue("KYTY_CPU_RESERVE_SCALE");
+		                                     return v != nullptr && std::strcmp(v, "1") == 0; }());
 	}
 	if (log) {
 		LogVCacheLocked(state, why, vcache_text);
