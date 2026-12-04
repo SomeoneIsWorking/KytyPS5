@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "common/logging/log.h"
+#include "common/pgoDumps.h"
 #include "common/profiler.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
@@ -635,6 +636,9 @@ Config::ShaderOptimizationType ShaderOptimizationFromEnvironment() {
 
 void RendererThread() {
 	Common::InitializeThreads();
+#if defined(KYTY_PGO_GENERATE)
+	Common::StartPgoDumps();
+#endif
 	{
 		Common::Subsystems subsystems(true);
 		Config::ConfigOptions options {};
