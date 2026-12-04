@@ -223,6 +223,22 @@ if(KYTY_CLANG_CL)
 	set(CMAKE_ASM_COMPILER_FRONTEND_VARIANT MSVC)
 endif()
 
+# ON builds kyty_gpu.so, the renderer module a relinked PS5 executable loads (cmake/kytyGpuModule.cmake).
+# The static libraries it absorbs are then built position-independent.
+option(KYTY_BUILD_GPU_MODULE "Build the kyty_gpu shared module (Linux)" OFF)
+if(KYTY_BUILD_GPU_MODULE)
+	set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
+# ON links the system's FFmpeg (pkg-config) instead of 3rdparty/ffmpeg-core's downloaded prebuilt.
+option(KYTY_SYSTEM_FFMPEG "Link the system FFmpeg through pkg-config" OFF)
+if(KYTY_SYSTEM_FFMPEG)
+	find_package(PkgConfig REQUIRED)
+	pkg_check_modules(KYTY_FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
+		libavformat libavcodec libswscale libavutil libswresample)
+	add_library(FFmpeg::ffmpeg ALIAS PkgConfig::KYTY_FFMPEG)
+endif()
+
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
 
 # Profile-guided optimization (clang and clang-cl). Use a separate build directory for each step:
@@ -2623,6 +2639,12 @@ endif()
 # 3rdparty/xess (MIT); libxess.dll is loaded at run time, so nothing is linked.
 target_include_directories(kyty_emulator PRIVATE "${KYTY_THIRD_PARTY_DIR}/xess/inc")
 target_include_directories(kyty_emulator PRIVATE ${inc_headers})
+
+if(KYTY_BUILD_GPU_MODULE)
+	include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/kytyGpuModule.cmake")
+	add_kyty_gpu_module("${kyty_emulator_src}" "${kyty_emulator_link_libraries}"
+		"${inc_headers};${KYTY_THIRD_PARTY_DIR}/xess/inc")
+endif()
 
 clang_tidy_check(kyty_emulator "" "${check_headers}" "${inc_headers}")
 
