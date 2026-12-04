@@ -63,6 +63,16 @@ struct ImagePlan {
 	return {true, usage >= Critical(budget) ? std::max<uint64_t>(age / 4, 4) : age, usage - trigger};
 }
 
+// Deferred destruction remains in reported usage. Avoid a second eviction for those bytes.
+// Critical pressure still uses actual usage, since destruction may not have completed.
+[[nodiscard]] constexpr ImagePlan PlanImagesWithRetirements(uint64_t budget, uint64_t usage,
+    uint64_t age_frames, uint64_t pending_bytes) noexcept {
+	if (usage < Critical(budget)) {
+		usage -= std::min(usage, pending_bytes);
+	}
+	return PlanImages(budget, usage, age_frames);
+}
+
 } // namespace Libs::Graphics::VramBudget
 
 #endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_VRAMBUDGET_H_ */
