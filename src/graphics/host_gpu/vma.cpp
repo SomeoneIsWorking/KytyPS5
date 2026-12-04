@@ -562,6 +562,10 @@ bool GraphicContext::BindSparseImageLevels(VulkanImage& image, uint32_t first_le
 	requirements.alignment      = state.block_size;
 	requirements.memoryTypeBits = state.memory_type_bits;
 	VmaAllocationCreateInfo create {};
+	// Like device buffers, try reported heap budgets before allowing OS paging.
+	if (CanReportMemoryUsage() && ImageSystemMemoryFallbackEnabled()) {
+		create.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+	}
 	if (InVramImageCooldown(bytes)) {
 		create.requiredFlags  = 0;
 		create.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -593,6 +597,15 @@ bool GraphicContext::BindSparseImageLevels(VulkanImage& image, uint32_t first_le
 			create.requiredFlags  = 0;
 			create.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 			result                = allocate();
+			if ((result == vk::Result::eErrorOutOfDeviceMemory ||
+			     result == vk::Result::eErrorOutOfHostMemory ||
+			     result == vk::Result::eErrorFragmentation ||
+			     result == vk::Result::eErrorFragmentedPool) && create.flags != 0) {
+				// No permitted heap has budget left: retain the old best-effort allocation
+				// rather than leaving a requested mip level unbound merely due to a budget estimate.
+				create.flags = 0;
+				result = allocate();
+			}
 		}
 		static std::atomic<uint32_t> reported {0};
 		if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -934,6 +947,11 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	if (image.image == nullptr) {
 		VmaAllocationCreateInfo alloc_info {};
 		alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		// Avoid growing an already over-budget VRAM heap before cache relief has a chance.
+		// VMA can still reuse existing suballocations without growing a heap.
+		if (CanReportMemoryUsage() && ImageSystemMemoryFallbackEnabled()) {
+			alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		}
 		auto allocate = [&] {
 			if (alloc_info.requiredFlags != 0 && DebugFailImageAllocation()) {
 				return vk::Result::eErrorOutOfDeviceMemory;
@@ -991,6 +1009,17 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				// allocates directly in host-visible system memory instead of failing OOM.
 				alloc_info.preferredFlags = 0;
 				result                    = allocate();
+			}
+			if (memory_failure(result) && alloc_info.flags != 0) {
+				// Budget estimates are not hard allocation limits. Keep the pre-existing
+				// unrestricted recovery as a last resort, including on unified-memory GPUs.
+				alloc_info.flags = 0;
+				alloc_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+				result = allocate();
+				if (memory_failure(result)) {
+					alloc_info.preferredFlags = 0;
+					result = allocate();
+				}
 			}
 			static std::atomic<uint32_t> reported {0};
 			if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
