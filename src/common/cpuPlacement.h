@@ -149,7 +149,8 @@ inline constexpr uint32_t kMinGeneralProcessors = 6;
 [[nodiscard]] CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode mode,
                                          int      forced_cp_logical,
                                          uint32_t min_general    = kMinGeneralProcessors,
-                                         uint64_t preferred_mask = 0);
+                                         uint64_t preferred_mask = 0,
+                                         bool scale_small_cpu = false);
 // Pure (tested): the L3 groups as a V-cache topology (KYTY_VCACHE_PLACEMENT).
 [[nodiscard]] VCacheTopology DetectVCache(const std::vector<L3Cache>& caches);
 // Pure (tested): whether the V-cache placement applies. `external_rule`: an affinity or CPU-set

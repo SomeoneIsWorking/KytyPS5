@@ -184,6 +184,23 @@ void TestLayouts() {
 		}
 		Check(!ComputeCpuLayout(other_group, CpuReserveMode::Cp, -1).reserved, "group 0 only");
 	}
+	{
+		const auto six = MachineTable(0x0FFF0000);
+		const auto scaled = ComputeCpuLayout(six, CpuReserveMode::Cp, -1, 6, 0, true);
+		Check(scaled.reserved && Count(scaled.cp_mask) == 1 && Count(scaled.general_mask) == 11,
+		      "scaled 6C/12T: one CP logical, eleven general");
+		const auto four = ComputeCpuLayout(MachineTable(0xFF), CpuReserveMode::CpRecorder, -1, 6, 0, true);
+		Check(four.reserved && Count(four.cp_mask) == 1 && four.recorder_mask == 0 &&
+		      Count(four.general_mask) == 7, "scaled 4C/8T: CP only, preserve seven logicals");
+		Check(!ComputeCpuLayout(MachineTable(0x3F), CpuReserveMode::Cp, -1, 6, 0, true).reserved,
+		      "scaled six logical: no reservation");
+		Check(ComputeCpuLayout(six, CpuReserveMode::Cp, 21, 6, 0, true).cp_mask == (1ull << 21),
+		      "scaled explicit allowed logical honored");
+		Check(!ComputeCpuLayout(six, CpuReserveMode::Cp, 1, 6, 0, true).reserved,
+		      "scaled disallowed explicit logical rejected");
+		Check(ComputeCpuLayout(lasso, CpuReserveMode::Cp, -1, 6, 0, true).cp_mask == 0xC,
+		      "eight cores retain existing whole-core policy");
+	}
 	std::puts("CpuPlacementTests: layouts ok");
 }
 
