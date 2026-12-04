@@ -19,6 +19,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "graphics/presentation/window/windowFit.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
@@ -157,6 +158,54 @@ static void GameEventTerminate(WindowLoopState& game) {
 	LOGF("Event: terminate\n");
 
 	game.need_exit = true;
+}
+
+static SDL_DisplayID WindowDisplay(SDL_Window* window) {
+	const SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+	return display != 0 ? display : SDL_GetPrimaryDisplay();
+}
+
+static WindowFit::Borders WindowBorders(SDL_Window* window) {
+	WindowFit::Borders borders;
+	if (!SDL_GetWindowBordersSize(window, &borders.top, &borders.left, &borders.bottom, &borders.right)) {
+		borders = WindowFit::EstimatedBorders(SDL_GetWindowDisplayScale(window));
+	}
+	return borders;
+}
+
+// Windowed size in pixels -> SDL coordinates -> fitted inside the usable area, centred. Window thread.
+static void FitWindowToDisplay(SDL_Window* window, int requested_width, int requested_height) {
+	SDL_Rect usable {};
+	if (!SDL_GetDisplayUsableBounds(WindowDisplay(window), &usable)) {
+		SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+		return;
+	}
+	const double density = SDL_GetWindowPixelDensity(window);
+	const auto   fit     = WindowFit::FitToArea(WindowFit::ToWindowUnits(requested_width, density),
+	                                            WindowFit::ToWindowUnits(requested_height, density),
+	                                            WindowBorders(window), usable.x, usable.y, usable.w, usable.h);
+	SDL_SetWindowSize(window, fit.width, fit.height);
+	SDL_SetWindowPosition(window, fit.x, fit.y);
+	SDL_SyncWindow(window);
+}
+
+// Back from fullscreen the restored window may lie outside a changed desktop; one that fits is left where it is.
+static void RefitAfterFullscreen(SDL_Window* window) {
+	SDL_SyncWindow(window);
+	constexpr auto not_windowed = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED;
+	SDL_Rect       usable {};
+	if ((SDL_GetWindowFlags(window) & not_windowed) != 0 || !SDL_GetDisplayUsableBounds(WindowDisplay(window), &usable)) {
+		return;
+	}
+	int width = 0, height = 0, x = 0, y = 0;
+	SDL_GetWindowSize(window, &width, &height);
+	SDL_GetWindowPosition(window, &x, &y);
+	const auto borders = WindowBorders(window);
+	if (!WindowFit::FitsArea(x, y, width, height, borders, usable.x, usable.y, usable.w, usable.h)) {
+		const auto fit = WindowFit::FitToArea(width, height, borders, usable.x, usable.y, usable.w, usable.h);
+		SDL_SetWindowSize(window, fit.width, fit.height);
+		SDL_SetWindowPosition(window, fit.x, fit.y);
+	}
 }
 
 static void ToggleDesktopFullscreen() {
@@ -470,6 +519,9 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
 			LOGF("Mouse left window %" PRIu32 "\n", window_event.windowID);
 			HostInputSetTouchPadMode(false);
+			break;
+		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+			RefitAfterFullscreen(window);
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			LOGF("Window %" PRIu32 " gained keyboard focus\n", window_event.windowID);
@@ -853,6 +905,9 @@ static void WindowCreate(WindowContext& context) {
 
 	int width  = static_cast<int>(context.graphic_ctx.screen_width);
 	int height = static_cast<int>(context.graphic_ctx.screen_height);
+	const bool window_size_set = Config::GetWindowWidth() > 0 && Config::GetWindowHeight() > 0;
+	const int  window_width    = window_size_set ? static_cast<int>(Config::GetWindowWidth()) : width;
+	const int  window_height   = window_size_set ? static_cast<int>(Config::GetWindowHeight()) : height;
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
@@ -897,13 +952,33 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN);
 		window_flags &= ~static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
 	}
-	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
+	// Windowed and hidden until fitted: the size fullscreen later restores is the fitted one.
+	const bool start_fullscreen = (window_flags & SDL_WINDOW_FULLSCREEN) != 0;
+	const bool keep_hidden      = (window_flags & SDL_WINDOW_HIDDEN) != 0;
+	window_flags &= ~static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
+	window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN);
+	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, window_width, window_height, window_flags);
 
 	if (context.window == nullptr) {
 		EXIT("%s\n", SDL_GetError());
 	}
 
-	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	FitWindowToDisplay(context.window, window_width, window_height);
+	if (start_fullscreen) {
+		if (!SDL_SetWindowFullscreen(context.window, true)) {
+			LOGF("Start fullscreen failed: %s\n", SDL_GetError());
+		}
+		SDL_SyncWindow(context.window);
+	}
+	if (!keep_hidden) {
+		SDL_ShowWindow(context.window);
+	}
+	int pixel_width  = 0;
+	int pixel_height = 0;
+	if (SDL_GetWindowSizeInPixels(context.window, &pixel_width, &pixel_height) && pixel_width > 0 && pixel_height > 0) {
+		context.graphic_ctx.screen_width  = static_cast<uint32_t>(pixel_width);
+		context.graphic_ctx.screen_height = static_cast<uint32_t>(pixel_height);
+	}
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();

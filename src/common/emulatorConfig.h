@@ -56,7 +56,10 @@ constexpr bool IsConfiguredUserIdValid(int32_t user_id) {
 struct ConfigOptions {
 	uint32_t               screen_width                = 1280;
 	uint32_t               screen_height               = 720;
-	std::string            user_name                   = "Kyty";
+	// Windowed size in pixels; 0 follows the screen size above, limited to the desktop.
+	uint32_t               window_width                = 0;
+	uint32_t               window_height               = 0;
+	std::string            user_name                  = "Kyty";
 	int32_t                user_id                     = DEFAULT_USER_ID;
 	std::string            audio_input_device;
 	std::optional<ControllerColor> controller_color;
@@ -119,6 +122,8 @@ void Load(const ConfigOptions& cfg);
 
 uint32_t GetScreenWidth();
 uint32_t GetScreenHeight();
+uint32_t GetWindowWidth();
+uint32_t GetWindowHeight();
 const std::string& GetUserName();
 int32_t  GetUserId();
 const std::string& GetAudioInputDevice();

@@ -1,5 +1,8 @@
 #include "graphics/host_gpu/renderer/fsr.h"
 
+#include "common/emulatorConfig.h"
+#include "graphics/presentation/window/windowFit.h"
+
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -1630,11 +1633,27 @@ void CaptureHudless(VkCommandBuffer cmd, VkImage source, VkFormat format, uint32
 	}
 	Barrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
 	        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+	// The same placement as the presented picture (swapchain.cpp): letterbox bars are black in both.
+	const auto picture = Libs::Graphics::WindowFit::FitPicture(
+	    static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
+	    static_cast<int>(display_width), static_cast<int>(display_height));
+	if (picture.width != static_cast<int>(display_width) || picture.height != static_cast<int>(display_height)) {
+		const VkClearColorValue       black {};
+		const VkImageSubresourceRange range {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		d.vkCmdClearColorImage(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+		VkMemoryBarrier clear_done {};
+		clear_done.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		clear_done.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		clear_done.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		d.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &clear_done, 0,
+		                       nullptr, 0, nullptr);
+	}
 	VkImageBlit blit {};
 	blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 	blit.srcOffsets[1]  = {static_cast<int32_t>(width), static_cast<int32_t>(height), 1};
 	blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-	blit.dstOffsets[1]  = {static_cast<int32_t>(display_width), static_cast<int32_t>(display_height), 1};
+	blit.dstOffsets[0]  = {picture.x, picture.y, 0};
+	blit.dstOffsets[1]  = {picture.x + picture.width, picture.y + picture.height, 1};
 	d.vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 	                 1, &blit, VK_FILTER_LINEAR);
 	Barrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

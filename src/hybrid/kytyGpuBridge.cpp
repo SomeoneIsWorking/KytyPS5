@@ -604,6 +604,10 @@ void RendererThread() {
 		Config::ConfigOptions options {};
 		options.screen_width  = EnvironmentSize("KYTY_GPU_WIDTH", options.screen_width);
 		options.screen_height = EnvironmentSize("KYTY_GPU_HEIGHT", options.screen_height);
+		// KYTY_GPU_WINDOW_WIDTH/HEIGHT: the windowed size in pixels, apart from the screen size above, which
+		// the game sees as its output. Unset or 0 keeps the screen size, fitted to the desktop.
+		options.window_width  = EnvironmentSize("KYTY_GPU_WINDOW_WIDTH", options.window_width);
+		options.window_height = EnvironmentSize("KYTY_GPU_WINDOW_HEIGHT", options.window_height);
 		options.present_mode  = PresentModeFromEnvironment();
 		options.shader_optimization_type = ShaderOptimizationFromEnvironment();
 		options.vblank_frequency         = EnvironmentSize("KYTY_GPU_VBLANK_HZ", 60);
