@@ -307,6 +307,8 @@ std::atomic<uint64_t> g_readback_flush_side_copies {0};
 // CPU-dirty transitions (emulator writes reported through InvalidateMemory, direct HandleFault
 // calls) still drain: nothing faults again after them.
 Live::Switch g_readback_side_writes("KYTY_READBACK_SIDE_WRITES", Live::ParseDefaultOn);
+// Learn GPU-owned pages that guest jobs repeatedly write, as well as pages they read.
+Live::Switch g_readback_eager_writes("KYTY_READBACK_EAGER_WRITES", Live::ParseDefaultOff);
 std::atomic<uint64_t> g_readback_side_writes_copies {0};
 
 // KYTY_READ_FAULT_PUBLISHED (live, default off; =1 on, =verify): a guest thread's read fault on a
@@ -2082,7 +2084,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	if (!side_path) {
 		diag_path("drain-nonside");
 		gpu.SendCommandSync([&, this, vaddr, size, is_write, gpu_thread] {
-			if (!is_write) {
+			if (!is_write || g_readback_eager_writes.On()) {
 				NoteEagerRead(vaddr, size, gpu_thread);
 			}
 			CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
@@ -2128,7 +2130,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	auto                          result    = SideIssueResult::Other;
 	const auto                    sync_mark = diag ? ReadFaultDiag::NowNs() : 0;
 	gpu.SendCommandSync([&, this, vaddr, size, is_write] {
-		if (!is_write) {
+		if (!is_write || g_readback_eager_writes.On()) {
 			NoteEagerRead(vaddr, size, false);
 		}
 		result = TryIssueSideReadback(vaddr, size, issued);
