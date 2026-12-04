@@ -19,6 +19,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/windowFit.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -421,6 +422,14 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 		}
 	}
 	EXIT("no supported UNORM swapchain format\n");
+}
+
+// The picture keeps the shape of the configured output inside the swapchain image. The game's frames are 16:9 buffers
+// whatever that shape is (the ultrawide executables widen the projection only), so the shape comes from the
+// configuration, not from the frame.
+static WindowFit::Rect PicturePlacement(vk::Extent2D target) {
+	return WindowFit::FitPicture(static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
+	                             static_cast<int>(target.width), static_cast<int>(target.height));
 }
 
 /// Creates the Vulkan swapchain for the current window surface.
@@ -1075,7 +1084,11 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	const vk::Extent2D source_extent =
 	    source != nullptr ? vk::Extent2D {source->image.extent.width, source->image.extent.height}
 	                      : vk::Extent2D {};
-	const bool filtered = source != nullptr && PresentBoxDownscaleEnabled() &&
+	const auto picture      = PicturePlacement(m_extent);
+	const bool letterboxed  = picture.width != static_cast<int>(m_extent.width) ||
+	                          picture.height != static_cast<int>(m_extent.height);
+	// PresentFilter draws over the whole target, so a letterboxed picture takes the blit.
+	const bool filtered = source != nullptr && !letterboxed && PresentBoxDownscaleEnabled() &&
 	                      PresentNeedsFilter(source_extent, m_extent);
 	// ASTROHYBRID_FSRFG (renderer/fsr.h): the HUD-less copy of this frame was scaled with the blit
 	// below, so it is used with that blit only.
@@ -1129,6 +1142,16 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
 		                m_image_views[m_image_index], m_format, m_extent);
 	} else if (source != nullptr) {
+		if (letterboxed) {
+			const vk::ClearColorValue black {};
+			vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, &black, 1,
+			                           &to_transfer.subresourceRange);
+			vk::MemoryBarrier clear_done {};
+			clear_done.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			clear_done.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+			                           vk::DependencyFlags {}, 1, &clear_done, 0, nullptr, 0, nullptr);
+		}
 		vk::ImageBlit region {};
 		region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
 		region.srcSubresource.mipLevel       = 0;
@@ -1141,8 +1164,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		region.dstSubresource.mipLevel       = 0;
 		region.dstSubresource.baseArrayLayer = 0;
 		region.dstSubresource.layerCount     = 1;
-		region.dstOffsets[1].x               = static_cast<int>(m_extent.width);
-		region.dstOffsets[1].y               = static_cast<int>(m_extent.height);
+		region.dstOffsets[0].x               = picture.x;
+		region.dstOffsets[0].y               = picture.y;
+		region.dstOffsets[1].x               = picture.x + picture.width;
+		region.dstOffsets[1].y               = picture.y + picture.height;
 		region.dstOffsets[1].z               = 1;
 		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,

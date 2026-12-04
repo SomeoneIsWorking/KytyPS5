@@ -46,6 +46,14 @@ uint32_t GetScreenHeight() {
 	return g_config->screen_height;
 }
 
+uint32_t GetWindowWidth() {
+	return g_config->window_width;
+}
+
+uint32_t GetWindowHeight() {
+	return g_config->window_height;
+}
+
 const std::string& GetUserName() {
 	return g_config->user_name;
 }
