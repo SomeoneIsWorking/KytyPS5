@@ -55659,6 +55659,31 @@ void CheckDynamicRenderingState() {
           rgba != depth,
           "depth/stencil formats did not participate in pipeline identity");
 
+  PipelineVertexInputState vertex_input{};
+  vertex_input.binding_count = 1;
+  vertex_input.attribute_count = 2;
+  vertex_input.bindings[0] = {.stride = 16, .instance = false};
+  vertex_input.attributes[0] = {.offset = 0, .binding = 0};
+  vertex_input.attributes[1] = {.offset = 8, .binding = 0};
+  auto unbound = vertex_input;
+  unbound.bindings[1] = {.stride = 32, .instance = true};
+  unbound.attributes[2] = {.offset = 4, .binding = 1};
+  Require("DynamicRenderingState", "vertex input unbound entries",
+          vertex_input == unbound,
+          "entries past the binding and attribute counts took part in pipeline identity");
+  auto stride = vertex_input;
+  stride.bindings[0].stride = 20;
+  auto offset = vertex_input;
+  offset.attributes[1].offset = 12;
+  auto rate = vertex_input;
+  rate.bindings[0].instance = true;
+  auto count = unbound;
+  count.attribute_count = 3;
+  Require("DynamicRenderingState", "vertex input bound entries",
+          vertex_input != stride && vertex_input != offset && vertex_input != rate &&
+              unbound != count,
+          "a bound vertex binding, attribute or count did not take part in pipeline identity");
+
   RenderDepthInfo attachment{};
   attachment.desc.view_info.format = vk::Format::eD32SfloatS8Uint;
   Require("DynamicRenderingState", "read-only depth/stencil layout",
