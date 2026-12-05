@@ -29,6 +29,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/eventQueue.h"
+#include "kernel/guestMemoryMap.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "kytyGitVersion.h"
@@ -53,6 +54,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -697,6 +699,10 @@ void RendererThread() {
 		subsystems.Initialize<Libs::LibKernel::PthreadLifecycle>();
 		subsystems.Initialize<Profiler::Lifecycle>();
 		subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+		std::optional<Libs::LibKernel::Memory::GuestMemoryMap> memory_map;
+		if (const char* path = std::getenv("KYTY_GUEST_MEMORY_MAP"); path != nullptr && path[0] != '\0') {
+			memory_map.emplace(path);
+		}
 		subsystems.Initialize<Libs::Controller::Lifecycle>();
 		subsystems.Initialize<Libs::Graphics::Lifecycle>();
 		{
