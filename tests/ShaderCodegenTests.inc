@@ -202,17 +202,24 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
   }
 
   // [known_zeros][switch]: KYTY_MOVREL_KNOWN_ZEROS and KYTY_MOVREL_SWITCH. With known zeros the
-  // v45 chain keeps 14 links (below the switch threshold of 16) and the v12 chain 22.
+  // v45 chain keeps 14 links (below the switch threshold of 16) and the v12 chain 22. The switch
+  // is an OpSwitch here and a tree of DontFlatten selections in tree[] (KYTY_MOVREL_BRANCH_TREE).
   CodegenOptions base = GetCodegenOptions();
   base.movrel_range = true;
   size_t selects[2][2] = {};
   size_t switches[2][2] = {};
   size_t words[2][2] = {};
+  size_t tree_switches[2] = {};
+  size_t tree_branches[2] = {};
+  size_t tree_words[2] = {};
   for (const bool known_zeros : {false, true}) {
-    for (const bool use_switch : {false, true}) {
+    for (const int mode : {0, 1, 2}) {
+      const bool use_switch = mode != 0;
+      const bool tree = mode == 2;
       CodegenOptions options = base;
       options.movrel_known_zeros = known_zeros;
       options.movrel_switch = use_switch;
+      options.movrel_branch_tree = tree;
       std::vector<u32> spirv;
       std::vector<u32> actual;
       {
@@ -220,8 +227,15 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
         actual = RunCollect(vulkan, test, OutBase + 2u * Count, &spirv);
       }
       const std::string stage = std::string(known_zeros ? "known-zeros" : "value-set") +
-                                (use_switch ? " switch" : " select") + " readback";
+                                (tree ? " tree" : use_switch ? " switch" : " select") +
+                                " readback";
       RequireEqualWords(name, stage.c_str(), expected, actual);
+      if (tree) {
+        tree_switches[known_zeros] = CountSpirv(spirv, "OpSwitch");
+        tree_branches[known_zeros] = CountSpirv(spirv, "DontFlatten");
+        tree_words[known_zeros] = spirv.size();
+        continue;
+      }
       selects[known_zeros][use_switch] = CountSpirv(spirv, "OpSelect");
       switches[known_zeros][use_switch] = CountSpirv(spirv, "OpSwitch");
       words[known_zeros][use_switch] = spirv.size();
@@ -233,12 +247,16 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
   for (const bool known_zeros : {false, true}) {
     Require(name, "switch count", switches[known_zeros][1] >= switches[known_zeros][0] + Count,
             "KYTY_MOVREL_SWITCH did not turn the long chains into switches");
+    Require(name, "tree count",
+            tree_switches[known_zeros] == switches[known_zeros][0] &&
+                tree_branches[known_zeros] >= Count,
+            "KYTY_MOVREL_BRANCH_TREE did not turn the long chains into DontFlatten branches");
   }
   std::printf("[codegen] %-32s ok (OpSelect %zu -> %zu, words %zu -> %zu; switch: OpSwitch +%zu/+%zu, "
-              "words %zu/%zu)\n",
+              "words %zu/%zu; tree: DontFlatten %zu/%zu, words %zu/%zu)\n",
               name, selects[0][0], selects[1][0], words[0][0], words[1][0],
               switches[0][1] - switches[0][0], switches[1][1] - switches[1][0], words[0][1],
-              words[1][1]);
+              words[1][1], tree_branches[0], tree_branches[1], tree_words[0], tree_words[1]);
 }
 
 // KYTY_UNIFORM_LANE_READS: V_READFIRSTLANE and V_READLANE results go through
@@ -2096,26 +2114,34 @@ void CheckRealtimeClock(VulkanHarness *vulkan) {
               host.shift, clock_words[2], clock_words[1]);
 }
 
-void RunAll(VulkanHarness *vulkan) {
-  CheckCompressedSnormExport();
-  CheckTranscendentalDenormInputs(vulkan);
-  CheckExecSelects(vulkan);
-  CheckInterpolationModes();
-  CheckMadPositionSlice();
-  CheckMadModes(vulkan);
-  CheckLodStatsGate();
-  CheckLodStatsPlainVariant();
-  CheckIndirectImageLodStats();
-  CheckMoveRelValueSet(vulkan);
-  CheckMoveRelKnownZeros(vulkan);
-  CheckUniformLaneReads(vulkan);
-  CheckFloatMinMax(vulkan);
-  CheckShortF32Helpers(vulkan);
-  CheckFloatClampConstants(vulkan);
-  CheckPackRtzExhaustive();
-  CheckPackRtz(vulkan);
-  CheckFloatToIntSaturation(vulkan);
-  CheckRobustBufferLoads(vulkan);
+// --codegen-only [name-substring] runs the checks whose name contains the substring.
+void RunAll(VulkanHarness *vulkan, std::string_view filter = {}) {
+  const std::pair<const char *, std::function<void()>> checks[] = {
+      {"CompressedSnormExport", [&] { CheckCompressedSnormExport(); }},
+      {"TranscendentalDenormInputs", [&] { CheckTranscendentalDenormInputs(vulkan); }},
+      {"ExecSelects", [&] { CheckExecSelects(vulkan); }},
+      {"InterpolationModes", [&] { CheckInterpolationModes(); }},
+      {"MadPositionSlice", [&] { CheckMadPositionSlice(); }},
+      {"MadModes", [&] { CheckMadModes(vulkan); }},
+      {"LodStatsGate", [&] { CheckLodStatsGate(); }},
+      {"LodStatsPlainVariant", [&] { CheckLodStatsPlainVariant(); }},
+      {"IndirectImageLodStats", [&] { CheckIndirectImageLodStats(); }},
+      {"MoveRelValueSet", [&] { CheckMoveRelValueSet(vulkan); }},
+      {"MoveRelKnownZeros", [&] { CheckMoveRelKnownZeros(vulkan); }},
+      {"UniformLaneReads", [&] { CheckUniformLaneReads(vulkan); }},
+      {"FloatMinMax", [&] { CheckFloatMinMax(vulkan); }},
+      {"ShortF32Helpers", [&] { CheckShortF32Helpers(vulkan); }},
+      {"FloatClampConstants", [&] { CheckFloatClampConstants(vulkan); }},
+      {"PackRtzExhaustive", [&] { CheckPackRtzExhaustive(); }},
+      {"PackRtz", [&] { CheckPackRtz(vulkan); }},
+      {"FloatToIntSaturation", [&] { CheckFloatToIntSaturation(vulkan); }},
+      {"RobustBufferLoads", [&] { CheckRobustBufferLoads(vulkan); }},
+  };
+  for (const auto &[name, check] : checks) {
+    if (filter.empty() || std::string_view(name).find(filter) != std::string_view::npos) {
+      check();
+    }
+  }
 }
 
 } // namespace CodegenTests
