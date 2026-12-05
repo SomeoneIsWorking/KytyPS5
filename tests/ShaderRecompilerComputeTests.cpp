@@ -133,6 +133,10 @@
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
 #include <sys/wait.h>
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -193,6 +197,45 @@ static_assert(!HasPolicyDetileImage<TileManager>);
 static_assert(!HasPolicyTileImageBacking<TileManager>);
 static_assert(BlitHelper::ColorToMsDepthLayout ==
               vk::ImageLayout::eDepthStencilAttachmentOptimal);
+
+// User-space instructions retired by the constructing thread (Linux perf counter); Valid() is
+// false where no counter opens.
+class ThreadInstructionCounter {
+ public:
+  ThreadInstructionCounter() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+    perf_event_attr attr{};
+    attr.type = PERF_TYPE_HARDWARE;
+    attr.size = sizeof(attr);
+    attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    m_fd = static_cast<int>(syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0));
+#endif
+  }
+  ~ThreadInstructionCounter() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+    if (m_fd >= 0) {
+      close(m_fd);
+    }
+#endif
+  }
+  ThreadInstructionCounter(const ThreadInstructionCounter &) = delete;
+  ThreadInstructionCounter &operator=(const ThreadInstructionCounter &) = delete;
+  [[nodiscard]] bool Valid() const { return m_fd >= 0; }
+  [[nodiscard]] uint64_t Read() const {
+    uint64_t value = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+    if (m_fd < 0 || read(m_fd, &value, sizeof(value)) != static_cast<ssize_t>(sizeof(value))) {
+      return 0;
+    }
+#endif
+    return value;
+  }
+
+ private:
+  int m_fd = -1;
+};
 
 struct BufferCacheTestAccess {
   static std::pair<Buffer*, uint64_t> ImageStaging(BufferCache &cache, uint64_t size) {
@@ -3815,23 +3858,45 @@ public:
                 threaded ? "thread" : "inline", recorder->Drains(), recorder->IdleDrains());
   }
 
-  // CP time of a draw-heavy command stream through the command processor (PM4 -> draw prep ->
-  // RenderExecutor -> emission), for KYTY_CP_RECORDER=0 / inline / 1 A/B runs. Each draw
-  // switches the pixel shader (a pipeline bind per draw). Prints CP ns per draw (the thread
-  // running CommandProcessor::Process) and, with the recorder thread, its own busy ns per draw.
+  // CP cost of a draw-heavy command stream through the command processor (PM4 -> draw prep ->
+  // RenderExecutor -> emission), for KYTY_CP_RECORDER=0 / inline / 1 A/B runs. Prints CP ns per
+  // draw (the thread running CommandProcessor::Process), user-space instructions per draw on that
+  // thread (min and max of the timed rounds), the draw-run continuations and, with the recorder
+  // thread, its own busy ns per draw.
+  // KYTY_CP_RECORDER_BENCH_SHAPE=switch (default): every draw switches the pixel shader (a
+  // pipeline bind per draw), no resources.
+  // KYTY_CP_RECORDER_BENCH_SHAPE=game: the shape of a game frame's draws: the pixel shader samples
+  // a texture and loads a constant buffer; every draw sets its user data (T#, S#, a constant and the
+  // V# of its own constant buffer), and every KYTY_CP_RECORDER_BENCH_RUN-th draw (default 4)
+  // switches the pixel shader and the texture, so the draws between continue the run.
+  // With parallel draw prep the CP instructions include its spin on a worker-held head;
+  // KYTY_DRAW_PREP=inline counts the preparation and commit work alone.
   void RunCpRecorderBench() {
     constexpr const char *name = "CpRecorderBench";
     constexpr uintptr_t base = 0x0000000206600000ull;
-    constexpr uint64_t allocation_size = 0x40000;
+    constexpr uint64_t allocation_size = 0x400000;
     constexpr uint64_t allocation_alignment = 0x10000;
     constexpr uint64_t vertex_offset = 0x1000;
     constexpr std::array<uint64_t, 2> pixel_offsets{0x2000, 0x3000};
     constexpr uint64_t user_data_offset = 0x4000;
     constexpr std::array<uint64_t, 2> pairs_offsets{0x5000, 0x5100};
     constexpr uint64_t target_offset = 0x20000;
+    constexpr std::array<uint64_t, 2> texture_offsets{0x100000, 0x110000};
+    constexpr uint64_t constants_offset = 0x200000;
+    constexpr uint32_t constant_stride = 0x100;
+    constexpr uint32_t constant_buffers = 1024;
     constexpr uint32_t extent = 32;
+    constexpr uint32_t texture_extent = 8;
     const auto *draws_env = std::getenv("KYTY_CP_RECORDER_BENCH_DRAWS");
     const uint32_t draws = draws_env != nullptr ? static_cast<uint32_t>(std::strtoul(draws_env, nullptr, 10)) : 20000u;
+    const auto *shape_env = std::getenv("KYTY_CP_RECORDER_BENCH_SHAPE");
+    const bool game = shape_env != nullptr && std::strcmp(shape_env, "game") == 0;
+    Require(name, "shape", shape_env == nullptr || game || std::strcmp(shape_env, "switch") == 0,
+            "KYTY_CP_RECORDER_BENCH_SHAPE must be switch or game");
+    const auto *run_env = std::getenv("KYTY_CP_RECORDER_BENCH_RUN");
+    const uint32_t run =
+        game ? std::max(1u, run_env != nullptr ? static_cast<uint32_t>(std::strtoul(run_env, nullptr, 10)) : 4u)
+             : 1u;
 
     std::vector<u32> vertex_code;
     AppendVMovLiteral(&vertex_code, 1, 0xbf800000u);
@@ -3851,15 +3916,31 @@ public:
     AppendEnd(&vertex_code);
     std::array<std::vector<u32>, 2> pixel_codes;
     for (size_t i = 0; i < pixel_codes.size(); i++) {
-      for (u32 component = 0; component < 4; component++) {
-        AppendVMovU32(&pixel_codes[i], component, i == 0 ? 0x3c000000u : 0x3c800000u);
+      auto &code = pixel_codes[i];
+      if (game) {
+        AppendVMovLiteral(&code, 20, 0x3f000000u);
+        AppendVMovLiteral(&code, 21, 0x3f000000u);
+        code.push_back(EncodeMimg0(0x27, 0xf)); // IMAGE_SAMPLE_LZ v[0:3], v[20:21], s[0:7], s[8:11]
+        code.push_back(EncodeMimg1(0, 20, 0, 2));
+        AppendVMovU32(&code, 22, 0);
+        code.push_back(EncodeMubuf0(0x0cu)); // BUFFER_LOAD_DWORD v4, v22, s[16:19] offen
+        code.push_back(EncodeMubuf1(4, 4, 22));
+        code.push_back(EncodeSopp(0x0c, 0)); // s_waitcnt
+        code.push_back(EncodeVop2(0x03, 0, Vgpr(4), 0)); // V_ADD_F32 v0, v4, v0
+        code.push_back(EncodeVop1(0x01, 1, 12)); // V_MOV_B32 v1, s12
+        AppendVMovLiteral(&code, 3, i == 0 ? 0x3c000000u : 0x3c800000u);
+      } else {
+        for (u32 component = 0; component < 4; component++) {
+          AppendVMovU32(&code, component, i == 0 ? 0x3c000000u : 0x3c800000u);
+        }
       }
-      pixel_codes[i].push_back(EncodeExp0(0x00, 0xf));
-      pixel_codes[i].push_back(EncodeExp1(0, 1, 2, 3));
-      AppendEnd(&pixel_codes[i]);
+      code.push_back(EncodeExp0(0x00, 0xf));
+      code.push_back(EncodeExp1(0, 1, 2, 3));
+      AppendEnd(&code);
     }
 
     EnsureRuntimeContext();
+    const PushDescriptorsScope push_descriptors(m_runtime_context, game ? MaxPushDescriptors() : 0u);
     int64_t direct_offset = -1;
     Require(name, "direct allocation",
             Libs::LibKernel::Memory::KernelAllocateDirectMemory(
@@ -3903,7 +3984,54 @@ public:
                               static_cast<u32>(pairs_address >> 32u), 0x80000000u,
                               static_cast<u32>(pairs.size() / 2u)};
     }
+    std::array<ShaderTextureResource, 2> t_sharps{};
+    for (size_t t = 0; t < t_sharps.size(); t++) {
+      const auto address = base + texture_offsets[t];
+      std::fill_n(reinterpret_cast<u32 *>(memory + texture_offsets[t]),
+                  texture_extent * texture_extent, t == 0 ? 0x40806020u : 0x20406080u);
+      t_sharps[t] = ShaderTextureResource{{
+          static_cast<uint32_t>(address >> 8u),
+          (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) |
+              (((texture_extent - 1u) & 3u) << 30u),
+          ((texture_extent - 1u) >> 2u) | ((texture_extent - 1u) << 14u),
+          DstSel(4, 5, 6, 7) | (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u),
+          0, 0x00700000u, 0, 0}};
+    }
+    const ShaderSamplerResource s_sharp{
+        {2u | (2u << 3u) | (2u << 6u), 0, (1u << 20u) | (1u << 22u), 0}};
+    for (uint32_t k = 0; k < constant_buffers; k++) {
+      const float value = 1.0f / static_cast<float>(1u + (k & 63u));
+      std::memcpy(memory + constants_offset + uint64_t{k} * constant_stride, &value, sizeof(value));
+    }
+    const auto constant_v_sharp = [&](uint32_t k) {
+      ShaderBufferResource resource{};
+      resource.UpdateAddress48(base + constants_offset + uint64_t{k % constant_buffers} * constant_stride);
+      resource.fields[2] = constant_stride; // NUM_RECORDS bytes (no stride)
+      resource.fields[3] = DstSel(4, 5, 6, 7) |
+                           (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      return resource;
+    };
     const std::array<u32, 3> draw{0xc0012d00u, 3u, 0x2u};
+    // Draw k of the stream: its pixel shader and texture are those of its run.
+    const auto append_draw = [&](std::vector<u32> &words, uint32_t k) {
+      const uint32_t variant = (k / run) & 1u;
+      if (k % run == 0) {
+        const auto &load = load_pixel_shader[variant];
+        words.insert(words.end(), load.begin(), load.end());
+      }
+      if (game) {
+        words.push_back(KYTY_PM4(15, Pm4::IT_SET_SH_REG, Pm4::R_ZERO));
+        words.push_back(Pm4::SPI_SHADER_USER_DATA_PS_0);
+        words.insert(words.end(), std::begin(t_sharps[variant].fields), std::end(t_sharps[variant].fields));
+        words.insert(words.end(), std::begin(s_sharp.fields), std::end(s_sharp.fields));
+        words.push_back(std::bit_cast<u32>(0.25f + 0.0001f * static_cast<float>(k & 1023u)));
+        const auto v = constant_v_sharp(k);
+        words.push_back(KYTY_PM4(6, Pm4::IT_SET_SH_REG, Pm4::R_ZERO));
+        words.push_back(Pm4::SPI_SHADER_USER_DATA_PS_0 + 16u);
+        words.insert(words.end(), std::begin(v.fields), std::end(v.fields));
+      }
+      words.insert(words.end(), draw.begin(), draw.end());
+    };
 
     const auto context_owner = MakeRenderContext();
     auto &context = *context_owner;
@@ -3946,32 +4074,47 @@ public:
       processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
       shaders.SetEsShaderBase(vertex_address);
       shaders.SetPsShaderBase(pixel_addresses[0]);
+      if (game) {
+        shaders.SetPsShaderResource2({.user_sgpr = 20});
+      }
 
       std::vector<u32> stream;
-      stream.reserve(size_t{draws} * 8u);
+      stream.reserve(size_t{draws} * 32u);
       for (uint32_t i = 0; i < draws; i++) {
-        const auto &load = load_pixel_shader[i & 1u];
-        stream.insert(stream.end(), load.begin(), load.end());
-        stream.insert(stream.end(), draw.begin(), draw.end());
+        append_draw(stream, i);
       }
-      // Warm-up: programs, pipelines and the target exist before the timed rounds.
+      // Warm-up: programs, pipelines, the target and the bound resources exist before the timed
+      // rounds.
       {
         Pm4Execution execution;
-        std::vector<u32> warm(stream.begin(), stream.begin() + 16 * 8);
+        std::vector<u32> warm;
+        for (uint32_t i = 0; i < std::max(16u, 4u * run); i++) {
+          append_draw(warm, i);
+        }
         Require(name, "warm-up", processor.Process(execution, warm) == Pm4ProcessResult::Complete,
                 "the warm-up stream did not complete");
         scheduler.Finish();
       }
       auto *recorder = scheduler.Recorder();
+      auto &run_totals = DrawRun::GetTotals();
+      const ThreadInstructionCounter instructions;
       double best_cp = 1e30;
       double best_busy = 0;
+      uint64_t min_instructions = UINT64_MAX;
+      uint64_t max_instructions = 0;
+      uint64_t continued = 0;
+      uint64_t run_draws = 0;
       for (int round = 0; round < 5; round++) {
         const auto busy_before = recorder != nullptr ? recorder->BusyNs() : 0;
+        const auto continued_before = run_totals.continued.load();
+        const auto run_draws_before = run_totals.draws.load();
         const auto start = std::chrono::steady_clock::now();
+        const auto instructions_before = instructions.Read();
         Pm4Execution execution;
         Require(name, "stream", processor.Process(execution, stream) == Pm4ProcessResult::Complete,
                 "the bench stream did not complete");
         processor.BufferFlush();
+        const auto round_instructions = instructions.Read() - instructions_before;
         const auto cp_ns =
             std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start)
                 .count();
@@ -3981,16 +4124,33 @@ public:
           best_cp = cp_ns;
           best_busy = busy;
         }
+        min_instructions = std::min(min_instructions, round_instructions);
+        max_instructions = std::max(max_instructions, round_instructions);
+        continued = run_totals.continued.load() - continued_before;
+        run_draws = run_totals.draws.load() - run_draws_before;
       }
       const char *mode = recorder == nullptr ? "off"
                          : recorder->GetMode() == CommandRecorder::Mode::Thread ? "thread"
                                                                                   : "inline";
-      std::printf("[bench]   %-32s mode %-6s %u draws: CP %.0f ns/draw, recorder thread %.0f ns/draw, "
-                  "drains %" PRIu64 " (%" PRIu64 " idle, %.3f ms in all)\n",
-                  name, mode, draws, best_cp / draws, best_busy / draws,
+      std::printf("[bench]   %-32s shape %s run %u, mode %-6s %u draws: CP %.0f ns/draw, recorder thread "
+                  "%.0f ns/draw, drains %" PRIu64 " (%" PRIu64 " idle, %.3f ms in all)\n",
+                  name, game ? "game" : "switch", run, mode, draws, best_cp / draws, best_busy / draws,
                   recorder != nullptr ? recorder->Drains() : 0,
                   recorder != nullptr ? recorder->IdleDrains() : 0,
                   recorder != nullptr ? static_cast<double>(recorder->DrainNs()) / 1e6 : 0.0);
+      if (instructions.Valid()) {
+        std::printf("[bench]   %-32s CP instructions:u per draw: min %.0f max %.0f (spread %.2f%%); "
+                    "draw-run continued %" PRIu64 " of %" PRIu64 " committed draws per round\n",
+                    name, static_cast<double>(min_instructions) / draws,
+                    static_cast<double>(max_instructions) / draws,
+                    100.0 * static_cast<double>(max_instructions - min_instructions) /
+                        static_cast<double>(min_instructions),
+                    continued, run_draws);
+      } else {
+        std::printf("[bench]   %-32s CP instructions:u unavailable (perf_event_open failed); "
+                    "draw-run continued %" PRIu64 " of %" PRIu64 " committed draws per round\n",
+                    name, continued, run_draws);
+      }
       RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
       context.UnmapMemory(base, allocation_size);
     });
@@ -55514,6 +55674,31 @@ void CheckDynamicRenderingState() {
   Require("DynamicRenderingState", "pipeline depth/stencil identity",
           rgba != depth,
           "depth/stencil formats did not participate in pipeline identity");
+
+  PipelineVertexInputState vertex_input{};
+  vertex_input.binding_count = 1;
+  vertex_input.attribute_count = 2;
+  vertex_input.bindings[0] = {.stride = 16, .instance = false};
+  vertex_input.attributes[0] = {.offset = 0, .binding = 0};
+  vertex_input.attributes[1] = {.offset = 8, .binding = 0};
+  auto unbound = vertex_input;
+  unbound.bindings[1] = {.stride = 32, .instance = true};
+  unbound.attributes[2] = {.offset = 4, .binding = 1};
+  Require("DynamicRenderingState", "vertex input unbound entries",
+          vertex_input == unbound,
+          "entries past the binding and attribute counts took part in pipeline identity");
+  auto stride = vertex_input;
+  stride.bindings[0].stride = 20;
+  auto offset = vertex_input;
+  offset.attributes[1].offset = 12;
+  auto rate = vertex_input;
+  rate.bindings[0].instance = true;
+  auto count = unbound;
+  count.attribute_count = 3;
+  Require("DynamicRenderingState", "vertex input bound entries",
+          vertex_input != stride && vertex_input != offset && vertex_input != rate &&
+              unbound != count,
+          "a bound vertex binding, attribute or count did not take part in pipeline identity");
 
   RenderDepthInfo attachment{};
   attachment.desc.view_info.format = vk::Format::eD32SfloatS8Uint;
