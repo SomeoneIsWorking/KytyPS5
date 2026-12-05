@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <type_traits>
 #include <unordered_set>
@@ -590,85 +591,45 @@ void FindIndexedSelects(EmitterState& state) {
 	}
 }
 
-using IndexedSelectBucket = std::pair<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>;
+constexpr uint32_t IndexedSelectBucketBits = 4;
 
-// The selects of one bucket's links (constant, value) on the full index; the constants are
-// distinct, so their order does not matter.
-uint32_t EmitIndexedSelectBucket(EmitterState& state, uint32_t selector,
-                                 const IndexedSelectBucket& bucket, uint32_t fallback) {
-	auto selected = fallback;
-	for (const auto& [constant, value]: bucket.second) {
-		const auto match = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), match, selector,
-		                          ConstantU32(state, constant));
-		const auto chosen = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpSelect, TypeU32(state), chosen, match, value, selected);
-		selected = chosen;
+// One converted chain: its links by bucket (index / 16), each (constant, value) the first link of
+// its constant, without the links whose value is the fallback.
+struct IndexedSelectChain {
+	const IR::Inst*                                                head     = nullptr;
+	uint32_t                                                       fallback = 0;
+	std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> by_bucket;
+};
+
+// The IR values a converted chain reads besides its index: the value of each link and the
+// fallback below the last one.
+std::vector<IR::Value> IndexedSelectOperands(const IR::Inst& head) {
+	std::vector<IR::Value> operands;
+	IndexedSelectLink      link;
+	IndexedSelectLinkOf(head, link);
+	for (const auto* current = &head;;) {
+		operands.push_back(link.value);
+		IndexedSelectLink next;
+		const auto*       rest = NextIndexedSelect(*current, link, next);
+		if (rest == nullptr) {
+			break;
+		}
+		current = rest;
+		link    = next;
 	}
-	return selected;
+	operands.push_back(link.rest);
+	return operands;
 }
 
-// KYTY_MOVREL_BRANCH_TREE: a balanced tree of DontFlatten selections on index / 16 over the
-// buckets. A bucket's range of the index also covers values no bucket holds; its selects give
-// them the fallback, as the chain does.
-uint32_t EmitIndexedSelectTree(EmitterState& state, uint32_t selector, uint32_t bucket_selector,
-                               std::span<const IndexedSelectBucket> buckets, uint32_t fallback) {
-	if (buckets.size() == 1u) {
-		return EmitIndexedSelectBucket(state, selector, buckets.front(), fallback);
-	}
-	const auto middle = buckets.size() / 2u;
-	const auto below  = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), below, bucket_selector,
-	                          ConstantU32(state, buckets[middle].first));
-	const auto lower_label = state.builder.AllocateId();
-	const auto upper_label = state.builder.AllocateId();
-	const auto merge_label = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpSelectionMerge, merge_label,
-	                          spv::SelectionControlDontFlattenMask);
-	state.builder.AddFunction(spv::OpBranchConditional, below, lower_label, upper_label);
-	EmitLabel(state, lower_label);
-	const auto lower = EmitIndexedSelectTree(state, selector, bucket_selector,
-	                                         buckets.first(middle), fallback);
-	const auto lower_end = state.current_label;
-	state.builder.AddFunction(spv::OpBranch, merge_label);
-	EmitLabel(state, upper_label);
-	const auto upper = EmitIndexedSelectTree(state, selector, bucket_selector,
-	                                         buckets.subspan(middle), fallback);
-	const auto upper_end = state.current_label;
-	state.builder.AddFunction(spv::OpBranch, merge_label);
-	EmitLabel(state, merge_label);
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpPhi, TypeU32(state), result, lower, lower_end, upper,
-	                          upper_end);
-	return result;
-}
-
-// Emits a long indexed select chain at its outermost select as a branch on index / 16 into
-// short select chains: the host branches on the uniform index and runs one chain of at most 16
-// selects, while the code stays about as large as the whole chain (one case per index value
-// compiled about twice as slowly on AMD, for little more speed). The branch is a tree of
-// DontFlatten selections (KYTY_MOVREL_BRANCH_TREE), or else an OpSwitch, which Mesa turns into
-// if-ladders and flattens back into selects of every bucket. Returns false for other
-// instructions; the chain's inner selects emit nothing.
-bool EmitIndexedSelect(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto& state = ctx.state;
-	if (!state.indexed_selects_found) {
-		FindIndexedSelects(state);
-	}
-	if (state.indexed_select_members.contains(&inst) ||
-	    state.indexed_select_compares.contains(&inst)) {
-		return true;
-	}
-	if (!state.indexed_select_heads.contains(&inst)) {
-		return false;
-	}
+IndexedSelectChain IndexedSelectChainOf(ValueEmitContext& ctx, const IR::Inst& head) {
+	IndexedSelectChain chain;
+	chain.head = &head;
 	IndexedSelectLink link;
-	IndexedSelectLinkOf(inst, link);
-	const auto selector = ctx.Def(link.index);
+	IndexedSelectLinkOf(head, link);
 	// Outer links take precedence over inner ones with the same constant, as in the chain.
 	std::vector<std::pair<uint32_t, uint32_t>> cases; // Constant, value.
 	std::unordered_set<uint32_t>               constants;
-	for (const auto* current = &inst;;) {
+	for (const auto* current = &head;;) {
 		if (constants.insert(link.constant).second) {
 			cases.emplace_back(link.constant, ctx.Def(link.value));
 		}
@@ -680,43 +641,209 @@ bool EmitIndexedSelect(ValueEmitContext& ctx, const IR::Inst& inst) {
 		current = rest;
 		link    = next;
 	}
-	const auto         fallback   = ctx.Def(link.rest);
-	constexpr uint32_t BucketBits = 4;
-	std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> by_bucket;
+	chain.fallback = ctx.Def(link.rest);
 	for (const auto& [constant, value]: cases) {
-		if (value != fallback) {
-			by_bucket[constant >> BucketBits].emplace_back(constant, value);
+		if (value != chain.fallback) {
+			chain.by_bucket[constant >> IndexedSelectBucketBits].emplace_back(constant, value);
 		}
 	}
-	if (by_bucket.empty()) {
-		ctx.Define(inst, fallback);
+	return chain;
+}
+
+// Each V_MOVRELS computes its own M0 & 0xff (Translator::V_MOVRELS_B32), so two chains read the
+// same index when those masks are of the same M0 value.
+bool SameIndexedSelectIndex(const IR::Value& lhs, const IR::Value& rhs) {
+	if (lhs == rhs) {
 		return true;
 	}
-	const std::vector<IndexedSelectBucket> buckets(by_bucket.begin(), by_bucket.end());
-	const auto                             bucket_selector =
-	    EmitBinaryU32(state, spv::OpShiftRightLogical, selector, ConstantU32(state, BucketBits));
-	if (GetCodegenOptions().movrel_branch_tree) {
-		ctx.Define(inst, EmitIndexedSelectTree(state, selector, bucket_selector, buckets, fallback));
+	const auto* left  = lhs.Resolve().TryInstruction();
+	const auto* right = rhs.Resolve().TryInstruction();
+	return left != nullptr && right != nullptr &&
+	       left->GetOpcode() == IR::ValueOpcode::BitwiseAnd32 &&
+	       right->GetOpcode() == IR::ValueOpcode::BitwiseAnd32 && left->NumArgs() == 2 &&
+	       right->NumArgs() == 2 && left->Arg(0).Resolve() == right->Arg(0).Resolve() &&
+	       left->Arg(1).Resolve() == right->Arg(1).Resolve();
+}
+
+// KYTY_MOVREL_SHARED_TREE: the later converted chains of `head`'s block on the same index whose
+// operands are all defined before `head`, so their selects can run in the leaves of `head`'s
+// tree. A chain that reads an earlier chain's result, or a register written after `head`, keeps
+// its own tree; one already in an earlier tree stays there.
+std::vector<const IR::Inst*> IndexedSelectGroup(const ValueEmitContext& ctx, const IR::Inst& head,
+                                                const IR::Value& index) {
+	const auto&                  state = ctx.state;
+	std::vector<const IR::Inst*> group;
+	const auto*                  block = head.Parent();
+	std::unordered_set<const IR::Inst*> before;
+	bool                                after = false;
+	for (const auto& inst: *block) {
+		if (&inst == &head) {
+			after = true;
+			continue;
+		}
+		if (!after) {
+			before.insert(&inst);
+			continue;
+		}
+		IndexedSelectLink link;
+		if (!state.indexed_select_heads.contains(&inst) ||
+		    ctx.grouped_indexed_selects.contains(&inst) || !IndexedSelectLinkOf(inst, link) ||
+		    !SameIndexedSelectIndex(link.index, index)) {
+			continue;
+		}
+		const auto operands = IndexedSelectOperands(inst);
+		if (std::ranges::all_of(operands, [&](const IR::Value& operand) {
+			    const auto* producer = operand.Resolve().TryInstruction();
+			    return producer == nullptr || producer->Parent() != block ||
+			           before.contains(producer);
+		    })) {
+			group.push_back(&inst);
+		}
+	}
+	return group;
+}
+
+// The selects of one bucket's links (constant, value) on the full index; the constants are
+// distinct, so their order does not matter.
+uint32_t EmitIndexedSelectBucket(EmitterState& state, uint32_t selector,
+                                 std::span<const std::pair<uint32_t, uint32_t>> links,
+                                 uint32_t                                       fallback) {
+	auto selected = fallback;
+	for (const auto& [constant, value]: links) {
+		const auto match = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), match, selector,
+		                          ConstantU32(state, constant));
+		const auto chosen = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpSelect, TypeU32(state), chosen, match, value, selected);
+		selected = chosen;
+	}
+	return selected;
+}
+
+// KYTY_MOVREL_BRANCH_TREE: a balanced tree of DontFlatten selections on index / 16 over the
+// buckets any of the chains holds; each leaf runs every chain's selects of its bucket. A bucket's
+// range of the index also covers values no bucket holds; its selects give them the fallback, as
+// the chain does. Returns each chain's result.
+std::vector<uint32_t> EmitIndexedSelectTree(EmitterState& state, uint32_t selector,
+                                            uint32_t bucket_selector,
+                                            std::span<const uint32_t>           buckets,
+                                            std::span<const IndexedSelectChain> chains) {
+	std::vector<uint32_t> results;
+	if (buckets.size() == 1u) {
+		for (const auto& chain: chains) {
+			const auto found = chain.by_bucket.find(buckets.front());
+			results.push_back(
+			    found == chain.by_bucket.end()
+			        ? chain.fallback
+			        : EmitIndexedSelectBucket(state, selector, found->second, chain.fallback));
+		}
+		return results;
+	}
+	const auto middle = buckets.size() / 2u;
+	const auto below  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), below, bucket_selector,
+	                          ConstantU32(state, buckets[middle]));
+	const auto lower_label = state.builder.AllocateId();
+	const auto upper_label = state.builder.AllocateId();
+	const auto merge_label = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label,
+	                          spv::SelectionControlDontFlattenMask);
+	state.builder.AddFunction(spv::OpBranchConditional, below, lower_label, upper_label);
+	EmitLabel(state, lower_label);
+	const auto lower =
+	    EmitIndexedSelectTree(state, selector, bucket_selector, buckets.first(middle), chains);
+	const auto lower_end = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+	EmitLabel(state, upper_label);
+	const auto upper =
+	    EmitIndexedSelectTree(state, selector, bucket_selector, buckets.subspan(middle), chains);
+	const auto upper_end = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+	EmitLabel(state, merge_label);
+	for (size_t index = 0; index < chains.size(); index++) {
+		results.push_back(state.builder.AllocateId());
+		state.builder.AddFunction(spv::OpPhi, TypeU32(state), results.back(), lower[index],
+		                          lower_end, upper[index], upper_end);
+	}
+	return results;
+}
+
+// Emits a long indexed select chain at its outermost select as a branch on index / 16 into
+// short select chains: the host branches on the uniform index and runs one chain of at most 16
+// selects, while the code stays about as large as the whole chain (one case per index value
+// compiled about twice as slowly on AMD, for little more speed). The branch is a tree of
+// DontFlatten selections (KYTY_MOVREL_BRANCH_TREE), or else an OpSwitch, which Mesa turns into
+// if-ladders and flattens back into selects of every bucket. With the tree, the later chains of
+// the block on the same index join the first one's tree when they can (KYTY_MOVREL_SHARED_TREE).
+// Returns false for other instructions; the chain's inner selects emit nothing.
+bool EmitIndexedSelect(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	if (!state.indexed_selects_found) {
+		FindIndexedSelects(state);
+	}
+	if (state.indexed_select_members.contains(&inst) ||
+	    state.indexed_select_compares.contains(&inst) ||
+	    ctx.grouped_indexed_selects.contains(&inst)) {
 		return true;
 	}
-	const auto            default_label = state.builder.AllocateId();
-	const auto            merge_label   = state.builder.AllocateId();
+	if (!state.indexed_select_heads.contains(&inst)) {
+		return false;
+	}
+	IndexedSelectLink link;
+	IndexedSelectLinkOf(inst, link);
+	const auto& options  = GetCodegenOptions();
+	const auto  selector = ctx.Def(link.index);
+	std::vector<IndexedSelectChain> chains {IndexedSelectChainOf(ctx, inst)};
+	if (options.movrel_branch_tree && options.movrel_shared_tree) {
+		for (const auto* member: IndexedSelectGroup(ctx, inst, link.index)) {
+			ctx.grouped_indexed_selects.insert(member);
+			chains.push_back(IndexedSelectChainOf(ctx, *member));
+		}
+	}
+	std::set<uint32_t> bucket_set;
+	for (auto& chain: chains) {
+		if (chain.by_bucket.empty()) {
+			ctx.Define(*chain.head, chain.fallback);
+		}
+		for (const auto& [bucket, links]: chain.by_bucket) {
+			bucket_set.insert(bucket);
+		}
+	}
+	std::erase_if(chains, [](const IndexedSelectChain& chain) { return chain.by_bucket.empty(); });
+	if (chains.empty()) {
+		return true;
+	}
+	const std::vector<uint32_t> buckets(bucket_set.begin(), bucket_set.end());
+	const auto                  bucket_selector = EmitBinaryU32(
+        state, spv::OpShiftRightLogical, selector, ConstantU32(state, IndexedSelectBucketBits));
+	if (options.movrel_branch_tree) {
+		const auto results = EmitIndexedSelectTree(state, selector, bucket_selector, buckets, chains);
+		for (size_t index = 0; index < chains.size(); index++) {
+			ctx.Define(*chains[index].head, results[index]);
+		}
+		return true;
+	}
+	const auto& chain         = chains.front();
+	const auto  default_label = state.builder.AllocateId();
+	const auto  merge_label   = state.builder.AllocateId();
 	std::vector<uint32_t> labels;
 	std::vector<uint32_t> switch_words {spv::OpSwitch, bucket_selector, default_label};
-	for (const auto& bucket: buckets) {
+	for (const auto bucket: buckets) {
 		labels.push_back(state.builder.AllocateId());
-		switch_words.push_back(bucket.first);
+		switch_words.push_back(bucket);
 		switch_words.push_back(labels.back());
 	}
 	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
 	state.builder.AddFunction(switch_words);
 	std::vector<uint32_t> phi_words {spv::OpPhi, TypeU32(state), state.builder.AllocateId(),
-	                                 fallback, default_label};
+	                                 chain.fallback, default_label};
 	EmitLabel(state, default_label);
 	state.builder.AddFunction(spv::OpBranch, merge_label);
 	for (size_t index = 0; index < buckets.size(); index++) {
 		EmitLabel(state, labels[index]);
-		phi_words.push_back(EmitIndexedSelectBucket(state, selector, buckets[index], fallback));
+		phi_words.push_back(EmitIndexedSelectBucket(state, selector,
+		                                            chain.by_bucket.at(buckets[index]),
+		                                            chain.fallback));
 		phi_words.push_back(labels[index]);
 		state.builder.AddFunction(spv::OpBranch, merge_label);
 	}

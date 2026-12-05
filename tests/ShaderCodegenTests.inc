@@ -259,6 +259,96 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
               words[1][1], tree_branches[0], tree_branches[1], tree_words[0], tree_words[1]);
 }
 
+// KYTY_MOVREL_SHARED_TREE: V_MOVRELS reads on one M0 share one branch tree when their sources
+// are written before the first of them. v104 reads v50 (written after the first read) and v102
+// (the second read's result), so it keeps its own tree.
+void CheckMoveRelSharedTree(VulkanHarness *vulkan) {
+  constexpr const char *name = "CodegenMoveRelSharedTree";
+  using O = ShaderOpcode;
+  constexpr u32 OutBase = 16;
+  constexpr u32 Count = 8;
+  constexpr u32 Reads = 4;
+  constexpr u32 Limit = 105; // the highest named VGPR is v104
+  constexpr u32 Destinations[Reads] = {101u, 102u, 103u, 104u};
+  constexpr u32 Bases[Reads] = {10u, 11u, 12u, 10u};
+  const u32 sources[Count] = {0u, 1u, 23u, 10u, 22u, 0x40u, 0x3fu, 7u};
+  TestCase test;
+  test.name = name;
+  AppendVMovLiteral(&test.code, 0, 0xdeadbeefu);
+  for (u32 reg = 10; reg <= 90; reg++) {
+    AppendVMovLiteral(&test.code, reg, 0xa0000000u + reg);
+  }
+  for (u32 k = 0; k < Count; k++) {
+    AppendSmemLoadOpcode(&test.code, 0x08, 33, k * 4u); // s_buffer_load_dword s33
+    test.code.push_back(EncodeSopp(0x0c, 0));             // s_waitcnt 0
+    test.code.push_back(EncodeSop2(0x1e, 34, 33, InlineU32(2))); // s_lshl_b32 s34, s33, 2
+    test.code.push_back(EncodeSMovB32(124, 34));                 // s_mov_b32 m0, s34
+    for (u32 read = 0; read < Reads; read++) {
+      if (read == 2u) {
+        AppendVMovLiteral(&test.code, 50, 0xb0000000u + k);
+      }
+      test.code.push_back(EncodeVop1(0x43, Destinations[read], Vgpr(Bases[read]))); // v_movrels
+    }
+    for (u32 read = 0; read < Reads; read++) {
+      AppendStoreVgpr(&test.code, Destinations[read], OutBase + Reads * k + read);
+    }
+  }
+  AppendEnd(&test.code);
+  test.initial.assign(OutBase + Reads * Count, 0u);
+  std::copy(std::begin(sources), std::end(sources), test.initial.begin());
+  test.opcodes = {O::V_MOV_B32, O::S_BUFFER_LOAD_DWORD, O::S_WAITCNT,     O::S_LSHL_B32,
+                  O::S_MOV_B32, O::V_MOVRELS_B32,       O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+
+  // RDNA2 3.6.1: a source past the last VGPR reads VGPR0. Registers never written read zero;
+  // v31 holds store addresses and no index reaches it.
+  std::vector<u32> registers(Limit, 0u);
+  registers[0] = 0xdeadbeefu;
+  for (u32 reg = 10; reg <= 90; reg++) {
+    registers[reg] = 0xa0000000u + reg;
+  }
+  std::vector<u32> expected(OutBase + Reads * Count, 0u);
+  std::copy(std::begin(sources), std::end(sources), expected.begin());
+  for (u32 k = 0; k < Count; k++) {
+    const u32 index = (sources[k] << 2u) & 0xffu;
+    for (u32 read = 0; read < Reads; read++) {
+      if (read == 2u) {
+        registers[50] = 0xb0000000u + k;
+      }
+      const u32 reg = Bases[read] + index;
+      Require(name, "reference", reg != 31u, "an index reads the address register");
+      registers[Destinations[read]] = reg < Limit ? registers[reg] : registers[0];
+      expected[OutBase + Reads * k + read] = registers[Destinations[read]];
+    }
+  }
+
+  CodegenOptions base = GetCodegenOptions();
+  base.movrel_range = true;
+  base.movrel_known_zeros = true;
+  base.movrel_switch = true;
+  base.movrel_branch_tree = true;
+  size_t branches[2] = {};
+  size_t words[2] = {};
+  for (const bool shared : {false, true}) {
+    CodegenOptions options = base;
+    options.movrel_shared_tree = shared;
+    std::vector<u32> spirv;
+    std::vector<u32> actual;
+    {
+      ScopedCodegenOptions scope(options);
+      actual = RunCollect(vulkan, test, OutBase + Reads * Count, &spirv);
+    }
+    RequireEqualWords(name, shared ? "shared readback" : "own trees readback", expected, actual);
+    branches[shared] = CountSpirv(spirv, "DontFlatten");
+    words[shared] = spirv.size();
+  }
+  // Each M0 has four trees of the same shape without sharing and two with it.
+  Require(name, "tree count", branches[0] != 0u && branches[1] * 2u == branches[0],
+          "KYTY_MOVREL_SHARED_TREE did not merge three of the four trees: DontFlatten " +
+              std::to_string(branches[0]) + " -> " + std::to_string(branches[1]));
+  std::printf("[codegen] %-32s ok (DontFlatten %zu -> %zu, words %zu -> %zu)\n", name,
+              branches[0], branches[1], words[0], words[1]);
+}
+
 // KYTY_UNIFORM_LANE_READS: V_READFIRSTLANE and V_READLANE results go through
 // OpGroupNonUniformBroadcastFirst, which must not change them (wave32: one guest lane per host
 // invocation; wave64: two per invocation on 32-lane hosts).
@@ -2128,6 +2218,7 @@ void RunAll(VulkanHarness *vulkan, std::string_view filter = {}) {
       {"IndirectImageLodStats", [&] { CheckIndirectImageLodStats(); }},
       {"MoveRelValueSet", [&] { CheckMoveRelValueSet(vulkan); }},
       {"MoveRelKnownZeros", [&] { CheckMoveRelKnownZeros(vulkan); }},
+      {"MoveRelSharedTree", [&] { CheckMoveRelSharedTree(vulkan); }},
       {"UniformLaneReads", [&] { CheckUniformLaneReads(vulkan); }},
       {"FloatMinMax", [&] { CheckFloatMinMax(vulkan); }},
       {"ShortF32Helpers", [&] { CheckShortF32Helpers(vulkan); }},

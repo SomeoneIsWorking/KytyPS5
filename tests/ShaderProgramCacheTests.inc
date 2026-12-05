@@ -180,6 +180,8 @@ void CheckFingerprint() {
   options_differ("movrel_switch", [](CodegenOptions &o) { o.movrel_switch = !o.movrel_switch; });
   options_differ("movrel_branch_tree",
                  [](CodegenOptions &o) { o.movrel_branch_tree = !o.movrel_branch_tree; });
+  options_differ("movrel_shared_tree",
+                 [](CodegenOptions &o) { o.movrel_shared_tree = !o.movrel_shared_tree; });
   options_differ("uniform_lane_reads",
                  [](CodegenOptions &o) { o.uniform_lane_reads = !o.uniform_lane_reads; });
   options_differ("short_f32_helpers",

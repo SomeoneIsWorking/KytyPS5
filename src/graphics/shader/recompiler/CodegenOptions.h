@@ -99,6 +99,12 @@ struct CodegenOptions {
 	// them back into selects, so RADV ran the selects of every case plus the switch's own; a
 	// DontFlatten selection whose blocks compute anything stays a branch. Exact.
 	bool movrel_branch_tree = true;
+	// KYTY_MOVREL_SHARED_TREE=0: with movrel_branch_tree, give every converted V_MOVRELS chain its
+	// own tree. With it, the later chains of a block on the same M0 run their selects in the leaves
+	// of the first one's tree when their sources are all written before it (Astro Bot's foliage
+	// vertex shaders read three or four registers per M0), so the host branches once per M0 and
+	// compares each index constant once. Exact.
+	bool movrel_shared_tree = true;
 	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
 	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
 	// which returns it unchanged but lets the host compiler treat it and everything derived from
