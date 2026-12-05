@@ -43,6 +43,9 @@ bool TagFrame(VkCommandBuffer, const FrameGen::ImageInput&, const FrameGen::Imag
               uint32_t) {
 	return false;
 }
+bool CanGenerate(uint64_t, VkFormat) {
+	return false;
+}
 bool Generate(VkCommandBuffer, uint64_t, const PresentImage&, VkImage) {
 	return false;
 }
@@ -78,6 +81,7 @@ public:
 	inline static Context                     current;
 	inline static std::vector<RetiredContext> retired;
 	inline static bool                        failed = false; // context creation failed for this display
+	inline static uint32_t                    descriptor_failures = 0; // DeviceFunctions' count with the context
 
 	static void FreeRetired() {
 		for (auto it = retired.begin(); it != retired.end();) {
@@ -149,13 +153,28 @@ public:
 			    next.max_render_width, next.max_render_height));
 			return false;
 		}
-		failed  = false;
-		current = next;
+		failed              = false;
+		current             = next;
+		descriptor_failures = Ffx::DeviceFunctions::DescriptorFailures();
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "FSR FG: context created, display %ux%u (format %d%s), render up to %ux%u; FSR descriptor sets %u "
 		    "(largest layout %u descriptors)\n",
 		    real.width, real.height, static_cast<int>(real.format), real.hdr ? ", HDR" : "", next.max_render_width,
 		    next.max_render_height, Ffx::DeviceFunctions::SetsAllocated(), Ffx::DeviceFunctions::LargestLayout()));
+		return true;
+	}
+
+	// A descriptor set FSR could not allocate after the context was made: its next dispatch could hang
+	// the GPU, so frame generation turns off.
+	static bool LostDescriptors() {
+		const uint32_t failures = Ffx::DeviceFunctions::DescriptorFailures();
+		if (current.context == nullptr || failures == descriptor_failures) {
+			return false;
+		}
+		active.store(false, std::memory_order_release);
+		Log::WriteToConsoleAndLog(fmt::sprintf(
+		    "FSR FG: %u descriptor set allocation(s) failed while running; frame generation off\n",
+		    failures - descriptor_failures));
 		return true;
 	}
 
@@ -216,6 +235,25 @@ bool TagFrame(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, const Fram
 	return FrameInputs::Tag(cmd, CurrentFrame(), depth, motion, jitter_uv, width, height);
 }
 
+bool CanGenerate(uint64_t frame, VkFormat format) {
+	if (!FrameGenActive()) {
+		return false;
+	}
+	Skip skip = Skip::Count;
+	if (!FrameInputs::Find(frame).has_value()) {
+		skip = Skip::NoInputs;
+	} else if (ffxApiGetSurfaceFormatVK(format) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
+		skip = Skip::Format;
+	}
+	if (skip == Skip::Count) {
+		return true;
+	}
+	PresentStats::Rendered();
+	PresentStats::Skipped(skip);
+	FrameGeneration::NoteShown(1.0);
+	return false;
+}
+
 bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkImage output) {
 	if (!FrameGenActive() || cmd == VK_NULL_HANDLE || frame == 0 || real.image == VK_NULL_HANDLE ||
 	    output == VK_NULL_HANDLE) {
@@ -225,6 +263,9 @@ bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkI
 	std::scoped_lock lock(G::mutex);
 	G::FreeRetired();
 	PresentStats::Rendered();
+	if (G::LostDescriptors()) {
+		return false;
+	}
 	const auto input = FrameInputs::Find(frame);
 	Skip       skip  = Skip::Count;
 	if (!input.has_value()) {
