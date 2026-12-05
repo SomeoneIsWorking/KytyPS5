@@ -27,6 +27,7 @@ CodegenOptions FromEnvironment() {
 	options.movrel_switch      = EnvFlag("KYTY_MOVREL_SWITCH", options.movrel_switch);
 	options.movrel_branch_tree = EnvFlag("KYTY_MOVREL_BRANCH_TREE", options.movrel_branch_tree);
 	options.movrel_shared_tree = EnvFlag("KYTY_MOVREL_SHARED_TREE", options.movrel_shared_tree);
+	options.movrel_narrow_leaves = EnvFlag("KYTY_MOVREL_NARROW_LEAVES", options.movrel_narrow_leaves);
 	options.uniform_lane_reads = EnvFlag("KYTY_UNIFORM_LANE_READS", options.uniform_lane_reads);
 	options.short_f32_helpers  = EnvFlag("KYTY_SHORT_F32_HELPERS", options.short_f32_helpers);
 	options.fast_float_min_max = EnvFlag("KYTY_FAST_FMINMAX", options.fast_float_min_max);
