@@ -1440,6 +1440,11 @@ void CountFrameWorkShared(FrameWork kind) noexcept;
 // shared atomics). Diagnostics and tests.
 [[nodiscard]] uint64_t FrameEventTotal(FrameEvent kind);
 
+// CountFrameEvent counts (a connected profiler): callers skip work that only computes an amount.
+[[nodiscard]] inline bool FrameEventsCounted() {
+	return Detail::g_event_sink.load(std::memory_order_relaxed) != Detail::CounterSink::Off;
+}
+
 inline void CountFrameEvent(FrameEvent kind, uint64_t amount) {
 	const auto sink = Detail::g_event_sink.load(std::memory_order_relaxed);
 	if (sink == Detail::CounterSink::Off) [[likely]] {
