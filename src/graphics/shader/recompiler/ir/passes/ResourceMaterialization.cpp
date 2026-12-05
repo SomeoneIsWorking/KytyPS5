@@ -1029,6 +1029,81 @@ static std::optional<std::array<uint64_t, 3>> FillIndex(Value value, uint32_t ax
 	return left;
 }
 
+constexpr std::array kBufferLoads {ValueOpcode::LoadBufferU32, ValueOpcode::LoadBufferU32x2,
+                                   ValueOpcode::LoadBufferU32x3, ValueOpcode::LoadBufferU32x4};
+constexpr std::array kBufferStores {ValueOpcode::StoreBufferU32, ValueOpcode::StoreBufferU32x2,
+                                    ValueOpcode::StoreBufferU32x3, ValueOpcode::StoreBufferU32x4};
+
+// An element-indexed formatted access of `dwords` dwords without offsets.
+static bool ElementAccess(const MemoryInfo& memory, uint32_t dwords) {
+	return memory.formatted && !memory.typed && memory.idxen && !memory.offen &&
+	       memory.offset == 0 && memory.data_bits == 32 && memory.data_dwords == dwords;
+}
+
+// The load whose components `data` passes on unchanged: the load itself, or a construct of its
+// components in order.
+static const Inst* CopiedLoad(Value data, uint32_t dwords) {
+	const auto* inst = data.Resolve().TryInstruction();
+	constexpr std::array constructs {ValueOpcode::CompositeConstructU32x2,
+	                                 ValueOpcode::CompositeConstructU32x3,
+	                                 ValueOpcode::CompositeConstructU32x4};
+	constexpr std::array extracts {ValueOpcode::CompositeExtractU32x2,
+	                               ValueOpcode::CompositeExtractU32x3,
+	                               ValueOpcode::CompositeExtractU32x4};
+	if (inst == nullptr || dwords < 2 || inst->GetOpcode() != constructs[dwords - 2]) {
+		return inst;
+	}
+	const Inst* load = nullptr;
+	for (uint32_t i = 0; i < dwords; ++i) {
+		const auto* extract = inst->Arg(i).Resolve().TryInstruction();
+		if (extract == nullptr || extract->GetOpcode() != extracts[dwords - 2] ||
+		    extract->Arg(1).Resolve() != Value(i)) {
+			return nullptr;
+		}
+		const auto* source = extract->Arg(0).Resolve().TryInstruction();
+		if (source == nullptr || (load != nullptr && source != load)) {
+			return nullptr;
+		}
+		load = source;
+	}
+	return load;
+}
+
+// The guest's buffer copy kernel: the one store writes, at each invocation's element index, the
+// load of another buffer at the same index.
+static UniformFillPlan AnalyzeBufferCopy(const Program& program, const Inst& store) {
+	const auto store_op = std::ranges::find(kBufferStores, store.GetOpcode());
+	if (!program.info.images.empty() || program.info.buffers.size() != 2 ||
+	    store_op == kBufferStores.end() || store.Arg(2).Resolve() != Value(0u) ||
+	    store.Arg(3).Resolve() != Value(0u))
+		return {};
+	const auto dwords = static_cast<uint32_t>(store_op - kBufferStores.begin() + 1);
+	const auto guard  = store.Arg(5).Resolve();
+	const auto* load  = CopiedLoad(store.Arg(4), dwords);
+	if (!IsFullDispatchPredicate(guard) || load == nullptr ||
+	    load->GetOpcode() != kBufferLoads[dwords - 1] || load->Arg(2).Resolve() != Value(0u) ||
+	    load->Arg(3).Resolve() != Value(0u) || !IsFullDispatchPredicate(load->Arg(4).Resolve()))
+		return {};
+	const auto& out = program.memory_info.at(store.Flags<MemoryFlags>().index);
+	const auto& in  = program.memory_info.at(load->Flags<MemoryFlags>().index);
+	if (!ElementAccess(out, dwords) || !ElementAccess(in, dwords) || in.resource == out.resource)
+		return {};
+	const auto& written = program.info.buffers[out.resource];
+	const auto& read    = program.info.buffers[in.resource];
+	if (written.read || written.atomic || !read.read || read.written || read.atomic) return {};
+	const auto address = FillIndex(store.Arg(1), 0, guard);
+	if (!address || (*address)[0] != 0 || (*address)[1] != 1 || (*address)[2] == 0 ||
+	    FillIndex(load->Arg(1), 0, guard) != address)
+		return {};
+	UniformFillPlan result;
+	result.fill.kind            = UniformFillKind::Copy;
+	result.fill.resource        = out.resource;
+	result.fill.source          = in.resource;
+	result.fill.group_stride[0] = static_cast<uint32_t>((*address)[2]);
+	result.fill.words           = dwords;
+	return result;
+}
+
 static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	if (program.stage != ShaderType::Compute || program.blocks.empty() ||
 	    program.blocks.size() != program.block_info.size() || program.info.uses_dma ||
@@ -1057,7 +1132,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	}
 	if (store == nullptr || visited.size() != program.blocks.size()) return {};
 	for (const auto& buffer: program.info.buffers) {
-		if (buffer.read && (!buffer.scalar || buffer.written)) return {};
+		if (buffer.read && (!buffer.scalar || buffer.written)) return AnalyzeBufferCopy(program, *store);
 	}
 	const auto& memory = program.memory_info.at(store->Flags<MemoryFlags>().index);
 	UniformFillPlan result;
@@ -1197,7 +1272,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		block.condition = Clone(block.condition);
 	}
 	plan.uniform_fill = AnalyzeUniformFill(program);
-	for (uint32_t i = 0; i < plan.uniform_fill.fill.words; ++i) {
+	for (uint32_t i = 0; i < plan.uniform_fill.fill.words &&
+	                     plan.uniform_fill.fill.kind != UniformFillKind::Copy;
+	     ++i) {
 		plan.uniform_fill.values[i] = Clone(plan.uniform_fill.values[i]);
 	}
 	plan.clean_flat_slots.resize(plan.srt_reads.size());
@@ -1304,7 +1381,10 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 		}
 		snapshot.uniform_fill = {};
 		const auto& fill = program.uniform_fill;
-		const auto words = fill.fill.words;
+		const auto words = fill.fill.kind == UniformFillKind::Copy ? 0u : fill.fill.words;
+		if (fill.fill.kind == UniformFillKind::Copy) {
+			snapshot.uniform_fill = fill.fill;
+		}
 		std::array<uint32_t, 4> stored {};
 		bool uniform_fill = words != 0;
 		for (uint32_t i = 0; i < words && uniform_fill; ++i) {
