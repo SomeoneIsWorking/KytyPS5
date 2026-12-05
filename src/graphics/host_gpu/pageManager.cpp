@@ -539,11 +539,20 @@ struct PageManager::Impl {
 	}
 
 	~Impl() {
+		// The guest memory outlives the renderer: pages the caches still watch get the host's full
+		// access back, or a later guest access would fault with no tracker to answer it.
 		for (const auto& region: region_storage) {
+			SpinGuard host(region->host_lock);
 			SpinGuard lock(region->lock);
-			for (auto& page: region->pages) {
-				if (page.write_watchers != 0 || page.access_watchers != 0) {
-					FailFast("PageManager destroyed with live page state");
+			region->pages = {};
+			size_t first  = REGION_PAGES;
+			for (size_t index = 0; index <= REGION_PAGES; index++) {
+				const bool restricted = index < REGION_PAGES && region->applied[index] != Level::ReadWrite;
+				if (restricted && first == REGION_PAGES) {
+					first = index;
+				} else if (!restricted && first != REGION_PAGES) {
+					ProtectRun(*region, region->base, first, index, Common::VirtualMemory::Mode::ReadWrite);
+					first = REGION_PAGES;
 				}
 			}
 		}
