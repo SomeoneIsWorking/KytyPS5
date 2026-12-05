@@ -987,25 +987,38 @@ private:
 	bool m_recordable = false;
 };
 
-// ASTROHYBRID_SHADER_DUMP=<hex hash>,<hex hash>,... (diagnostic, default off): the guest code and
-// its RDNA2 disassembly of those shaders are written to ASTROHYBRID_SHADER_DUMP_DIR (default
-// E:/AstroHybrid-Work/shaderdump) when they are compiled (run with KYTY_PROGRAM_CACHE=0 so they are).
-static bool AstroShaderDumpWanted(uint64_t shader_hash) {
-	static const std::vector<uint64_t> hashes = [] {
-		std::vector<uint64_t> list;
-		const char* value = std::getenv("ASTROHYBRID_SHADER_DUMP");
-		while (value != nullptr && *value != '\0') {
-			char* end = nullptr;
-			const auto hash = std::strtoull(value, &end, 16);
-			if (end == value) {
-				break;
-			}
-			list.push_back(hash);
-			value = *end == ',' ? end + 1 : end;
+// ASTROHYBRID_SHADER_DUMP=<hex hash>,<hex hash>,... or =all (diagnostic, default off): the guest
+// code and its RDNA2 disassembly of those shaders (of every compiled shader with "all") are written
+// to ASTROHYBRID_SHADER_DUMP_DIR (default E:/AstroHybrid-Work/shaderdump) when they are compiled
+// (run with KYTY_PROGRAM_CACHE=0 so they are).
+struct AstroShaderDumpSelection {
+	bool                  all = false;
+	std::vector<uint64_t> hashes;
+};
+
+static AstroShaderDumpSelection ParseAstroShaderDump(const char* value) {
+	AstroShaderDumpSelection selection;
+	if (value != nullptr && std::strcmp(value, "all") == 0) {
+		selection.all = true;
+		return selection;
+	}
+	while (value != nullptr && *value != '\0') {
+		char* end = nullptr;
+		const auto hash = std::strtoull(value, &end, 16);
+		if (end == value) {
+			break;
 		}
-		return list;
-	}();
-	return std::find(hashes.begin(), hashes.end(), shader_hash) != hashes.end();
+		selection.hashes.push_back(hash);
+		value = *end == ',' ? end + 1 : end;
+	}
+	return selection;
+}
+
+static bool AstroShaderDumpWanted(uint64_t shader_hash) {
+	static const AstroShaderDumpSelection selection =
+	    ParseAstroShaderDump(std::getenv("ASTROHYBRID_SHADER_DUMP"));
+	return selection.all || std::find(selection.hashes.begin(), selection.hashes.end(),
+	                                  shader_hash) != selection.hashes.end();
 }
 
 static void AstroShaderDump(const char* stage_name, uint64_t shader_hash,
