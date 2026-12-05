@@ -1872,6 +1872,15 @@ private:
 	}
 #endif
 
+	// Adopts the host's guest arena placeholders and reserves PROT_NONE every other gap in the guest
+	// regions, adding each to the free list. Linux: the gaps come from /proc/self/maps, read whole and
+	// parsed per line. A mapping made after a read (this thread's heap growing as the free list fills,
+	// another host thread) makes a reservation fail with EEXIST; the maps are read again and the scan
+	// resumes at the same address. The fresh read lists every mapping made before it, so the next try
+	// either succeeds or advances past that mapping; a gap fails again only if a new mapping lands in
+	// it between a read and the mmap. The read buffers are reused and only grow by doubling, so this
+	// thread causes that a bounded number of times; more than MaxGapCollisions failures in a row
+	// without advancing exits.
 	void ReserveGuestRegions() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		constexpr uint64_t MinimumRegionSize = 0x1000000;
@@ -1941,26 +1950,45 @@ private:
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-		auto read_occupied = [] {
-			std::vector<std::pair<uint64_t, uint64_t>> occupied;
-			FILE* maps = fopen("/proc/self/maps", "r");
-			EXIT_IF(maps == nullptr);
-			char line[512];
-			while (fgets(line, sizeof(line), maps) != nullptr) {
-				unsigned long long mapping_start = 0;
-				unsigned long long mapping_end   = 0;
-				if (sscanf(line, "%llx-%llx", &mapping_start, &mapping_end) == 2) {
-					occupied.emplace_back(static_cast<uint64_t>(mapping_start),
-					                      static_cast<uint64_t>(mapping_end));
+		std::vector<char>                          maps_text;
+		std::vector<std::pair<uint64_t, uint64_t>> occupied;
+		auto read_occupied = [&maps_text, &occupied] {
+			const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+			EXIT_IF(fd < 0);
+			size_t used = 0;
+			for (;;) {
+				if (maps_text.size() - used < 4096) {
+					maps_text.resize(std::max<size_t>(maps_text.size() * 2, used + 4096));
 				}
+				const auto got = read(fd, maps_text.data() + used, maps_text.size() - used);
+				if (got < 0 && errno == EINTR) {
+					continue;
+				}
+				EXIT_IF(got < 0);
+				if (got == 0) {
+					break;
+				}
+				used += static_cast<size_t>(got);
 			}
-			fclose(maps);
-			return occupied;
+			close(fd);
+			// Each line starts with "start-end " in hex; the kernel lists them in address order.
+			occupied.clear();
+			const char* line = maps_text.data();
+			const char* text_end = maps_text.data() + used;
+			while (line < text_end) {
+				const char* line_end = std::find(line, text_end, '\n');
+				uint64_t    mapping_start = 0;
+				uint64_t    mapping_end   = 0;
+				const auto  first         = std::from_chars(line, line_end, mapping_start, 16);
+				EXIT_IF(first.ec != std::errc() || first.ptr == line_end || *first.ptr != '-');
+				const auto second = std::from_chars(first.ptr + 1, line_end, mapping_end, 16);
+				EXIT_IF(second.ec != std::errc() || mapping_end < mapping_start);
+				occupied.emplace_back(mapping_start, mapping_end);
+				line = line_end == text_end ? text_end : line_end + 1;
+			}
 		};
 
 		enum class Reserve { Done, Occupied };
-		// Occupied: a mapping made after the maps snapshot (the brk heap grows while the snapshot
-		// is read and the free list is filled) holds part of the gap.
 		auto reserve_range = [this](uint64_t start, uint64_t end) {
 			start = AlignUp(start, PageSize());
 			end   = AlignDown(end, PageSize());
@@ -1990,9 +2018,11 @@ private:
 			return Reserve::Done;
 		};
 
-		auto occupied = read_occupied();
+		constexpr uint32_t MaxGapCollisions = 64;
+		read_occupied();
 		for (const auto& [region_start, region_end]: regions) {
-			auto current = region_start;
+			auto     current    = region_start;
+			uint32_t collisions = 0;
 			while (current < region_end) {
 				auto gap_end = region_end;
 				auto next    = region_end;
@@ -2010,12 +2040,16 @@ private:
 					break;
 				}
 				if (gap_end > current && reserve_range(current, gap_end) == Reserve::Occupied) {
-					auto fresh = read_occupied();
-					EXIT_IF(fresh == occupied);
-					occupied = std::move(fresh);
+					if (++collisions > MaxGapCollisions) {
+						EXIT("guest address space at 0x%016" PRIx64 "-0x%016" PRIx64
+						     " kept being mapped by another thread while it was reserved\n",
+						     current, gap_end);
+					}
+					read_occupied();
 					continue;
 				}
-				current = next;
+				current    = next;
+				collisions = 0;
 			}
 		}
 #else
