@@ -23,6 +23,7 @@ CodegenOptions FromEnvironment() {
 	CodegenOptions options;
 	options.movrel_range = EnvFlag("KYTY_MOVREL_RANGE", options.movrel_range);
 	options.movrel_known_zeros = EnvFlag("KYTY_MOVREL_KNOWN_ZEROS", options.movrel_known_zeros);
+	options.movrel_retry       = EnvFlag("KYTY_MOVREL_RETRY", options.movrel_retry);
 	options.movrel_switch      = EnvFlag("KYTY_MOVREL_SWITCH", options.movrel_switch);
 	options.movrel_branch_tree = EnvFlag("KYTY_MOVREL_BRANCH_TREE", options.movrel_branch_tree);
 	options.uniform_lane_reads = EnvFlag("KYTY_UNIFORM_LANE_READS", options.uniform_lane_reads);

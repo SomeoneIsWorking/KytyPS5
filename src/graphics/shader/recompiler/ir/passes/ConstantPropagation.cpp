@@ -1642,7 +1642,7 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 			FoldInstruction(*block, inst, lowered_ancillary, sets);
 		}
 	}
-	if (sets != nullptr) {
+	if (sets != nullptr && GetCodegenOptions().movrel_retry) {
 		RetrySetCompares(blocks, lowered_ancillary, value_sets.known_zeros);
 	}
 	// Normalize retained PHI/select values only after every supported field read has
