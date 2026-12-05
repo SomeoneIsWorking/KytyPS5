@@ -1204,6 +1204,8 @@ struct Engine::Workers {
 		std::snprintf(name, sizeof(name), "DrawPrep#%u", index + 1u);
 		Profiler::SetThreadName(name);
 		Common::RaiseDrawPrepThreadPriority();
+		// Created by the CP thread: off its reserved core.
+		Common::PlaceCurrentThread(Common::ThreadRole::Host);
 		t_worker_thread = true;
 		uint32_t placement_count = 0; // placement samples (common/cpuPlacement.h), every 64th slot
 		t_worker_number = index + 1u;
