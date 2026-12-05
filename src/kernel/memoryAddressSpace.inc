@@ -499,6 +499,51 @@ public:
 		});
 	}
 
+	[[nodiscard]] auto Views() {
+		std::shared_lock lock(m_mutex);
+		std::vector<MapEntry> views;
+		views.reserve(m_maps.size());
+		for (const auto& [vaddr, entry]: m_maps) {
+			views.push_back(entry);
+		}
+		return views;
+	}
+
+	// visit(offset, bytes, size) for each extent of [offset, offset + size) holding data. Holes are
+	// skipped untouched: a read through the alias would allocate them.
+	template <typename Visit>
+	bool VisitData(uint64_t offset, uint64_t size, Visit&& visit) const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+		if (!IsAvailable() || !RangeOk(offset, size)) {
+			return false;
+		}
+		const auto end = offset + size;
+		auto       at  = offset;
+		while (at < end) {
+			const auto data = lseek(m_fd, static_cast<off_t>(at), SEEK_DATA);
+			if (data < 0) {
+				return errno == ENXIO; // no data up to the end of the backing
+			}
+			if (static_cast<uint64_t>(data) >= end) {
+				return true;
+			}
+			const auto hole = lseek(m_fd, data, SEEK_HOLE);
+			if (hole < 0) {
+				return false;
+			}
+			const auto stop = std::min<uint64_t>(static_cast<uint64_t>(hole), end);
+			visit(static_cast<uint64_t>(data), m_backing_base + data, stop - static_cast<uint64_t>(data));
+			at = stop;
+		}
+		return true;
+#else
+		(void)offset;
+		(void)size;
+		(void)visit;
+		return false;
+#endif
+	}
+
 	// Upstream 40692dfb6: `gap(start, destination, bytes)` fills the bytes no backing mapping holds.
 	template <typename Gap>
 	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, Gap&& gap) {
@@ -1292,6 +1337,8 @@ public:
 	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 		return m_backing->TryReadSparseBacking(vaddr, data, size);
 	}
+
+	[[nodiscard]] GuestBackingStore& Backing() { return *m_backing; }
 
 	// Upstream 40692dfb6 (CopySparseMemory<copy_private>): backing bytes plus, with copy_private,
 	// the private mappings in the backing gaps read in place; without it, private mappings fail.

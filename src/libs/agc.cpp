@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/virtualMemory.h"
+#include "graphics/guest_gpu/capture/cpCapture.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -66,6 +67,10 @@ struct DriverDmem {
 
 static DriverDmem g_driver_dmem;
 static void ReleaseDmem();
+
+GuestGpu* DriverGpu() {
+	return g_renderer != nullptr ? &g_renderer->GetGpu() : nullptr;
+}
 
 } // namespace Gen5Driver
 
@@ -1724,6 +1729,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
 	EXIT_IF(g_renderer == nullptr);
+	Graphics::CpCapture::BeforeDone(g_renderer->GetGpu());
 	g_renderer->GetGpu().Done();
 
 	return OK;
@@ -4327,7 +4333,11 @@ static TessellationDriverState g_tessellation_driver_state {};
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
 	EXIT_IF(g_renderer == nullptr);
-	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
+	{
+		const Graphics::CpCapture::SubmitScope capture(g_renderer->GetGpu(), 0,
+		                                               std::span {dcb, size_in_dwords});
+		g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
+	}
 	// ASTROHYBRID_LOW_LATENCY: a submission carrying a flip ends the guest frame (lowLatency.h).
 	Graphics::LowLatency::AfterDcbSubmit();
 }
@@ -4388,6 +4398,8 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
 
 	EXIT_IF(g_renderer == nullptr);
+	const Graphics::CpCapture::SubmitScope capture(g_renderer->GetGpu(), queue,
+	                                               std::span {acb, size_in_dwords});
 	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
 }
 

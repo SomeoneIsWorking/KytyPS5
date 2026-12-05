@@ -306,9 +306,13 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetFlip(CommandBuffer* buf, uint32_t video_out_han
 
 } // namespace Gen5
 
+class GuestGpu;
+
 namespace Gen5Driver {
 
 int Initialize();
+// The renderer's command processor, for the command-processor replay; null before Initialize.
+[[nodiscard]] GuestGpu* DriverGpu();
 
 struct Packet {
 	uint32_t* addr;

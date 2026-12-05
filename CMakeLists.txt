@@ -311,6 +311,8 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/capture/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/capture/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/*.cpp"
@@ -1135,6 +1137,15 @@ add_executable(binding_path_tests EXCLUDE_FROM_ALL
 target_link_libraries(binding_path_tests common fmt::fmt xxhash Vulkan::Headers)
 target_include_directories(binding_path_tests PRIVATE ${inc_headers})
 
+# Command-processor capture files and delta splitting (guest_gpu/capture), without a renderer.
+add_executable(cp_capture_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/CpCaptureTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/capture/cpCaptureFile.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/capture/pageHashes.cpp"
+)
+target_link_libraries(cp_capture_tests xxhash libzstd_static)
+target_include_directories(cp_capture_tests PRIVATE ${inc_headers})
+
 # CP recorder command stream (renderer/commandStream.h): ring, encoder, replay and verify mode,
 # without a Vulkan device (KYTY_CP_RECORDER).
 add_executable(cp_recorder_tests EXCLUDE_FROM_ALL
@@ -1252,6 +1263,7 @@ if(BUILD_TESTING)
 	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
 	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
 	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
+	add_test(NAME cp_capture COMMAND $<TARGET_FILE:cp_capture_tests>)
 	add_test(NAME cp_sequencer COMMAND $<TARGET_FILE:cp_sequencer_tests>)
 	add_test(NAME image_exact_lookup
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-exact-lookup-only)
@@ -2519,6 +2531,7 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		binding_path_tests
 		cp_recorder_tests
+		cp_capture_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
 		sync_on_address_tests
