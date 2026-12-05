@@ -138,6 +138,8 @@ public:
 	// Returns how many of them were eager copies.
 	uint32_t CompleteSideReadbacks(uint64_t vaddr, uint64_t size);
 	void     CompleteAllSideReadbacks();
+	// Reads every GPU-modified range back to the backing (renderer shutdown, GPU thread).
+	void ReadBackAllGpuModified();
 	// Eager readback publication (KYTY_READBACK_EAGER, default on; needs side readbacks). A page
 	// whose GPU-written bytes a CPU reader needed read back becomes read-hot. When a submission
 	// finds a hot page's dirty bytes all written by earlier (already submitted) recordings, it

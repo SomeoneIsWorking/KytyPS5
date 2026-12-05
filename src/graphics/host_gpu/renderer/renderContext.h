@@ -147,6 +147,9 @@ public:
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	// GPU preparation only, outside texture-cache/tracker locks. Does not download dirty images.
 	[[nodiscard]] bool SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size);
+	// Shutdown, GPU thread, after the last submission: GPU-written guest bytes not yet read back
+	// reach the backing, which outlives the renderer.
+	void ReadBackGpuModified();
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	// The host protection of the range was replaced behind the page tracker (PageManager::

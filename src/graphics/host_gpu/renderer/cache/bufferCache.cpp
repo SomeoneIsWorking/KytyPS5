@@ -2769,6 +2769,15 @@ uint32_t BufferCache::CompleteSideReadbacks(uint64_t vaddr, uint64_t size) {
 	return eager;
 }
 
+void BufferCache::ReadBackAllGpuModified() {
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	m_gpu_modified_ranges.ForEach([&](uint64_t begin, uint64_t end) { ranges.emplace_back(begin, end); });
+	for (const auto& [begin, end]: ranges) {
+		ReadMemory(begin, end - begin);
+	}
+}
+
 void BufferCache::CompleteAllSideReadbacks() {
 	if (m_side == nullptr || m_side->pending_count.load(std::memory_order_acquire) == 0) {
 		return;
