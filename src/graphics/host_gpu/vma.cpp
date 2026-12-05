@@ -915,7 +915,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget(uint64_t* usage_out) const {
 	}
 	if (discrete) {
 		uint64_t reserve = std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
-		// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame generation context and swapchain, the
+		// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame generation context and output images, the
 		// copies of depth and motion vectors, and DLSS's own memory are allocated outside the
 		// caches that plan with this budget. As much again is left for them, so that the image
 		// cache does not fill the card to the point where the driver moves memory off it.

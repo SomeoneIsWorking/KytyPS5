@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -43,13 +45,12 @@ struct Presenter::Frame {
 	VulkanImage   image;
 	vk::ImageView view         = nullptr;
 	uint64_t      present_tick = 0;
-	// ASTROHYBRID_FSRFG (renderer/fsr.h): the token of this frame's HUD-less copy (0: none).
-	uint64_t      hudless      = 0;
 	bool          busy         = false;
 	bool          hdr          = false;
 	bool          blank        = false;
 
-	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
+	// `usage`: more than the transfers and sampling every frame has.
+	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage = {});
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	void CopyFrom(CommandBuffer& command, Image& source);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
@@ -163,14 +164,16 @@ private:
 	vk::Format                                     m_format = vk::Format::eUndefined;
 };
 
-void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format) {
+void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format,
+                                 vk::ImageUsageFlags usage) {
 	if (extent.width == 0 || extent.height == 0 || format == vk::Format::eUndefined) {
 		EXIT("unsupported prepared frame, extent=%ux%u format=%d\n", extent.width, extent.height,
 		     static_cast<int>(format));
 	}
 	auto&      dst        = image;
 	const bool compatible = dst.image != nullptr && dst.extent.width == extent.width &&
-	                        dst.extent.height == extent.height && dst.format == format;
+	                        dst.extent.height == extent.height && dst.format == format &&
+	                        (dst.usage & usage) == usage;
 	if (compatible) {
 		return;
 	}
@@ -201,7 +204,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
-	               vk::ImageUsageFlagBits::eSampled;
+	               vk::ImageUsageFlagBits::eSampled | usage;
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
@@ -379,9 +382,36 @@ struct Presenter::Impl {
 		cache.UpdateImage(image_id);
 		return image;
 	}
+	~Impl() {
+		if (pacer.joinable()) {
+			{
+				Common::LockGuard lock(present_mutex);
+				pacer_stopping = true;
+				pace_signal.Signal();
+			}
+			pacer.join();
+		}
+		present_scheduler.Wait(present_scheduler.CurrentTick() - 1);
+		for (auto& frame: generated) {
+			window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
+			if (frame.image.image != nullptr) {
+				window.graphic_ctx.DeleteImage(frame.image);
+			}
+		}
+	}
+	KYTY_CLASS_NO_COPY(Impl);
+
 	void Present();
 	// KYTY_GPU_HIDDEN: no swapchain image; only screenshot requests record work.
 	void PresentHidden();
+	// One present of `source` with the overlay layer; false: nothing was presented.
+	bool PresentSource(Frame* source);
+	// ASTROHYBRID_FSRFG (renderer/fsr.h): the frame generated before a new main-bus game frame.
+	Frame* GenerateFrame();
+	// The game frame held back behind a generated one, shown now if it still is (under present_mutex).
+	void PresentDeferred();
+	// The pacer thread: shows the held-back game frame at real_due.
+	void Pace();
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -391,6 +421,16 @@ struct Presenter::Impl {
 	FrameCapture          capture;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
+	std::array<Frame, 2>  generated {}; // GenerateFrame's outputs, used in turn
+	uint32_t              generated_next          = 0;
+	bool                  generated_unsupported   = false;
+	// The game frame (layers[0]) is shown at real_due (steady clock, ns) by the pacer, so the guest's
+	// flip completes without waiting for it. Under present_mutex.
+	bool                  real_deferred  = false;
+	int64_t               real_due       = 0;
+	bool                  pacer_stopping = false;
+	Common::CondVar       pace_signal;
+	std::thread           pacer;
 	std::atomic<uint64_t> presented_overlay_revision {0};
 };
 
@@ -542,25 +582,13 @@ void Swapchain::Create() {
 	}
 	create_info.clipped = VK_TRUE;
 	create_info.pNext   = LowLatency::SwapchainCreateNext(create_info.pNext);
-	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame-interpolation swapchain in place of the
-	// driver's; its images, acquire and present go through Fsr:: from here on.
-	if (VkSwapchainKHR fsr_swapchain = VK_NULL_HANDLE;
-	    Fsr::CreateSwapchain(static_cast<const VkSwapchainCreateInfoKHR&>(create_info), &fsr_swapchain)) {
-		m_handle = vk::SwapchainKHR(fsr_swapchain);
-	} else {
-		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
-		                     "vkCreateSwapchainKHR");
-	}
+	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle), "vkCreateSwapchainKHR");
 	EXIT_IF(m_handle == nullptr);
 	LowLatency::OnSwapchainCreated(static_cast<VkSwapchainKHR>(m_handle));
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
 
 	m_images = EnumerateVulkan<vk::Image>(
 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
-		    if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
-			    return static_cast<vk::Result>(Fsr::GetSwapchainImages(
-			        static_cast<VkSwapchainKHR>(m_handle), count, reinterpret_cast<VkImage*>(images)));
-		    }
 		    return graphics.device.getSwapchainImagesKHR(m_handle, count, images);
 	    });
 	EXIT_NOT_IMPLEMENTED(m_images.empty());
@@ -653,11 +681,7 @@ void Swapchain::Destroy() {
 	}
 	if (m_handle != nullptr) {
 		LowLatency::OnSwapchainDestroyed(static_cast<VkSwapchainKHR>(m_handle));
-		if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
-			Fsr::DestroySwapchain(static_cast<VkSwapchainKHR>(m_handle));
-		} else {
-			graphics.device.destroySwapchainKHR(m_handle, nullptr);
-		}
+		graphics.device.destroySwapchainKHR(m_handle, nullptr);
 	}
 
 	m_handle        = nullptr;
@@ -743,14 +767,8 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 		m_frame_ticks[m_frame_index] = 0;
 	}
 	m_image_index     = static_cast<uint32_t>(-1);
-	const auto result =
-	    Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))
-	        ? static_cast<vk::Result>(Fsr::AcquireNextImage(
-	              static_cast<VkSwapchainKHR>(m_handle), std::numeric_limits<uint64_t>::max(),
-	              static_cast<VkSemaphore>(m_image_acquired[m_frame_index]), VK_NULL_HANDLE, &m_image_index))
-	        : m_window.graphic_ctx.device.acquireNextImageKHR(
-	              m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
-	              &m_image_index);
+	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
+	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr, &m_image_index);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -1094,11 +1112,6 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	// PresentFilter draws over the whole target, so a letterboxed picture takes the blit.
 	const bool filtered = source != nullptr && !letterboxed && PresentBoxDownscaleEnabled() &&
 	                      PresentNeedsFilter(source_extent, m_extent);
-	// ASTROHYBRID_FSRFG (renderer/fsr.h): the HUD-less copy of this frame was scaled with the blit
-	// below, so it is used with that blit only.
-	if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
-		Fsr::SetPresentHudless(source != nullptr && !filtered ? source->hudless : 0);
-	}
 	if (filtered) {
 		if (source->view == nullptr) {
 			vk::ImageViewCreateInfo view {};
@@ -1182,11 +1195,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                           &black, 1, &to_transfer.subresourceRange);
 	}
 
-	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's swapchain takes its images in the shader-read
-	// layout (it copies or composes them into the driver's swapchain image itself).
-	const bool fsr_swapchain  = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
-	const auto present_layout = fsr_swapchain ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::ePresentSrcKHR;
-	const auto present_access = fsr_swapchain ? vk::AccessFlagBits::eShaderRead : vk::AccessFlagBits::eMemoryRead;
+	const auto present_layout = vk::ImageLayout::ePresentSrcKHR;
+	const auto present_access = vk::AccessFlagBits::eMemoryRead;
 	vk::ImageMemoryBarrier to_present {};
 	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
 	to_present.srcAccessMask =
@@ -1263,7 +1273,6 @@ Swapchain::Status Swapchain::Present() {
 	present.waitSemaphoreCount = 1;
 
 	vk::Result result     = vk::Result::eSuccess;
-	const bool fsr_present = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
 	// ASTROHYBRID_LOW_LATENCY (lowLatency.h): the presented flip's frame number as present ID.
 	const auto            latency_id = LowLatency::BeginPresent(static_cast<VkSwapchainKHR>(m_handle));
 	vk::PresentIdKHR      present_id {};
@@ -1277,15 +1286,7 @@ Swapchain::Status Swapchain::Present() {
 		// texture copies: the present never waits for them, nor for a signal not yet submitted.
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 		m_window.graphic_ctx.submission_queue.DrainReadyForPresentLocked();
-		if (!fsr_present) {
-			result = m_window.graphic_ctx.queue.presentKHR(&present);
-		}
-	}
-	if (fsr_present) {
-		// FSR's present submits to the game queue through Fsr's own lock of queue_mutex, and
-		// waits for its next image without holding it.
-		result = static_cast<vk::Result>(Fsr::QueuePresent(static_cast<VkQueue>(m_window.graphic_ctx.queue),
-		                                                   &static_cast<const VkPresentInfoKHR&>(present)));
+		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
 	LowLatency::EndPresent(static_cast<VkSwapchainKHR>(m_handle), latency_id);
 	switch (result) {
@@ -1349,9 +1350,6 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	}
 	frame->Configure(m_impl->window.graphic_ctx,
 	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
-	frame->hudless = headset ? 0
-	                         : Fsr::NoteDisplayFrame(image.info.data.address, static_cast<VkFormat>(frame_format),
-	                                                 image.backing.extent.width, image.backing.extent.height);
 	frame->CopyFrom(buffer, image);
 	if (headset) {
 		// The frame holds the raw display-encoded pixels the headset needs.
@@ -1369,7 +1367,6 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->hdr     = false;
 	frame->blank   = true;
-	frame->hudless = 0;
 	// Into the GPU thread's command buffer (its flip) under the renderer's lock; the present
 	// thread's blank frame (no producer) uses only the presenter's scheduler and frame.
 	std::optional<RenderLockGuard> render_lock;
@@ -1394,6 +1391,10 @@ bool Presenter::PresentLastFrame() {
 	Common::LockGuard lock(m_impl->present_mutex);
 	if (m_impl->layers[0].frame == nullptr && m_impl->layers[1].frame == nullptr) {
 		return false;
+	}
+	// A game frame held back by the pacer is still to be shown, with the overlay as it is then.
+	if (m_impl->real_deferred) {
+		return true;
 	}
 	m_impl->Present();
 	return true;
@@ -1424,6 +1425,7 @@ void Presenter::Present(Frame& frame) {
 
 void Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
+	m_impl->PresentDeferred();
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
 		m_impl->frames.ValidateForPresent(layer.frame);
@@ -1441,6 +1443,7 @@ void Presenter::ClearLayer(int bus) {
 		return;
 	}
 	Common::LockGuard lock(m_impl->present_mutex);
+	m_impl->PresentDeferred();
 	auto& layer = m_impl->layers[bus];
 	if (layer.frame != nullptr) {
 		m_impl->frames.Release(layer.frame);
@@ -1473,28 +1476,113 @@ void Presenter::Impl::Present() {
 		PresentHidden();
 		return;
 	}
+	PresentDeferred();
+	// ASTROHYBRID_FSRFG: the generated frame now, the game frame by the pacer once it is due.
+	if (auto* frame = GenerateFrame(); frame != nullptr && PresentSource(frame)) {
+		real_deferred = true;
+		real_due      = Fsr::RealFrameDue();
+		if (!pacer.joinable()) {
+			pacer = std::thread([this] { Pace(); });
+		}
+		pace_signal.Signal();
+		return;
+	}
+	(void)PresentSource(layers[0].frame);
+}
 
+void Presenter::Impl::PresentDeferred() {
+	if (!real_deferred) {
+		return;
+	}
+	real_deferred = false;
+	(void)PresentSource(layers[0].frame);
+}
+
+void Presenter::Impl::Pace() {
+	Common::LockGuard lock(present_mutex);
+	while (!pacer_stopping) {
+		if (!real_deferred) {
+			pace_signal.Wait(&present_mutex);
+			continue;
+		}
+		const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                        std::chrono::steady_clock::now().time_since_epoch())
+		                        .count();
+		if (now < real_due) {
+			(void)pace_signal.WaitFor(&present_mutex, static_cast<uint32_t>((real_due - now + 999) / 1000));
+			continue;
+		}
+		PresentDeferred();
+	}
+}
+
+Presenter::Frame* Presenter::Impl::GenerateFrame() {
+	auto* real = layers[0].frame;
+	if (!Fsr::FrameGenActive() || real == nullptr || real->blank || generated_unsupported) {
+		return nullptr;
+	}
+	const uint64_t frame_number = LowLatency::NextPresentFrame();
+	if (frame_number == 0) {
+		return nullptr;
+	}
+	auto&      graphics = window.graphic_ctx;
+	const auto format   = real->image.format;
+	if (!(graphics.GetFormatProperties(format).optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage)) {
+		generated_unsupported = true;
+		LOGF("FSR FG: the presented frame format %s is not a storage format; frame generation off\n",
+		     vk::to_string(format).c_str());
+		return nullptr;
+	}
+	auto& output = generated[generated_next];
+	present_scheduler.Wait(output.present_tick);
+	output.Configure(graphics, {real->image.extent.width, real->image.extent.height}, format,
+	                 vk::ImageUsageFlagBits::eStorage);
+	auto& command = present_scheduler.BeginCommand();
+	real->Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	output.Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
+	Fsr::PresentImage image {};
+	image.image   = static_cast<VkImage>(real->image.image);
+	image.format  = static_cast<VkFormat>(format);
+	image.width   = real->image.extent.width;
+	image.height  = real->image.extent.height;
+	image.hdr     = real->hdr;
+	const bool generated_now =
+	    Fsr::Generate(static_cast<VkCommandBuffer>(command.Handle()), frame_number, image, static_cast<VkImage>(output.image.image));
+	const auto tick     = present_scheduler.Submit();
+	real->present_tick  = tick;
+	output.present_tick = tick;
+	if (!generated_now) {
+		return nullptr;
+	}
+	// FSR leaves its output in GENERAL after its compute writes.
+	output.image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+	                      vk::ImageLayout::eGeneral};
+	output.hdr     = real->hdr;
+	output.blank   = false;
+	generated_next = (generated_next + 1) % static_cast<uint32_t>(generated.size());
+	return &output;
+}
+
+bool Presenter::Impl::PresentSource(Frame* source) {
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
-	const auto* main_frame = layers[0].frame;
-	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
-	                         swapchain.SetHdr(main_frame->hdr);
+	const bool hdr_changed = source != nullptr && !source->blank && swapchain.SetHdr(source->hdr);
 	// Some window systems keep presenting an old swapchain after a resize.
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
 	if (swapchain.IsMinimized()) {
-		return;
+		return false;
 	}
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		auto status = swapchain.AcquireNextImage(present_scheduler);
 		if (status == Swapchain::Status::Minimized) {
-			return;
+			return false;
 		}
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			if (swapchain.IsMinimized()) {
-				return;
+				return false;
 			}
 			continue;
 		}
@@ -1506,41 +1594,44 @@ void Presenter::Impl::Present() {
 			auto&             command = present_scheduler.BeginCommand();
 			const bool        draw_system_overlay =
 			    (overlay_visual.active || PerformanceOverlayEnabled()) && swapchain.PrepareSystemOverlay();
-			if (capture.Pending() && layers[0].frame != nullptr) {
-				auto* frame = layers[0].frame;
-				frame->Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal,
+			if (capture.Pending() && source != nullptr) {
+				if (source != layers[0].frame) {
+					LOGF("Frame capture: an FSR generated frame (present %llu)\n",
+					     static_cast<unsigned long long>(window.loop.presented_frames.load(std::memory_order_relaxed)));
+				}
+				source->Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal,
 				               vk::AccessFlagBits2::eTransferRead);
-				capture.Record(command.Handle(), frame->image,
+				capture.Record(command.Handle(), source->image,
 				               window.loop.presented_frames.load(std::memory_order_relaxed));
 			}
-			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-			                                draw_system_overlay);
+			swapchain.RecordPresentCommands(command, source, layers[1], draw_system_overlay);
 			const auto tick = swapchain.Submit(present_scheduler);
 			capture.Submitted(tick);
-			for (const auto& layer: layers) {
-				if (layer.frame != nullptr) {
-					layer.frame->present_tick = tick;
+			for (auto* frame: {source, layers[0].frame, layers[1].frame}) {
+				if (frame != nullptr) {
+					frame->present_tick = tick;
 				}
 			}
 		}
 		status = swapchain.Present();
 		if (status == Swapchain::Status::Minimized) {
-			return;
+			return false;
 		}
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			if (swapchain.IsMinimized()) {
-				return;
+				return false;
 			}
 			continue;
 		}
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
-		return;
+		return true;
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
+	return false;
 }
 
 void Presenter::Discard(Frame& frame) {

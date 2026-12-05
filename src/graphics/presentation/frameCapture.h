@@ -15,7 +15,8 @@ class CommandScheduler;
 
 // Pictures of the presented game frame for tools, independent of the window system.
 // KYTY_FRAME_CAPTURE_SOCKET=<path>: a Unix socket taking one request per line, `<id> <png path>`.
-// The next presented frame is copied to host memory in its present command buffer; a writer
+// Each request takes the next presented frame no earlier request took (requests sent together picture
+// consecutive presents); it is copied to host memory in its present command buffer; a writer
 // thread waits for that submission's tick, encodes the PNG and answers `<id> done frame=<n> <w>x<h>` or
 // `<id> error <reason>`. Linux only; without the variable nothing runs.
 class FrameCapture final {

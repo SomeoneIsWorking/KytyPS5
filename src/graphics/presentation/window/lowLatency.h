@@ -53,6 +53,8 @@ void                   EndCpuFlip(uint64_t frame);
 
 // Presenter.
 void SetNextPresentFrame(uint64_t frame);
+// The frame the next present shows (0: a repeat, or not counting), before BeginPresent takes it.
+[[nodiscard]] uint64_t NextPresentFrame();
 // Around vkQueuePresentKHR (present thread): Begin returns the present ID to chain (0: none) and
 // takes the swapchain mutex; End marks PRESENT_END and releases it.
 [[nodiscard]] uint64_t BeginPresent(VkSwapchainKHR swapchain);

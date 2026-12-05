@@ -68,11 +68,9 @@ void GuestFrameEnd(uint64_t) {}
 void RenderSubmitted(uint64_t frame) {
 	Fsr::RenderSubmitted(frame);
 }
-void PresentStart(uint64_t frame) {
-	Fsr::PresentStart(frame);
-}
-void PresentEnd(uint64_t frame) {
-	Fsr::PresentEnd(frame);
+void PresentStart(uint64_t) {}
+void PresentEnd(uint64_t) {
+	Fsr::PresentEnd();
 }
 uint64_t CurrentFrame() {
 	return Fsr::CurrentFrame();
@@ -502,7 +500,6 @@ void Adapt() {
 
 void PresentStart(uint64_t frame) {
 	if (Fsr::FrameGenActive()) {
-		Fsr::PresentStart(frame);
 		return;
 	}
 	Marker(sl::PCLMarker::ePresentStart, frame);
@@ -510,7 +507,7 @@ void PresentStart(uint64_t frame) {
 
 void PresentEnd(uint64_t frame) {
 	if (Fsr::FrameGenActive()) {
-		Fsr::PresentEnd(frame);
+		Fsr::PresentEnd();
 		return;
 	}
 	Marker(sl::PCLMarker::ePresentEnd, frame);

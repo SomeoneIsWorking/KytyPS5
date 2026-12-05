@@ -233,11 +233,15 @@ void FrameCapture::Listen() {
 }
 
 void FrameCapture::Record(vk::CommandBuffer command, const VulkanImage& frame, uint64_t frame_number) {
+	// One request per presented frame: requests sent together picture consecutive presents.
 	std::deque<Request> requests;
 	{
 		std::lock_guard lock(m_shared->mutex);
-		requests.swap(m_shared->requests);
-		m_shared->pending.store(false, std::memory_order_release);
+		if (!m_shared->requests.empty()) {
+			requests.push_back(std::move(m_shared->requests.front()));
+			m_shared->requests.pop_front();
+		}
+		m_shared->pending.store(!m_shared->requests.empty(), std::memory_order_release);
 	}
 	if (requests.empty()) {
 		return;
@@ -295,7 +299,6 @@ void FrameCapture::Record(vk::CommandBuffer command, const VulkanImage& frame, u
 	dependency.pBufferMemoryBarriers    = &to_host;
 	command.pipelineBarrier2(&dependency);
 
-	// One readback answers every request that waited for this frame.
 	readback->requests = std::move(requests);
 	m_recorded         = std::move(readback);
 }
