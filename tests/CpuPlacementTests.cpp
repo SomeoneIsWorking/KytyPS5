@@ -1219,8 +1219,8 @@ uint64_t CurrentAffinity() {
 	return mask;
 }
 
-// A thread the CP creates starts on the CP's core; PlaceCurrentThread(Host) moves it to the general
-// processors (draw-prep workers).
+// A thread the CP creates starts on the CP's core; PlaceCurrentThread(Host) (draw-prep workers, the
+// sequencer), PlaceCurrentThreadCold and PlaceCurrentThreadGuest move it to the general processors.
 void TestLinuxInheritedPlacement() {
 	Common::InitCpuPlacement();
 	const auto layout = Common::CurrentCpuLayout();
@@ -1230,6 +1230,8 @@ void TestLinuxInheritedPlacement() {
 	}
 	uint64_t inherited = 0;
 	uint64_t placed    = 0;
+	uint64_t cold      = 0;
+	uint64_t guest     = 0;
 	std::thread cp([&] {
 		Common::PlaceCurrentThread(Common::ThreadRole::Cp);
 		std::thread worker([&] {
@@ -1238,10 +1240,22 @@ void TestLinuxInheritedPlacement() {
 			placed = CurrentAffinity();
 		});
 		worker.join();
+		std::thread cold_thread([&] {
+			Common::PlaceCurrentThreadCold();
+			cold = CurrentAffinity();
+		});
+		cold_thread.join();
+		std::thread guest_thread([&] {
+			Common::PlaceCurrentThreadGuest();
+			guest = CurrentAffinity();
+		});
+		guest_thread.join();
 	});
 	cp.join();
 	Check(inherited == layout.cp_mask, "a thread created by the CP inherits its core");
 	Check(placed == layout.general_mask, "PlaceCurrentThread(Host) moves it to the general processors");
+	Check(cold == layout.general_mask, "PlaceCurrentThreadCold moves it to the general processors");
+	Check(guest == layout.general_mask, "PlaceCurrentThreadGuest moves it to the general processors");
 	std::puts("CpuPlacementTests: inherited placement ok");
 }
 #endif

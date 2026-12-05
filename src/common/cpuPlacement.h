@@ -191,8 +191,8 @@ void InitCpuPlacement();
 void MaintainCpuPlacement();
 // The calling thread's CPU sets for its role. The CP gets its reserved core. The recorder gets its
 // core in cp+recorder mode, otherwise the general processors. Other roles keep the process
-// default (Linux: get the general processors, since a thread starts with its creator's mask).
-// No-op when nothing is reserved.
+// default (Linux: get the general processors, since a thread starts with its creator's mask; so do
+// PlaceCurrentThreadCold and PlaceCurrentThreadGuest). No-op when nothing is reserved.
 void PlaceCurrentThread(ThreadRole role);
 // A cold thread (compile and pipeline workers, file I/O, audio, diagnostics): with the V-cache
 // placement it runs on the other CCD, otherwise nothing changes. Idempotent per thread and cheap

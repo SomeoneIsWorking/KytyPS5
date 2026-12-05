@@ -961,6 +961,15 @@ void ApplyLinuxAffinitiesLocked(const State& state) {
 	}
 	closedir(dir);
 }
+// A new thread inherits its creator's mask: one the CP created would share its core until the
+// monitor's next pass. Gives the calling thread the general processors.
+void LeaveReservedCores() {
+	auto&           state = GetState();
+	std::lock_guard lock(state.mutex);
+	if (state.layout.reserved) {
+		SetTidAffinity(static_cast<pid_t>(gettid()), state.layout.general_mask);
+	}
+}
 #endif
 
 // State mutex held: computes the layout for the current process mask and constraint and applies
@@ -1262,16 +1271,12 @@ void PlaceCurrentThread(ThreadRole role) {
 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
 	}
 #else
-	auto&           state = GetState();
-	std::lock_guard lock(state.mutex);
 	if (role != ThreadRole::Cp && role != ThreadRole::Recorder) {
-		// A new thread inherits its creator's mask: one the CP created would share its core
-		// until the monitor's next pass.
-		if (state.layout.reserved) {
-			SetTidAffinity(static_cast<pid_t>(gettid()), state.layout.general_mask);
-		}
+		LeaveReservedCores();
 		return;
 	}
+	auto&           state = GetState();
+	std::lock_guard lock(state.mutex);
 	state.tids[static_cast<size_t>(role)] = static_cast<pid_t>(gettid());
 	ApplyLinuxAffinitiesLocked(state);
 #endif
@@ -1325,6 +1330,9 @@ void PlaceCurrentThreadCold() {
 #if defined(_WIN32)
 	thread_local ColdRegistration registration;
 	(void)registration;
+#else
+	thread_local const bool placed = (LeaveReservedCores(), true);
+	(void)placed;
 #endif
 }
 
@@ -1332,6 +1340,9 @@ void PlaceCurrentThreadGuest() {
 #if defined(_WIN32)
 	thread_local ColdRegistration registration(true);
 	(void)registration;
+#else
+	thread_local const bool placed = (LeaveReservedCores(), true);
+	(void)placed;
 #endif
 }
 
