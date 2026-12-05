@@ -298,6 +298,8 @@ public:
 	}
 	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
 	[[nodiscard]] bool       IsMinimized() const noexcept { return m_minimized; }
+	// The size the game picture is drawn at in the swapchain image (letterboxed to the game's aspect).
+	[[nodiscard]] vk::Extent2D PictureExtent() const;
 	[[nodiscard]] bool IsHdrSupported() const noexcept { return m_hdr_supported.load(); }
 	bool SetHdr(bool hdr) {
 		const bool changed = m_hdr_active != (hdr && IsHdrSupported());
@@ -392,12 +394,15 @@ struct Presenter::Impl {
 			pacer.join();
 		}
 		present_scheduler.Wait(present_scheduler.CurrentTick() - 1);
-		for (auto& frame: generated) {
-			window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
-			if (frame.image.image != nullptr) {
-				window.graphic_ctx.DeleteImage(frame.image);
+		for (auto* set: {&generated, &scaled}) {
+			for (auto& frame: *set) {
+				window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
+				if (frame.image.image != nullptr) {
+					window.graphic_ctx.DeleteImage(frame.image);
+				}
 			}
 		}
+		scale_filter.Release(window.graphic_ctx.device);
 	}
 	KYTY_CLASS_NO_COPY(Impl);
 
@@ -406,8 +411,15 @@ struct Presenter::Impl {
 	void PresentHidden();
 	// One present of `source` with the overlay layer; false: nothing was presented.
 	bool PresentSource(Frame* source);
-	// ASTROHYBRID_FSRFG (renderer/fsr.h): the frame generated before a new main-bus game frame.
-	Frame* GenerateFrame();
+	// ASTROHYBRID_FSRFG (renderer/fsr.h): the new main-bus game frame scaled to the picture size and
+	// the frame generated before it at that size; both null when none was generated.
+	struct Generated {
+		Frame* generated = nullptr;
+		Frame* real      = nullptr;
+	};
+	Generated GenerateFrame();
+	// `source` over all of `target`, filtered as the present would draw it.
+	void ScaleFrame(vk::CommandBuffer command, Frame& source, Frame& target);
 	// The game frame held back behind a generated one, shown now if it still is (under present_mutex).
 	void PresentDeferred();
 	// The pacer thread: shows the held-back game frame at real_due.
@@ -422,11 +434,13 @@ struct Presenter::Impl {
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::array<Frame, 2>  generated {}; // GenerateFrame's outputs, used in turn
+	std::array<Frame, 2>  scaled {};    // the game frames they were generated before, at the same size
+	PresentFilter         scale_filter;
 	uint32_t              generated_next          = 0;
 	bool                  generated_unsupported   = false;
-	// The game frame (layers[0]) is shown at real_due (steady clock, ns) by the pacer, so the guest's
+	// The scaled game frame is shown at real_due (steady clock, ns) by the pacer, so the guest's
 	// flip completes without waiting for it. Under present_mutex.
-	bool                  real_deferred  = false;
+	Frame*                real_deferred  = nullptr;
 	int64_t               real_due       = 0;
 	bool                  pacer_stopping = false;
 	Common::CondVar       pace_signal;
@@ -474,6 +488,11 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 static WindowFit::Rect PicturePlacement(vk::Extent2D target) {
 	return WindowFit::FitPicture(static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
 	                             static_cast<int>(target.width), static_cast<int>(target.height));
+}
+
+vk::Extent2D Swapchain::PictureExtent() const {
+	const auto picture = PicturePlacement(m_extent);
+	return {static_cast<uint32_t>(std::max(picture.width, 0)), static_cast<uint32_t>(std::max(picture.height, 0))};
 }
 
 /// Creates the Vulkan swapchain for the current window surface.
@@ -1393,7 +1412,7 @@ bool Presenter::PresentLastFrame() {
 		return false;
 	}
 	// A game frame held back by the pacer is still to be shown, with the overlay as it is then.
-	if (m_impl->real_deferred) {
+	if (m_impl->real_deferred != nullptr) {
 		return true;
 	}
 	m_impl->Present();
@@ -1478,8 +1497,8 @@ void Presenter::Impl::Present() {
 	}
 	PresentDeferred();
 	// ASTROHYBRID_FSRFG: the generated frame now, the game frame by the pacer once it is due.
-	if (auto* frame = GenerateFrame(); frame != nullptr && PresentSource(frame)) {
-		real_deferred = true;
+	if (const auto frame = GenerateFrame(); frame.generated != nullptr && PresentSource(frame.generated)) {
+		real_deferred = frame.real;
 		real_due      = Fsr::RealFrameDue();
 		if (!pacer.joinable()) {
 			pacer = std::thread([this] { Pace(); });
@@ -1491,17 +1510,18 @@ void Presenter::Impl::Present() {
 }
 
 void Presenter::Impl::PresentDeferred() {
-	if (!real_deferred) {
+	if (real_deferred == nullptr) {
 		return;
 	}
-	real_deferred = false;
-	(void)PresentSource(layers[0].frame);
+	auto* frame   = real_deferred;
+	real_deferred = nullptr;
+	(void)PresentSource(frame);
 }
 
 void Presenter::Impl::Pace() {
 	Common::LockGuard lock(present_mutex);
 	while (!pacer_stopping) {
-		if (!real_deferred) {
+		if (real_deferred == nullptr) {
 			pace_signal.Wait(&present_mutex);
 			continue;
 		}
@@ -1516,14 +1536,15 @@ void Presenter::Impl::Pace() {
 	}
 }
 
-Presenter::Frame* Presenter::Impl::GenerateFrame() {
+Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {
 	auto* real = layers[0].frame;
 	if (!Fsr::FrameGenActive() || real == nullptr || real->blank || generated_unsupported) {
-		return nullptr;
+		return {};
 	}
 	const uint64_t frame_number = LowLatency::NextPresentFrame();
-	if (frame_number == 0) {
-		return nullptr;
+	const auto     extent       = swapchain.PictureExtent();
+	if (frame_number == 0 || extent.width == 0 || extent.height == 0) {
+		return {};
 	}
 	auto&      graphics = window.graphic_ctx;
 	const auto format   = real->image.format;
@@ -1531,36 +1552,76 @@ Presenter::Frame* Presenter::Impl::GenerateFrame() {
 		generated_unsupported = true;
 		LOGF("FSR FG: the presented frame format %s is not a storage format; frame generation off\n",
 		     vk::to_string(format).c_str());
-		return nullptr;
+		return {};
 	}
+	// FSR interpolates at the size the picture is presented at, not the game's output size.
 	auto& output = generated[generated_next];
-	present_scheduler.Wait(output.present_tick);
-	output.Configure(graphics, {real->image.extent.width, real->image.extent.height}, format,
-	                 vk::ImageUsageFlagBits::eStorage);
+	auto& source = scaled[generated_next];
+	present_scheduler.Wait(std::max(output.present_tick, source.present_tick));
+	output.Configure(graphics, extent, format, vk::ImageUsageFlagBits::eStorage);
+	source.Configure(graphics, extent, format, vk::ImageUsageFlagBits::eColorAttachment);
 	auto& command = present_scheduler.BeginCommand();
-	real->Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	ScaleFrame(command.Handle(), *real, source);
+	source.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 	output.Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 	Fsr::PresentImage image {};
-	image.image   = static_cast<VkImage>(real->image.image);
-	image.format  = static_cast<VkFormat>(format);
-	image.width   = real->image.extent.width;
-	image.height  = real->image.extent.height;
-	image.hdr     = real->hdr;
+	image.image  = static_cast<VkImage>(source.image.image);
+	image.format = static_cast<VkFormat>(format);
+	image.width  = extent.width;
+	image.height = extent.height;
+	image.hdr    = real->hdr;
 	const bool generated_now =
 	    Fsr::Generate(static_cast<VkCommandBuffer>(command.Handle()), frame_number, image, static_cast<VkImage>(output.image.image));
 	const auto tick     = present_scheduler.Submit();
 	real->present_tick  = tick;
+	source.present_tick = tick;
 	output.present_tick = tick;
 	if (!generated_now) {
-		return nullptr;
+		return {};
 	}
 	// FSR leaves its output in GENERAL after its compute writes.
 	output.image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 	                      vk::ImageLayout::eGeneral};
-	output.hdr     = real->hdr;
-	output.blank   = false;
+	for (auto* frame: {&output, &source}) {
+		frame->hdr   = real->hdr;
+		frame->blank = false;
+	}
 	generated_next = (generated_next + 1) % static_cast<uint32_t>(generated.size());
-	return &output;
+	return {&output, &source};
+}
+
+void Presenter::Impl::ScaleFrame(vk::CommandBuffer command, Frame& source, Frame& target) {
+	const vk::Extent2D from {source.image.extent.width, source.image.extent.height};
+	const vk::Extent2D to {target.image.extent.width, target.image.extent.height};
+	auto&              graphics = window.graphic_ctx;
+	const bool         drawable = static_cast<bool>(graphics.GetFormatProperties(target.image.format).optimalTilingFeatures &
+	                                                vk::FormatFeatureFlagBits::eColorAttachment);
+	if (drawable && PresentBoxDownscaleEnabled() && PresentNeedsFilter(from, to)) {
+		for (auto* frame: {&source, &target}) {
+			if (frame->view == nullptr) {
+				vk::ImageViewCreateInfo view {};
+				view.image            = frame->image.image;
+				view.viewType         = vk::ImageViewType::e2D;
+				view.format           = frame->image.format;
+				view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+				RequireVulkanSuccess(graphics.device.createImageView(&view, nullptr, &frame->view),
+				                     "create presentation frame view");
+			}
+		}
+		source.Transit(command, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+		target.Transit(command, vk::ImageLayout::eColorAttachmentOptimal, vk::AccessFlagBits2::eColorAttachmentWrite);
+		scale_filter.Record(graphics.device, command, source.view, 0, from, target.view, target.image.format, to);
+		return;
+	}
+	source.Transit(command, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	target.Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageBlit region {};
+	region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	region.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(from.width), static_cast<int32_t>(from.height), 1};
+	region.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	region.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(to.width), static_cast<int32_t>(to.height), 1};
+	command.blitImage(source.image.image, vk::ImageLayout::eTransferSrcOptimal, target.image.image,
+	                  vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
 }
 
 bool Presenter::Impl::PresentSource(Frame* source) {
@@ -1595,7 +1656,7 @@ bool Presenter::Impl::PresentSource(Frame* source) {
 			const bool        draw_system_overlay =
 			    (overlay_visual.active || PerformanceOverlayEnabled()) && swapchain.PrepareSystemOverlay();
 			if (capture.Pending() && source != nullptr) {
-				if (source != layers[0].frame) {
+				if (source == &generated[0] || source == &generated[1]) {
 					LOGF("Frame capture: an FSR generated frame (present %llu)\n",
 					     static_cast<unsigned long long>(window.loop.presented_frames.load(std::memory_order_relaxed)));
 				}

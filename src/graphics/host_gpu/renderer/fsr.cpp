@@ -1072,9 +1072,10 @@ bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkI
 int64_t RealFrameDue() {
 	auto&            s = Get();
 	std::scoped_lock lock(s.context_mutex);
-	// Half the interval between rendered frames; a stall (a loading hitch) is not waited out.
+	// Half the interval between rendered frames after this one reached Generate, so the real frame
+	// lands midway between generated ones; a stall (a loading hitch) is not waited out.
 	const double half = std::clamp(s.real_interval_ns * 0.5, 0.0, 50e6);
-	return NowNs() + static_cast<int64_t>(half);
+	return s.real_ns + static_cast<int64_t>(half);
 }
 
 #endif
