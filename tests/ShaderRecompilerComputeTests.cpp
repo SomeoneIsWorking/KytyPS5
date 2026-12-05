@@ -2487,10 +2487,29 @@ bool CorpusFileIsStage(const std::string &path, const char *stage) {
          name.rfind(std::string(stage) + "_", 0) == 0;
 }
 
+// The wave size a corpus dump was compiled for: its .wave file (ASTROHYBRID_SHADER_DUMP writes
+// one beside the .bin), else KYTY_CORPUS_WAVE=32|64, else 64. Wave32 code compiled as wave64 is
+// another program: each VOPC/VOP3 compare writes an SGPR pair.
+u32 CorpusWaveSize(const std::string &path) {
+  const auto dot = path.find_last_of('.');
+  const auto wave_path = (dot == std::string::npos ? path : path.substr(0, dot)) + ".wave";
+  unsigned wave = 0;
+  if (std::FILE *file = std::fopen(wave_path.c_str(), "rb"); file != nullptr) {
+    if (std::fscanf(file, "%u", &wave) != 1) {
+      wave = 0;
+    }
+    std::fclose(file);
+  } else if (const char *value = std::getenv("KYTY_CORPUS_WAVE"); value != nullptr) {
+    wave = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
+  }
+  return wave == 32u ? 32u : 64u;
+}
+
 // Compiles one guest shader dump from Profiling/analysis/guest-shader-diagnostic or
 // ASTROHYBRID_SHADER_DUMP (a CS, PS or VS, by file name) with null resources: every descriptor read is zero. Resource access code
 // differs from a real binding, the ALU and control-flow mix does not. A VS gets an empty vertex
-// input description (no fetch shader, no attributes). Returns "ok", "skip" (another stage) or
+// input description (no fetch shader, no attributes). Returns "ok", "skip" (another stage), "skip
+// dispatch" (the translator drops the program, as it would the game's dispatches and draws) or
 // the failing step.
 const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResult *result) {
   std::FILE *file = std::fopen(path, "rb");
@@ -2509,6 +2528,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
   ShaderPixelInputInfo pixel{};
   ShaderVertexInputInfo vertex{};
   size_t corpus_user_data_count = 0;
+  const u32 wave_size = CorpusWaveSize(name);
   if (CorpusFileIsStage(name, "cs")) {
     options.stage = ShaderType::Compute;
     compute.threads_num[0] = 64;
@@ -2517,7 +2537,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
     compute.thread_ids_num = 3;
     compute.lds_size_dwords = 16384;
     compute.host_subgroup_size = 32;
-    compute.wave_size = 64;
+    compute.wave_size = wave_size;
     // KYTY_CORPUS_CS="threads_x,threads_y,threads_z,thread_ids,lds_dwords,workgroup_reg,group_id_x,
     // group_id_y,group_id_z,user_data_count": the compile-time state of a real dispatch (the words
     // of the program cache's static key), so a shader the game rejects reproduces here.
@@ -2538,13 +2558,6 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
       }
     }
     options.input_info.compute = &compute;
-    options.wave_size = 64;
-    // KYTY_CORPUS_DUMP_IR=1: the IR before resource tracking goes to stdout (with KYTY_DUMP_STDOUT=1),
-    // also for a shader the tracker then rejects.
-    if (const char *dump = std::getenv("KYTY_CORPUS_DUMP_IR"); dump != nullptr && *dump == '1') {
-      options.dump_ir = true;
-      options.early_dump = true;
-    }
   } else if (CorpusFileIsStage(name, "ps")) {
     options.stage = ShaderType::Pixel;
     pixel.input_num = 32;
@@ -2556,12 +2569,21 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
     for (auto &mode : pixel.target_output_mode) {
       mode = 4;
     }
+    pixel.wave_size = wave_size;
     options.input_info.pixel = &pixel;
   } else if (CorpusFileIsStage(name, "vs")) {
     options.stage = ShaderType::Vertex;
+    vertex.wave_size = wave_size;
     options.input_info.vertex = &vertex;
   } else {
     return "skip";
+  }
+  options.wave_size = wave_size;
+  // KYTY_CORPUS_DUMP_IR=1: the IR before resource tracking goes to stdout (with KYTY_DUMP_STDOUT=1),
+  // also for a shader the tracker then rejects.
+  if (const char *dump = std::getenv("KYTY_CORPUS_DUMP_IR"); dump != nullptr && *dump == '1') {
+    options.dump_ir = true;
+    options.early_dump = true;
   }
   const auto user_data = MakeNativeUserData(nullptr);
   options.user_data = corpus_user_data_count != 0
@@ -2576,6 +2598,9 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
                                                  .denorm_preserve_f64 = false});
   ShaderRecompiler::Spirv::SetHostImageFeatures({.min_lod = true});
   auto translated = ShaderRecompiler::TranslateProgram(code, options);
+  if (translated.skip_dispatch) {
+    return "skip dispatch";
+  }
   auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
   // KYTY_CORPUS_PLAN_STATS=1: "<path>,plan,<blocks>,<conditions>,<inert conditions>" for the
   // resource plan's control flow. A condition is inert when no block reachable from its
