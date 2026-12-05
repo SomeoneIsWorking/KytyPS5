@@ -182,6 +182,7 @@ struct State {
 	double                                                 interval_sum = 0.0, interval_squares = 0.0;
 	double                                                 interval_min = 0.0, interval_max = 0.0;
 	uint64_t                                               intervals = 0;
+	std::vector<double>                                    interval_list; // this window's, for percentiles
 	int64_t                                                print_ns = 0;
 	uint32_t                                               errors_logged = 0;
 };
@@ -772,15 +773,26 @@ void Summary() {
 	const double count    = static_cast<double>(s.intervals);
 	const double mean     = count == 0 ? 0.0 : s.interval_sum / count;
 	const double variance = count == 0 ? 0.0 : std::max(0.0, s.interval_squares / count - mean * mean);
+	const auto   percentile = [&](double fraction) {
+		if (s.interval_list.empty()) {
+			return 0.0;
+		}
+		const auto nth = s.interval_list.begin() +
+		                 static_cast<std::ptrdiff_t>(fraction * static_cast<double>(s.interval_list.size() - 1));
+		std::nth_element(s.interval_list.begin(), nth, s.interval_list.end());
+		return *nth;
+	};
+	const double p50 = percentile(0.5);
+	const double p99 = percentile(0.99);
 	uint64_t     video_used = 0, video_budget = 0;
 	VideoMemory(video_used, video_budget);
 	std::printf("FSR FG 10s: %llu presents (%.1f/s), %llu rendered (%.1f/s), %llu generated | not generated:%s | "
-	            "present interval mean %.2f ms, sd %.2f, min %.2f, max %.2f | inputs %llu, %ux%u, jitter %.3f %.3f px, "
+	            "present interval mean %.2f ms, sd %.2f, p50 %.2f, p99 %.2f, min %.2f, max %.2f | inputs %llu, %ux%u, jitter %.3f %.3f px, "
 	            "frame %.1f ms, camera near %.3f far %.1f vfov %.1f deg | FSR descriptor sets %u | video memory %llu of %llu MiB\n",
 	            static_cast<unsigned long long>(s.presents), static_cast<double>(s.presents) / seconds,
 	            static_cast<unsigned long long>(s.real), static_cast<double>(s.real) / seconds,
 	            static_cast<unsigned long long>(s.generated), text.empty() ? " none" : text.c_str(), mean / 1e6,
-	            std::sqrt(variance) / 1e6, s.interval_min / 1e6, s.interval_max / 1e6,
+	            std::sqrt(variance) / 1e6, p50 / 1e6, p99 / 1e6, s.interval_min / 1e6, s.interval_max / 1e6,
 	            static_cast<unsigned long long>(s.tags.exchange(0, std::memory_order_relaxed)), last.width, last.height,
 	            static_cast<double>(last.jitter[0]), static_cast<double>(last.jitter[1]),
 	            static_cast<double>(last.frame_ms), static_cast<double>(last.camera_near),
@@ -791,6 +803,7 @@ void Summary() {
 	s.real      = s.generated = s.presents = 0;
 	s.skips     = {};
 	s.intervals = 0;
+	s.interval_list.clear();
 	s.interval_sum = s.interval_squares = s.interval_min = s.interval_max = 0.0;
 }
 
@@ -955,6 +968,7 @@ void PresentEnd() {
 		s.interval_sum += interval;
 		s.interval_squares += interval * interval;
 		s.intervals++;
+		s.interval_list.push_back(interval);
 	}
 	s.present_ns = now;
 	s.presents++;
