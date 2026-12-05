@@ -228,10 +228,9 @@ static const ShaderBinaryInfo* GetBinaryInfo(const uint32_t* code) {
 // Draw-prep: the guest AGC metadata a stage preparation parses (the user-data header, its
 // direct-resource offsets and the input semantics) is copied through the recorder, and the
 // parsers consume the copies. A preparing worker therefore never dereferences guest memory, and
-// the certificate covers every parsed byte (and a little more: the whole header and all
-// semantics are copied even when fewer are used, which only costs occasional fallbacks).
-// The copies are left uninitialized: CopyMetadataForPreparation fills the header and exactly the
-// entries its counts cover, and the parsers read no further.
+// the certificate covers every parsed byte. The copies are left uninitialized:
+// CopyMetadataForPreparation fills the whole header and exactly the direct offsets and semantics
+// its counts cover, and the parsers read no further.
 struct PreparationMetadata {
 	static constexpr uint32_t MaxEntries = 64;
 
