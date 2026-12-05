@@ -383,12 +383,24 @@ bool GraphicContext::SparseImageSupported(const vk::ImageCreateInfo& info) {
 	                     vk::Result::eSuccess &&
 	                 properties.maxMipLevels >= info.mipLevels;
 	if (supported) {
+		// The sparse query takes no create flags, so it cannot see EXTENDED_USAGE: usages the format
+		// has only through its other view formats (storage on BC textures) are left out of it.
+		auto usage = info.usage;
+		if (info.flags & vk::ImageCreateFlagBits::eExtendedUsage) {
+			const auto features = GetFormatProperties(info.format).optimalTilingFeatures;
+			if (!(features & vk::FormatFeatureFlagBits::eStorageImage)) {
+				usage &= ~vk::ImageUsageFlagBits::eStorage;
+			}
+			if (!(features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+				usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
+			}
+		}
 		uint32_t count = 0;
-		physical_device.getSparseImageFormatProperties(info.format, info.imageType, info.samples,
-		                                               info.usage, info.tiling, &count, nullptr);
+		physical_device.getSparseImageFormatProperties(info.format, info.imageType, info.samples, usage,
+		                                               info.tiling, &count, nullptr);
 		std::vector<vk::SparseImageFormatProperties> formats(count);
-		physical_device.getSparseImageFormatProperties(info.format, info.imageType, info.samples,
-		                                               info.usage, info.tiling, &count, formats.data());
+		physical_device.getSparseImageFormatProperties(info.format, info.imageType, info.samples, usage,
+		                                               info.tiling, &count, formats.data());
 		supported = std::any_of(formats.begin(), formats.end(), [](const auto& format) {
 			return static_cast<bool>(format.aspectMask & vk::ImageAspectFlagBits::eColor);
 		});
