@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/frameCapture.h"
 #include "graphics/presentation/window/lowLatency.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -341,7 +342,7 @@ struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
 	      present_scheduler(renderer, owner.graphic_ctx, CommandScheduler::Role::Presenter),
-	      frames(owner, present_scheduler) {
+	      frames(owner, present_scheduler), capture(owner.graphic_ctx, present_scheduler) {
 		EXIT_IF(owner.render_context == nullptr);
 		swapchain.Create();
 		const uint32_t image_count = swapchain.ImageCount() > 0 ? swapchain.ImageCount() : 3;
@@ -385,6 +386,7 @@ struct Presenter::Impl {
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
+	FrameCapture          capture;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
@@ -1479,9 +1481,17 @@ void Presenter::Impl::Present() {
 			auto&             command = present_scheduler.BeginCommand();
 			const bool        draw_system_overlay =
 			    (overlay_visual.active || PerformanceOverlayEnabled()) && swapchain.PrepareSystemOverlay();
+			if (capture.Pending() && layers[0].frame != nullptr) {
+				auto* frame = layers[0].frame;
+				frame->Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal,
+				               vk::AccessFlagBits2::eTransferRead);
+				capture.Record(command.Handle(), frame->image,
+				               window.loop.presented_frames.load(std::memory_order_relaxed));
+			}
 			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 			                                draw_system_overlay);
 			const auto tick = swapchain.Submit(present_scheduler);
+			capture.Submitted(tick);
 			for (const auto& layer: layers) {
 				if (layer.frame != nullptr) {
 					layer.frame->present_tick = tick;
