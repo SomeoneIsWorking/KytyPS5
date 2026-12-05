@@ -186,8 +186,10 @@ static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 		uint64_t         generation = 0;
 		ShaderMapEntry data;
 	};
-	static thread_local std::array<Entry, 16> memo {};
-	auto&      entry      = memo[(addr >> 8u) % memo.size()];
+	constexpr uint32_t                           SlotBits = 4;
+	static thread_local std::array<Entry, 1u << SlotBits> memo {};
+	// Fibonacci hash of the address: its low bits alone put every 4 KiB-aligned shader in one slot.
+	auto& entry = memo[(addr * 0x9E3779B97F4A7C15ull) >> (64u - SlotBits)];
 	const auto generation = g_shader_map_generation.load(std::memory_order_acquire);
 	if (entry.generation == generation && entry.addr == addr) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderMapMemoHits);
@@ -228,12 +230,14 @@ static const ShaderBinaryInfo* GetBinaryInfo(const uint32_t* code) {
 // parsers consume the copies. A preparing worker therefore never dereferences guest memory, and
 // the certificate covers every parsed byte (and a little more: the whole header and all
 // semantics are copied even when fewer are used, which only costs occasional fallbacks).
+// The copies are left uninitialized: CopyMetadataForPreparation fills the header and exactly the
+// entries its counts cover, and the parsers read no further.
 struct PreparationMetadata {
 	static constexpr uint32_t MaxEntries = 64;
 
-	ShaderUserData                           header {};
-	std::array<uint16_t, MaxEntries>        direct_offsets {};
-	std::array<ShaderSemantic, MaxEntries>  semantics {};
+	ShaderUserData                          header;
+	std::array<uint16_t, MaxEntries>        direct_offsets;
+	std::array<ShaderSemantic, MaxEntries>  semantics;
 };
 
 // Outside a preparation returns `data` unchanged. Inside one, returns a view whose pointers refer
