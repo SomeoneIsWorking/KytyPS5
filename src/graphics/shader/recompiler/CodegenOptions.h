@@ -105,6 +105,12 @@ struct CodegenOptions {
 	// vertex shaders read three or four registers per M0), so the host branches once per M0 and
 	// compares each index constant once. Exact.
 	bool movrel_shared_tree = true;
+	// KYTY_EXEC_BRANCH_PER_LANE=0: branch on EXEC (S_CBRANCH_EXECZ/EXECNZ) of a vertex shader for the whole
+	// subgroup, as the guest wave does, instead of per invocation where Frontend::PerLaneExecBranches proves a lane
+	// that leaves early changes nothing. Per invocation, the host runs the code under EXEC with its own lane masks
+	// and exec-select elimination drops the selects that keep inactive lanes' old values (Astro Bot's foliage
+	// vertex shaders loop per vertex: 224 -> 96 VGPRs). Exact.
+	bool exec_branch_per_lane = true;
 	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
 	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
 	// which returns it unchanged but lets the host compiler treat it and everything derived from

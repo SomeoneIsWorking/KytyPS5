@@ -1,5 +1,5 @@
-// The wave64 lane-locality proof (IsWaveLaneLocal). Without arguments: small RDNA2 programs with the expected verdict
-// (the patterns a half running alone gets wrong). With files (KYTY_SHADER_DUMP=<dir> writes CS_<hash>.bin): prints
+// The wave64 lane-locality proof (IsWaveLaneLocal) and the per-lane EXEC branches (PerLaneExecBranches). Without
+// arguments: small RDNA2 programs with the expected verdict (the patterns a half or a lane running alone gets wrong). With files (KYTY_SHADER_DUMP=<dir> writes CS_<hash>.bin): prints
 // "yes" or the refusal for each (-d first: and the decoded program).
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
@@ -114,11 +114,46 @@ const Case Cases[] = {
     {"half32", "", {0x7e020300, 0x7e040205, 0x06020404, 0x7e0c0501, 0xbf810000}},
 };
 
+struct LaneCase {
+	const char*           name;
+	size_t                per_lane; // (EXEC branches a lane may take alone)
+	std::vector<uint32_t> code;
+};
+
+size_t PerLaneBranches(std::span<const uint32_t> code) {
+	Decoder::Program decoded;
+	Decoder::DecodeProgram(code, decoded);
+	return Frontend::PerLaneExecBranches(decoded).size();
+}
+
+// EXEC narrowed first by v_cmpx_ne_u32 exec, 0, v0 unless said otherwise; L: the branch target.
+const LaneCase LaneCases[] = {
+    {"escape_s5", 0, {0x7daa0080, 0xbf880001, 0x80058105, 0xbefe04c1, 0x7e020205, 0xbf810000}},
+    {"noescape", 1, {0x7daa0080, 0xbf880001, 0x80058105, 0xbefe04c1, 0x7e020206, 0xbf810000}},
+    {"exec_widen", 0, {0xbe88047e, 0x7daa0080, 0xbf880002, 0xbefe0408, 0x7e020281, 0xbefe0408, 0xbf810000}},
+    {"barrier", 0, {0x7daa0080, 0xbf880001, 0xbf8a0000, 0xbefe04c1, 0xbf810000}},
+    {"rfl_skip", 1, {0x7e040204, 0x7daa0080, 0xbf880002, 0x7e0a0502, 0x7e020205, 0xbefe04c1, 0xbf810000}},
+    // s_cbranch_execz L; v_readlane_b32 s5, v2, 1 (another lane's register); L:
+    {"readlane", 0, {0x7daa0080, 0xbf880002, 0xd7600005, 0x00010302, 0xbf810000}},
+    // s_mov_b64 s[8:9], exec (before the v_cmpx: the lane's bit set); s_cbranch_execz L;
+    // s_and_b64 s[6:7], s[8:9], s[8:9]; s_cselect_b64 s[10:11], exec, 0 (SCC: whether any lane of s[8:9] is set); L:
+    {"scc_lane_bit", 0, {0xbe88047e, 0x7daa0080, 0xbf880002, 0x87860808, 0x858a807e, 0xbf810000}},
+    {"loop_acc", 1, {0xbe8a0480, 0x7d8a0080, 0x888a6a0a, 0x8afe6a7e, 0xbf89fffc, 0x88fe0a7e, 0x7e020281, 0xbf810000}},
+    {"loop_count", 0, {0xbe840480, 0x80058105, 0x7d8a0080, 0x8afe6a7e, 0xbf89fffc, 0xbefe04c1, 0x7e020205, 0xbf810000}},
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
 	if (argc < 2) {
 		int failed = 0;
+		for (const auto& test: LaneCases) {
+			const auto per_lane = PerLaneBranches(test.code);
+			if (per_lane != test.per_lane) {
+				std::printf("FAIL %s: %zu per-lane EXEC branches, expected %zu\n", test.name, per_lane, test.per_lane);
+				++failed;
+			}
+		}
 		for (const auto& test: Cases) {
 			const auto verdict = Classify(test.code);
 			const bool pass    = *test.refusal == '\0' ? verdict == "yes" : verdict.find(test.refusal) != std::string::npos;
@@ -127,8 +162,8 @@ int main(int argc, char** argv) {
 				++failed;
 			}
 		}
-		std::printf("%d of %d lane-local cases passed\n", static_cast<int>(std::size(Cases)) - failed,
-		            static_cast<int>(std::size(Cases)));
+		const auto total = static_cast<int>(std::size(Cases) + std::size(LaneCases));
+		std::printf("%d of %d lane-local cases passed\n", total - failed, total);
 		return failed == 0 ? 0 : 1;
 	}
 	// (-d first: the decoded programs too.)
