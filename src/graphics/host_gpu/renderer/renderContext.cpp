@@ -283,6 +283,10 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 	return m_mapped_ranges.Contains(vaddr, size);
 }
 
+void RenderContext::ReadBackGpuModified() {
+	m_buffer_cache.ReadBackAllGpuModified();
+}
+
 bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
 	if (!GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation() ||
 	    !m_command_scheduler.Active() || m_command_scheduler.Current().IsInvalid() ||

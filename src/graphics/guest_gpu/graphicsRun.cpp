@@ -1680,6 +1680,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 		if (should_stop) {
 			gpu->m_gfx_cp->BufferWait();
+			gpu->m_renderer.ReadBackGpuModified();
 			// Deferred label writes still queued on the completion runner write the backing
 			// directly once commands are refused; finish them while this GuestGpu exists.
 			gpu->m_renderer.GetCommandScheduler().DrainPriorityOperations();
