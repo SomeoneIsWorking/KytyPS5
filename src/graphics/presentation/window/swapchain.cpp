@@ -25,7 +25,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -33,7 +32,6 @@
 #include <limits>
 #include <memory>
 #include <span>
-#include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -385,14 +383,6 @@ struct Presenter::Impl {
 		return image;
 	}
 	~Impl() {
-		if (pacer.joinable()) {
-			{
-				Common::LockGuard lock(present_mutex);
-				pacer_stopping = true;
-				pace_signal.Signal();
-			}
-			pacer.join();
-		}
 		present_scheduler.Wait(present_scheduler.CurrentTick() - 1);
 		for (auto* set: {&generated, &scaled}) {
 			for (auto& frame: *set) {
@@ -420,10 +410,6 @@ struct Presenter::Impl {
 	Generated GenerateFrame();
 	// `source` over all of `target`, filtered as the present would draw it.
 	void ScaleFrame(vk::CommandBuffer command, Frame& source, Frame& target);
-	// The game frame held back behind a generated one, shown now if it still is (under present_mutex).
-	void PresentDeferred();
-	// The pacer thread: shows the held-back game frame at real_due.
-	void Pace();
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -438,13 +424,6 @@ struct Presenter::Impl {
 	PresentFilter         scale_filter;
 	uint32_t              generated_next          = 0;
 	bool                  generated_unsupported   = false;
-	// The scaled game frame is shown at real_due (steady clock, ns) by the pacer, so the guest's
-	// flip completes without waiting for it. Under present_mutex.
-	Frame*                real_deferred  = nullptr;
-	int64_t               real_due       = 0;
-	bool                  pacer_stopping = false;
-	Common::CondVar       pace_signal;
-	std::thread           pacer;
 	std::atomic<uint64_t> presented_overlay_revision {0};
 };
 
@@ -584,7 +563,9 @@ void Swapchain::Create() {
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
-	switch (Config::GetPresentMode()) {
+	// Frame generation shows two images per rendered frame, one vblank each: only FIFO keeps both.
+	const auto mode = Fsr::FrameGenRequested() ? Config::PresentMode::Fifo : Config::GetPresentMode();
+	switch (mode) {
 		case Config::PresentMode::Mailbox:
 			create_info.presentMode = vk::PresentModeKHR::eMailbox;
 			break;
@@ -1411,10 +1392,6 @@ bool Presenter::PresentLastFrame() {
 	if (m_impl->layers[0].frame == nullptr && m_impl->layers[1].frame == nullptr) {
 		return false;
 	}
-	// A game frame held back by the pacer is still to be shown, with the overlay as it is then.
-	if (m_impl->real_deferred != nullptr) {
-		return true;
-	}
 	m_impl->Present();
 	return true;
 }
@@ -1444,7 +1421,6 @@ void Presenter::Present(Frame& frame) {
 
 void Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
-	m_impl->PresentDeferred();
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
 		m_impl->frames.ValidateForPresent(layer.frame);
@@ -1462,7 +1438,6 @@ void Presenter::ClearLayer(int bus) {
 		return;
 	}
 	Common::LockGuard lock(m_impl->present_mutex);
-	m_impl->PresentDeferred();
 	auto& layer = m_impl->layers[bus];
 	if (layer.frame != nullptr) {
 		m_impl->frames.Release(layer.frame);
@@ -1495,45 +1470,13 @@ void Presenter::Impl::Present() {
 		PresentHidden();
 		return;
 	}
-	PresentDeferred();
-	// ASTROHYBRID_FSRFG: the generated frame now, the game frame by the pacer once it is due.
+	// ASTROHYBRID_FSRFG: the generated frame, then the game frame, queued back to back. FIFO shows each
+	// for one vblank, and its full queue holds the flip, so 30 rendered frames fill 60 Hz evenly.
 	if (const auto frame = GenerateFrame(); frame.generated != nullptr && PresentSource(frame.generated)) {
-		real_deferred = frame.real;
-		real_due      = Fsr::RealFrameDue();
-		if (!pacer.joinable()) {
-			pacer = std::thread([this] { Pace(); });
-		}
-		pace_signal.Signal();
+		(void)PresentSource(frame.real);
 		return;
 	}
 	(void)PresentSource(layers[0].frame);
-}
-
-void Presenter::Impl::PresentDeferred() {
-	if (real_deferred == nullptr) {
-		return;
-	}
-	auto* frame   = real_deferred;
-	real_deferred = nullptr;
-	(void)PresentSource(frame);
-}
-
-void Presenter::Impl::Pace() {
-	Common::LockGuard lock(present_mutex);
-	while (!pacer_stopping) {
-		if (real_deferred == nullptr) {
-			pace_signal.Wait(&present_mutex);
-			continue;
-		}
-		const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-		                        std::chrono::steady_clock::now().time_since_epoch())
-		                        .count();
-		if (now < real_due) {
-			(void)pace_signal.WaitFor(&present_mutex, static_cast<uint32_t>((real_due - now + 999) / 1000));
-			continue;
-		}
-		PresentDeferred();
-	}
 }
 
 Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {

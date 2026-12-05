@@ -71,9 +71,6 @@ bool TagFrame(VkCommandBuffer, const FrameGen::ImageInput&, const FrameGen::Imag
 bool Generate(VkCommandBuffer, uint64_t, const PresentImage&, VkImage) {
 	return false;
 }
-int64_t RealFrameDue() {
-	return 0;
-}
 #else
 
 namespace {
@@ -150,8 +147,6 @@ struct State {
 	std::vector<RetiredContext> retired_contexts;
 	bool                        failed = false; // context creation failed for this display: off
 	uint64_t                    generated_frame = 0;
-	int64_t                     real_ns         = 0;     // the last new frame's Generate
-	double                      real_interval_ns = 0.0;  // between new frames, smoothed
 	int64_t                     generated_present_ns = 0;
 
 	// Frames.
@@ -987,12 +982,6 @@ bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkI
 	}
 	std::scoped_lock lock(s.context_mutex);
 	FreeRetiredContexts();
-	const auto now = NowNs();
-	if (s.real_ns != 0) {
-		const auto interval = static_cast<double>(now - s.real_ns);
-		s.real_interval_ns  = s.real_interval_ns == 0.0 ? interval : s.real_interval_ns + (interval - s.real_interval_ns) * 0.1;
-	}
-	s.real_ns = now;
 	s.real++;
 
 	Slot slot {};
@@ -1081,15 +1070,6 @@ bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkI
 	s.generated_frame = frame;
 	s.generated++;
 	return true;
-}
-
-int64_t RealFrameDue() {
-	auto&            s = Get();
-	std::scoped_lock lock(s.context_mutex);
-	// Half the interval between rendered frames after this one reached Generate, so the real frame
-	// lands midway between generated ones; a stall (a loading hitch) is not waited out.
-	const double half = std::clamp(s.real_interval_ns * 0.5, 0.0, 50e6);
-	return s.real_ns + static_cast<int64_t>(half);
 }
 
 #endif
