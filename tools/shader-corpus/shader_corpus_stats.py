@@ -2,9 +2,11 @@
 SPIR-V validity and host driver statistics of each.
 
 Inputs are .bin guest code dumps (ASTROHYBRID_SHADER_DUMP or guest-shader-diagnostic names; the
-stage comes from the name) or directories of them. Each shader is compiled by
-shader_recompiler_compute_tests --corpus-spirv-stats (one process per shader and setting, with
-null resources) and the SPIR-V is compiled on the host GPU by kyty_spirv_host_stats under
+stage comes from the name, the wave size from the dump's .wave file beside it, else wave64) or
+directories of them. A shader that does not compile shows the failing step instead of its
+validity ("skip dispatch": the translator drops the program, as the game would). Each shader is
+compiled by shader_recompiler_compute_tests --corpus-spirv-stats (one process per shader and
+setting, with null resources) and the SPIR-V is compiled on the host GPU by kyty_spirv_host_stats under
 RADV_DEBUG=shaderstats. Outputs: the table on stdout, <out>/stats.csv, and the .spv modules.
 """
 
@@ -57,6 +59,8 @@ def compile_spirv(tests, shader, spv, env):
         fields = line.split(",")
         if len(fields) >= 5 and fields[1] == "extra":
             words, validity = fields[3], fields[4]
+        elif len(fields) >= 3 and fields[1] == "error":
+            validity = fields[2]
     return validity, words
 
 
@@ -97,8 +101,8 @@ def main():
     after_env = dict(os.environ)
     for key in parse_env(args.before or DEFAULT_BEFORE):
         after_env.pop(key, None)
-    host_env = dict(os.environ, RADV_DEBUG="shaderstats", MESA_SHADER_CACHE_DISABLE="true",
-                    **parse_env(args.host_env))
+    host_env = dict(os.environ, RADV_DEBUG="shaderstats", MESA_SHADER_CACHE_DISABLE="true")
+    host_env.update(parse_env(args.host_env))
 
     rows = []
     device = ""
