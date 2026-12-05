@@ -16,11 +16,14 @@ struct DescriptorValue {
 	}
 };
 
-enum class UniformFillKind { None, Buffer, Image };
+// Copy: every invocation stores, at its own index, the formatted load of another buffer
+// (`source`) at that index; `resource` is the written buffer.
+enum class UniformFillKind { None, Buffer, Image, Copy };
 
 struct UniformFill {
 	UniformFillKind          kind         = UniformFillKind::None;
 	uint32_t                 resource     = 0;
+	uint32_t                 source       = 0;
 	std::array<uint32_t, 3> group_stride {};
 	uint32_t                 words        = 0;
 	uint32_t                 value        = 0;
