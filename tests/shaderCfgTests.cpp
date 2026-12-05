@@ -1,5 +1,6 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
@@ -14747,11 +14748,14 @@ void TestRegisteredShaderCodeIdentity() {
 
 // Shaders at 4 KiB-aligned addresses, prepared in turn, each see their own registration, before and
 // after one of them is registered again with different data (the per-thread shader map memo).
+// Four consecutive pages, like a draw's VS and PS, must stay in the memo together; seventeen pages,
+// more than its 16 slots, must share a slot and still return each address's own registration.
 void TestShaderMapMemoAlignedShaders() {
   struct alignas(4096) Page {
     std::array<uint32_t, 1024> words{};
   };
-  constexpr uint32_t Shaders = 4;
+  constexpr uint32_t Shaders = 17;
+  constexpr uint32_t Resident = 4;
   std::vector<Page> pages(Shaders);
   std::array<uint32_t, Shaders> scratch{};
   const auto map = [&](uint32_t index, uint32_t scratch_dwords) {
@@ -14770,20 +14774,33 @@ void TestShaderMapMemoAlignedShaders() {
     (void)PrepareProgram(regs, HW::ShaderRegisters{}, input);
     return input.scratch_size_dwords;
   };
-  const auto check_all = [&](const char* message) {
+  const auto check_rounds = [&](uint32_t count, const char* message) {
     for (uint32_t round = 0; round < 3; round++) {
-      for (uint32_t index = 0; index < Shaders; index++) {
+      for (uint32_t index = 0; index < count; index++) {
         Check(prepared_scratch(index) == scratch[index], message);
       }
     }
   };
+  const auto previous_sink = Profiler::Detail::g_event_sink.load();
+  Profiler::Detail::g_event_sink.store(Profiler::Detail::CounterSink::Thread);
+  const auto misses = [] { return Profiler::FrameEventTotal(Profiler::FrameEvent::ShaderMapMemoMisses); };
+  const auto hits = [] { return Profiler::FrameEventTotal(Profiler::FrameEvent::ShaderMapMemoHits); };
+
   for (uint32_t index = 0; index < Shaders; index++) {
     pages[index].words[0] = EncodeSopp(0x01); // s_endpgm
     map(index, 16u * (index + 1u));
   }
-  check_all("a 4 KiB-aligned shader was prepared with another shader's registration");
+  check_rounds(Resident, "a 4 KiB-aligned shader was prepared with another shader's registration");
+  const auto resident_misses = misses();
+  const auto resident_hits = hits();
+  check_rounds(Resident, "a 4 KiB-aligned shader was prepared with another shader's registration");
+  Check(misses() == resident_misses && hits() > resident_hits,
+        "consecutive 4 KiB-aligned shaders evicted each other from the shader map memo");
+
+  check_rounds(Shaders, "a shader sharing a memo slot was prepared with the other's registration");
   map(2, 1000);
-  check_all("a re-registered 4 KiB-aligned shader kept its previous registration");
+  check_rounds(Shaders, "a re-registered 4 KiB-aligned shader kept its previous registration");
+  Profiler::Detail::g_event_sink.store(previous_sink);
 }
 
 void TestComputeLdsAllocationIdentity() {
