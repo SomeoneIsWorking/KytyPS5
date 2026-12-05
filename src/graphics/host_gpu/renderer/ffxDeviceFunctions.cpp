@@ -7,8 +7,10 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics::Ffx {
@@ -32,7 +34,8 @@ inline constexpr std::array<const char*, LOGGED_COUNT> LOGGED_NAMES {KYTY_FFX_LO
 #undef KYTY_FFX_NAME
 
 // Measured on FSR 3.1.6 frame generation: 720 sets in all, allocated with the context, the largest with
-// 19 descriptors. These pool sizes cover that with room to spare.
+// 19 descriptors. FSR asks for 16,000 sets and 8,192,000 descriptors of each type (over 1 GB of video
+// memory on RADV); these sizes cover its use with room to spare, the larger ones tried first.
 inline constexpr std::array<uint32_t, 3> POOL_SETS {4096u, 2048u, 1024u};
 inline constexpr uint32_t                POOL_DESCRIPTORS_PER_SET = 32;
 
@@ -75,34 +78,57 @@ public:
 
 	static VkResult VKAPI_CALL CreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo* info,
 	                                                const VkAllocationCallbacks* allocator, VkDescriptorPool* pool) {
-		auto result = create_pool(device, info, allocator, pool);
-		if (result >= VK_SUCCESS || info == nullptr) {
+		if (info->maxSets <= POOL_SETS.back()) {
+			// A pool sized for its own sets (FSR's bindless pool) is made as asked.
+			const auto result = create_pool(device, info, allocator, pool);
+			LogFailure("vkCreateDescriptorPool", result);
 			return result;
 		}
-		std::string sizes;
-		for (uint32_t i = 0; i < info->poolSizeCount; i++) {
-			sizes += " " + std::to_string(info->pPoolSizes[i].type) + ":" + std::to_string(info->pPoolSizes[i].descriptorCount);
-		}
-		Log::WriteToConsoleAndLog(fmt::sprintf(
-		    "FSR: vkCreateDescriptorPool failed (VkResult %d): flags 0x%x, max sets %u, type:count%s\n",
-		    static_cast<int>(result), static_cast<unsigned>(info->flags), info->maxSets, sizes));
-		VkDescriptorPoolCreateInfo        smaller = *info;
+		VkDescriptorPoolCreateInfo        capped = *info;
 		std::vector<VkDescriptorPoolSize> pool_sizes(info->pPoolSizes, info->pPoolSizes + info->poolSizeCount);
-		smaller.pPoolSizes = pool_sizes.data();
+		capped.pPoolSizes = pool_sizes.data();
+		VkResult result   = VK_ERROR_INITIALIZATION_FAILED;
 		for (const uint32_t sets: POOL_SETS) {
-			smaller.maxSets    = std::min(info->maxSets, sets);
-			const uint64_t cap = static_cast<uint64_t>(smaller.maxSets) * POOL_DESCRIPTORS_PER_SET;
+			capped.maxSets     = std::min(info->maxSets, sets);
+			const uint64_t cap = static_cast<uint64_t>(capped.maxSets) * POOL_DESCRIPTORS_PER_SET;
 			for (uint32_t i = 0; i < info->poolSizeCount; i++) {
 				pool_sizes[i].descriptorCount =
 				    static_cast<uint32_t>(std::min<uint64_t>(info->pPoolSizes[i].descriptorCount, cap));
 			}
-			result = create_pool(device, &smaller, allocator, pool);
-			Log::WriteToConsoleAndLog(fmt::sprintf("FSR: descriptor pool with %u sets of up to %u descriptors of each type: VkResult %d\n",
-			                                       smaller.maxSets, POOL_DESCRIPTORS_PER_SET, static_cast<int>(result)));
+			result = create_pool(device, &capped, allocator, pool);
 			if (result >= VK_SUCCESS) {
-				break;
+				return result;
+			}
+			Log::WriteToConsoleAndLog(fmt::sprintf("FSR: descriptor pool with %u sets of up to %u descriptors of each type: VkResult %d\n",
+			                                       capped.maxSets, POOL_DESCRIPTORS_PER_SET, static_cast<int>(result)));
+		}
+		return result;
+	}
+
+	static void VKAPI_CALL DestroyDescriptorPool(VkDevice device, VkDescriptorPool pool,
+	                                             const VkAllocationCallbacks* allocator) {
+		{
+			std::scoped_lock lock(sets_mutex);
+			if (const auto it = pool_sets.find(pool); it != pool_sets.end()) {
+				sets_live -= it->second;
+				pool_sets.erase(it);
 			}
 		}
+		destroy_pool(device, pool, allocator);
+	}
+
+	static VkResult VKAPI_CALL FreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count,
+	                                              const VkDescriptorSet* sets) {
+		const auto result = free_sets(device, pool, count, sets);
+		if (result >= VK_SUCCESS) {
+			std::scoped_lock lock(sets_mutex);
+			if (const auto it = pool_sets.find(pool); it != pool_sets.end()) {
+				const uint32_t freed = std::min(it->second, count);
+				it->second -= freed;
+				sets_live -= freed;
+			}
+		}
+		LogFailure("vkFreeDescriptorSets", result);
 		return result;
 	}
 
@@ -110,7 +136,9 @@ public:
 	                                                  VkDescriptorSet* sets) {
 		const auto result = allocate_sets(device, info, sets);
 		if (result >= VK_SUCCESS) {
-			sets_allocated.fetch_add(info->descriptorSetCount);
+			std::scoped_lock lock(sets_mutex);
+			pool_sets[info->descriptorPool] += info->descriptorSetCount;
+			sets_live += info->descriptorSetCount;
 		} else {
 			descriptor_failures.fetch_add(1);
 			LogFailure("vkAllocateDescriptorSets", result);
@@ -146,6 +174,8 @@ public:
 			wrap("vkCreateGraphicsPipelines", create_graphics, &CreateGraphicsPipelines);
 			wrap("vkCreateDescriptorPool", create_pool, &CreateDescriptorPool);
 			wrap("vkAllocateDescriptorSets", allocate_sets, &AllocateDescriptorSets);
+			wrap("vkDestroyDescriptorPool", destroy_pool, &DestroyDescriptorPool);
+			wrap("vkFreeDescriptorSets", free_sets, &FreeDescriptorSets);
 			wrap("vkCreateDescriptorSetLayout", create_layout, &CreateDescriptorSetLayout);
 #define KYTY_FFX_WRAP(index, call)                                                                       \
 	if (std::strcmp(name, #call) == 0) {                                                                 \
@@ -172,9 +202,13 @@ public:
 	inline static PFN_vkCreateGraphicsPipelines           create_graphics = nullptr;
 	inline static PFN_vkCreateDescriptorPool              create_pool     = nullptr;
 	inline static PFN_vkAllocateDescriptorSets            allocate_sets   = nullptr;
+	inline static PFN_vkDestroyDescriptorPool             destroy_pool    = nullptr;
+	inline static PFN_vkFreeDescriptorSets                free_sets       = nullptr;
 	inline static PFN_vkCreateDescriptorSetLayout         create_layout   = nullptr;
 	inline static std::array<PFN_vkVoidFunction, LOGGED_COUNT> logged_original {};
-	inline static std::atomic<uint32_t>                   sets_allocated {0};
+	inline static std::mutex                                     sets_mutex;
+	inline static std::unordered_map<VkDescriptorPool, uint32_t> pool_sets;
+	inline static uint32_t                                       sets_live = 0;
 	inline static std::atomic<uint32_t>                   largest_layout {0};
 	inline static std::atomic<uint32_t>                   descriptor_failures {0};
 };
@@ -185,8 +219,9 @@ PFN_vkGetDeviceProcAddr DeviceFunctions::ProcAddr() {
 	return &Wrappers::ProcAddr;
 }
 
-uint32_t DeviceFunctions::SetsAllocated() {
-	return Wrappers::sets_allocated.load();
+uint32_t DeviceFunctions::SetsLive() {
+	std::scoped_lock lock(Wrappers::sets_mutex);
+	return Wrappers::sets_live;
 }
 
 uint32_t DeviceFunctions::LargestLayout() {

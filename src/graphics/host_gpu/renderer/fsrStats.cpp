@@ -92,7 +92,7 @@ void Summary(int64_t now) {
 	    std::sqrt(variance) / 1e6, p50 / 1e6, p99 / 1e6, minimum / 1e6, maximum / 1e6,
 	    static_cast<unsigned long long>(FrameInputs::TakeTagCount()), last.width, last.height, last.jitter[0],
 	    last.jitter[1], last.frame_ms, last.camera.near_plane, last.camera.far_plane,
-	    last.camera.fov_vertical * DEGREES_PER_RAD, Ffx::DeviceFunctions::SetsAllocated(),
+	    last.camera.fov_vertical * DEGREES_PER_RAD, Ffx::DeviceFunctions::SetsLive(),
 	    static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(budget >> 20)));
 	S::real = S::generated = S::presents = 0;
 	S::skips                             = {};
