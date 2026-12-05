@@ -4295,7 +4295,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	vk::ImageAspectFlags feedback_aspects;
 	// KYTY_DRAW_PREP_BINDINGS statics: the plan's program flags and scissor union.
 	const bool plan_statics = plan_stages && plan->statics_valid;
-	RenderState rendering;
+	// A continuation reads the record's rendering state in place (it records no new run, so m_run
+	// keeps it to the end of the draw); any other draw owns a copy, since DrawRunRecordDraw may
+	// swap m_run away (DrawRunKeep) before it records.
+	std::optional<RenderState> acquired;
 	// KYTY_DRAW_RUN=verify: the continuation's skipped acquisition and transitions must be no-ops.
 	const bool run_verify_images   = m_run_verify && DrawRunImagesUnchanged(false);
 	const auto run_transitions     = m_run_verify ? Image::RecordedTransitions() : uint64_t {0};
@@ -4324,7 +4327,6 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// KYTY_DRAW_RUN continuation: the attachments were acquired, claimed and transitioned by the
 		// previous draw of the run, for the same targets, scissors and textures (no feedback), and
 		// are still in that state (DrawRunImagesUnchanged).
-		rendering              = m_run.rendering;
 		m_depth_feedback.valid = false;
 	} else {
 		// KYTY_DRAW_RUN_ACQUIRE: the same targets and scissor union right after the recorded draw, in
@@ -4340,18 +4342,18 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			OwnedCounters::Add(DrawRun::GetTotals().acquire_reused, 1);
 		}
 		if (acquire_reuse && DrawRun::GetMode() == DrawRun::Mode::On) {
-			rendering              = m_run.rendering;
+			acquired               = m_run.rendering;
 			m_depth_feedback.valid = false;
 		} else {
 			const auto acquire_transitions =
 			    acquire_reuse ? Image::RecordedTransitions() : uint64_t {0};
-			rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count,
-			                                 state.depth_info, feedback_aspects, stages,
-			                                 bounded ? &written : nullptr);
+			acquired = AcquireRenderTargets(buffer, state.color_info, state.color_count,
+			                                state.depth_info, feedback_aspects, stages,
+			                                bounded ? &written : nullptr);
 			if (acquire_reuse) {
 				// Verify mode: the acquisition a reuse skips must have been a repeat.
 				DrawRun::CountVerifyCheck();
-				if (!(rendering == m_run.rendering) || feedback_aspects) {
+				if (!(*acquired == m_run.rendering) || feedback_aspects) {
 					DrawRun::ReportMismatch("reused acquisition's rendering state");
 				}
 				if (Image::RecordedTransitions() != acquire_transitions) {
@@ -4370,6 +4372,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			}
 		}
 	}
+	const RenderState& rendering = m_run_active ? m_run.rendering : *acquired;
 	CommitStats::StepMark(CommitStats::Step::Acquire);
 	CommitStats::Mark(CommitStats::Phase::AcquireTargets);
 
