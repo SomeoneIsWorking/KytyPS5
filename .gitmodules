@@ -42,3 +42,7 @@
 [submodule "3rdparty/imgui"]
 	path = 3rdparty/imgui
 	url = https://github.com/ocornut/imgui.git
+[submodule "3rdparty/FidelityFX-SDK"]
+	path = 3rdparty/FidelityFX-SDK
+	url = https://github.com/SomeoneIsWorking/FidelityFX-SDK.git
+	branch = astrobot

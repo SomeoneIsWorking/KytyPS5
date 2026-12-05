@@ -1,8 +1,5 @@
 #include "graphics/host_gpu/renderer/fsr.h"
 
-#include "common/emulatorConfig.h"
-#include "graphics/presentation/window/windowFit.h"
-
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -19,22 +16,11 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
-#if KYTY_FFX
-// AMD FSR SDK 2.4 (KYTY_FFX_SDK_DIR: api/include and framegeneration/include).
+#if KYTY_FFX_FRAMEGEN
+// AMD FSR 3.1 frame generation, built from 3rdparty/FidelityFX-SDK (Kits/FidelityFX/linux).
 #include <ffx_api.h>
 #include <ffx_api_types.h>
 #include <ffx_framegeneration.h>
-#include <vk/ffx_api_framegeneration_vk.h>
 #include <vk/ffx_api_vk.h>
 #endif
 
@@ -55,14 +41,12 @@ bool FrameGenRequested() {
 	return requested;
 }
 
-#if !KYTY_FFX
+#if !KYTY_FFX_FRAMEGEN
 
-uint32_t ExtraQueues(uint32_t, uint32_t) {
-	return 0;
-}
-void OnDeviceReady(const DeviceInfo&) {
+void OnDeviceCreated(VkPhysicalDevice, const VkDeviceCreateInfo&) {}
+void OnDeviceReady(VkPhysicalDevice, VkDevice) {
 	if (FrameGenRequested()) {
-		std::printf("FSR FG: not built in (KYTY_FFX_SDK_DIR)\n");
+		std::printf("FSR FG: not built in (KYTY_FFX_FRAMEGEN)\n");
 	}
 }
 bool FrameGenActive() {
@@ -72,8 +56,7 @@ void RenderSubmitted(uint64_t) {}
 uint64_t CurrentFrame() {
 	return 0;
 }
-void PresentStart(uint64_t) {}
-void PresentEnd(uint64_t) {}
+void   PresentEnd() {}
 double ShownPerGameFrame() {
 	return 1.0;
 }
@@ -85,35 +68,12 @@ bool TagFrame(VkCommandBuffer, const FrameGen::ImageInput&, const FrameGen::Imag
               uint32_t) {
 	return false;
 }
-bool CreateSwapchain(const VkSwapchainCreateInfoKHR&, VkSwapchainKHR*) {
+bool Generate(VkCommandBuffer, uint64_t, const PresentImage&, VkImage) {
 	return false;
 }
-bool OwnsSwapchain(VkSwapchainKHR) {
-	return false;
-}
-void DestroySwapchain(VkSwapchainKHR) {}
-VkResult GetSwapchainImages(VkSwapchainKHR, uint32_t*, VkImage*) {
-	return VK_ERROR_INITIALIZATION_FAILED;
-}
-VkResult AcquireNextImage(VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*) {
-	return VK_ERROR_INITIALIZATION_FAILED;
-}
-VkResult QueuePresent(VkQueue, const VkPresentInfoKHR*) {
-	return VK_ERROR_INITIALIZATION_FAILED;
-}
-uint64_t NoteDisplayFrame(uint64_t, VkFormat, uint32_t, uint32_t) {
+int64_t RealFrameDue() {
 	return 0;
 }
-bool HudlessDraw(uint64_t, uint32_t, uint32_t, bool) {
-	return false;
-}
-bool DisplayAddress(uint64_t) {
-	return false;
-}
-void CaptureHudless(VkCommandBuffer, VkImage, VkFormat, uint32_t, uint32_t, VkImageLayout, VkAccessFlags, uint64_t) {}
-void HudlessUnavailable() {}
-void SetPresentHudless(uint64_t) {}
-
 #else
 
 namespace {
@@ -138,73 +98,61 @@ struct Slot {
 	    camera_forward[3] {0, 0, -1};
 };
 
-// HUD-less colour: an image of the swapchain's size and format, or the copy of a display buffer in
-// the presenter's frame format it is scaled from.
-struct HudImage {
-	VkImage        image  = VK_NULL_HANDLE;
-	VkDeviceMemory memory = VK_NULL_HANDLE;
-	uint32_t       width = 0, height = 0;
-	VkFormat       format  = VK_FORMAT_UNDEFINED;
-	uint64_t       serial  = 0; // the token of the copy it holds (0: none)
-	uint64_t       address = 0; // the display buffer it was taken from
-};
-constexpr uint32_t HUD_COUNT = 4;
+enum class Skip : uint32_t { NoInputs, Format, NoContext, Prepare, Dispatch, Count };
+constexpr std::array<const char*, static_cast<size_t>(Skip::Count)> SKIP_NAMES {"no-inputs", "format", "no-context", "prepare",
+                                                                               "dispatch"};
 
-// A run of draws into one colour target, for the log's description of the end of a frame.
-struct HudRun {
-	uint64_t address = 0;
-	uint32_t width = 0, height = 0;
-	uint32_t opaque = 0, blended = 0;
-	bool     display = false;
-	bool     copy    = false;
+// What the application enabled on its device, as FSR's backend reads it
+// (ffxCreateBackendVKEnabledDeviceDesc): the extension names and the feature structures FSR looks at,
+// copied out of the device's create info and chained again.
+struct EnabledDevice {
+	std::vector<std::string>                    extension_names;
+	std::vector<const char*>                    extensions;
+	VkPhysicalDeviceVulkan12Features            features12 {};
+	VkPhysicalDeviceVulkan13Features            features13 {};
+	VkPhysicalDeviceShaderFloat16Int8Features   float16 {};
+	VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size {};
+	VkPhysicalDeviceSynchronization2Features    synchronization2 {};
+	VkPhysicalDeviceDescriptorIndexingFeatures  descriptor_indexing {};
+	VkPhysicalDeviceCoherentMemoryFeaturesAMD   coherent_memory {};
+	VkBaseOutStructure*                         chain = nullptr;
 };
-constexpr uint32_t HUD_RUNS = 10;
 
-enum class Skip : uint32_t { NoInputs, Repeat, NoContext, Prepare, Dispatch, Larger, Count };
-constexpr std::array<const char*, static_cast<size_t>(Skip::Count)> SKIP_NAMES {"no-inputs", "repeat", "no-context",
-                                                                               "prepare", "dispatch", "above-display"};
+// A frame generation context and what it was created for.
+struct Context {
+	ffxContext context = nullptr;
+	uint32_t   display_width = 0, display_height = 0;
+	uint32_t   max_render_width = 0, max_render_height = 0;
+	VkFormat   format = VK_FORMAT_UNDEFINED;
+	bool       hdr    = false;
+};
+// A replaced context, freed once the commands that used it are complete (fsr.h: Generate).
+struct RetiredContext {
+	ffxContext context     = nullptr;
+	uint32_t   generations = 0; // Generate calls until it is freed
+};
 
 struct State {
-	// Library.
-	bool                 library_tried = false;
-	HMODULE              module        = nullptr;
-	PfnFfxCreateContext  create        = nullptr;
-	PfnFfxDestroyContext destroy       = nullptr;
-	PfnFfxConfigure      configure     = nullptr;
-	PfnFfxQuery          query         = nullptr;
-	PfnFfxDispatch       dispatch      = nullptr;
-
-	// Device.
-	DeviceInfo        device;
+	struct Device {
+		VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+		VkDevice         device          = VK_NULL_HANDLE;
+	};
+	Device            device;
+	EnabledDevice     enabled;
 	bool              depth_inverted = false;
 	float             jitter_sign    = 1.0f;
-	bool              async          = true;
 	bool              debug          = false;
 	std::atomic<bool> frame_gen_active {false};
 
-	// Swapchain and frame generation contexts (context_mutex).
-	std::mutex                                     context_mutex;
-	ffxCreateContextDescFrameGenerationSwapChainVK        swapchain_desc {};
-	ffxCreateContextDescFrameGenerationSwapChainVersionVK swapchain_version {};
-	ffxContext                                     swapchain_context = nullptr;
-	VkSwapchainKHR                                 swapchain         = VK_NULL_HANDLE;
-	ffxQueryDescSwapchainReplacementFunctionsVK    functions {};
-	VkExtent2D                                     display {};
-	VkFormat                                       display_format = VK_FORMAT_UNDEFINED;
-	bool                                           display_hdr    = false;
-	ffxCreateBackendVKDesc                         frame_gen_backend {};
-	ffxCreateContextDescFrameGeneration            frame_gen_desc {};
-	ffxCreateContextDescFrameGenerationVersion     frame_gen_version {};
-	ffxContext                                     frame_gen_context = nullptr;
-	bool                                           frame_gen_failed  = false;
-	bool                                           frame_gen_versions_queried = false;
-	bool                                           cap_render_to_display      = false;
-	std::vector<uint64_t>                          frame_gen_version_ids;
-	std::vector<std::string>                       frame_gen_version_names;
-	bool                                           first_configure   = true;
-	uint64_t                                       configured_frame  = 0;
-	uint64_t                                       generated_frame   = 0;
-	bool                                           present_generated = false;
+	// Present thread (context_mutex).
+	std::mutex                  context_mutex;
+	Context                     current;
+	std::vector<RetiredContext> retired_contexts;
+	bool                        failed = false; // context creation failed for this display: off
+	uint64_t                    generated_frame = 0;
+	int64_t                     real_ns         = 0;     // the last new frame's Generate
+	double                      real_interval_ns = 0.0;  // between new frames, smoothed
+	int64_t                     generated_present_ns = 0;
 
 	// Frames.
 	std::atomic<uint64_t>        cp_frame {0};
@@ -218,31 +166,6 @@ struct State {
 	VkDeviceMemory staging_memory = VK_NULL_HANDLE;
 	VkDeviceSize   staging_size   = 0;
 
-	// HUD-less colour. Render thread (under the render mutex) unless noted.
-	bool                            hud_enabled = true;
-	std::atomic<uint32_t>           hud_display_width {0}, hud_display_height {0}, hud_display_format {0};
-	std::array<uint64_t, 4>         hud_addresses {}; // the display buffers flipped lately
-	uint32_t                        hud_address_next = 0;
-	VkFormat                        hud_frame_format = VK_FORMAT_UNDEFINED; // the presenter's frame
-	uint32_t                        hud_frame_width = 0, hud_frame_height = 0;
-	uint64_t                        hud_opaque_address = 0; // since the last flip: an unblended draw there
-	bool                            hud_tried          = false;
-	uint64_t                        hud_captured       = 0; // since the last flip: the copy's token
-	uint64_t                        hud_captured_address = 0;
-	std::mutex                      hud_mutex; // the ring's entries (render and present threads)
-	std::array<HudImage, HUD_COUNT> hud_ring {};
-	uint32_t                        hud_next   = 0;
-	uint64_t                        hud_serial = 0;
-	HudImage                        hud_source;
-	std::vector<HudImage>           hud_retired; // replaced by another size; freed with the process
-	HudImage                        present_hud; // present thread: the next present's
-	std::atomic<uint64_t>           hud_copies {0}, hud_unavailable {0};
-	uint64_t                        hud_used = 0; // context_mutex
-	std::array<HudRun, HUD_RUNS>    hud_runs {};
-	uint32_t                        hud_run_total = 0;
-	std::array<uint64_t, 16>        hud_tails {}; // frame ends already described in the log
-	uint32_t                        hud_tail_count = 0;
-
 	// Camera (camera_mutex).
 	std::mutex            camera_mutex;
 	std::atomic<bool>     camera_wanted {true};
@@ -252,9 +175,13 @@ struct State {
 
 	// Statistics (present thread, except the atomics).
 	std::atomic<uint64_t>                                  tags {0};
-	uint64_t                                               presents = 0, generated = 0;
+	uint64_t                                               real = 0, generated = 0, presents = 0;
 	std::array<uint64_t, static_cast<size_t>(Skip::Count)> skips {};
 	std::atomic<double>                                    shown_ratio {1.0};
+	int64_t                                                present_ns = 0; // the last present's end
+	double                                                 interval_sum = 0.0, interval_squares = 0.0;
+	double                                                 interval_min = 0.0, interval_max = 0.0;
+	uint64_t                                               intervals = 0;
 	int64_t                                                print_ns = 0;
 	uint32_t                                               errors_logged = 0;
 };
@@ -262,29 +189,6 @@ struct State {
 State& Get() {
 	static State state;
 	return state;
-}
-
-thread_local int t_queue_locked = 0;
-
-// The game queue is externally synchronized by GraphicContext::queue_mutex.
-struct QueueScope {
-	QueueScope() {
-		if (t_queue_locked++ == 0 && Get().device.queue_lock != nullptr) {
-			Get().device.queue_lock(true);
-		}
-	}
-	~QueueScope() {
-		if (--t_queue_locked == 0 && Get().device.queue_lock != nullptr) {
-			Get().device.queue_lock(false);
-		}
-	}
-	QueueScope(const QueueScope&)            = delete;
-	QueueScope& operator=(const QueueScope&) = delete;
-};
-
-VkResult SubmitGameQueue(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
-	QueueScope lock;
-	return VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit(Get().device.game_queue, count, submits, fence);
 }
 
 // FSR's Vulkan backend asks for some functions by their extension names (it calls
@@ -485,81 +389,6 @@ void Message(uint32_t type, const wchar_t* message) {
 		std::printf("FSR FG runtime %s: %ls\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", message);
 		std::fflush(stdout);
 	}
-}
-
-std::string ModuleFolder() {
-	HMODULE self = nullptr;
-	char    path[MAX_PATH] {};
-	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-	                       reinterpret_cast<LPCSTR>(&ModuleFolder), &self) == 0 ||
-	    GetModuleFileNameA(self, path, MAX_PATH) == 0) {
-		return ".";
-	}
-	std::string text(path);
-	const auto  slash = text.find_last_of("\\/");
-	return slash == std::string::npos ? std::string(".") : text.substr(0, slash);
-}
-
-bool LoadFfx() {
-	auto& s = Get();
-	if (s.library_tried) {
-		return s.dispatch != nullptr;
-	}
-	s.library_tried        = true;
-	const char*       path = std::getenv("ASTROHYBRID_FSR_PATH");
-	const std::string folder = path != nullptr && path[0] != '\0' ? std::string(path) : ModuleFolder();
-	const std::string dll    = folder + "\\amd_fidelityfx_loader_vk.dll";
-	// The effect itself: the loader looks for it next to the game's executable and next to itself.
-	const std::string effect = folder + "\\amd_fidelityfx_framegeneration_vk.dll";
-	if (GetFileAttributesA(effect.c_str()) == INVALID_FILE_ATTRIBUTES) {
-		std::printf("FSR FG: %s is missing: off\n", effect.c_str());
-		std::fflush(stdout);
-		return false;
-	}
-	// The same loader as FSR upscaling (fsr.inc) when both are on: one module, separate contexts.
-	s.module = LoadLibraryExA(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-	if (s.module == nullptr) {
-		std::printf("FSR FG: cannot load %s (%lu): off\n", dll.c_str(), GetLastError());
-		std::fflush(stdout);
-		return false;
-	}
-	const auto symbol = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(s.module, name)); };
-	s.create    = reinterpret_cast<PfnFfxCreateContext>(symbol("ffxCreateContext"));
-	s.destroy   = reinterpret_cast<PfnFfxDestroyContext>(symbol("ffxDestroyContext"));
-	s.configure = reinterpret_cast<PfnFfxConfigure>(symbol("ffxConfigure"));
-	s.query     = reinterpret_cast<PfnFfxQuery>(symbol("ffxQuery"));
-	auto dispatch = reinterpret_cast<PfnFfxDispatch>(symbol("ffxDispatch"));
-	if (s.create == nullptr || s.destroy == nullptr || s.configure == nullptr || s.query == nullptr ||
-	    dispatch == nullptr) {
-		std::printf("FSR FG: %s lacks an entry point: off\n", dll.c_str());
-		std::fflush(stdout);
-		return false;
-	}
-	s.dispatch = dispatch;
-	if (const char* value = std::getenv("ASTROHYBRID_FSR_DEPTH_INVERTED"); value != nullptr) {
-		s.depth_inverted = std::strcmp(value, "0") != 0;
-	} else if (const char* dlss = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED"); dlss != nullptr) {
-		s.depth_inverted = std::strcmp(dlss, "0") != 0;
-	}
-	if (const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN"); value != nullptr) {
-		s.jitter_sign = std::strtof(value, nullptr) < 0 ? -1.0f : 1.0f;
-	}
-	s.async       = !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "0");
-	s.debug       = EnvIs("ASTROHYBRID_FSRFG_DEBUG", "1");
-	s.hud_enabled = !EnvIs("ASTROHYBRID_FSRFG_HUD", "0");
-	ffxConfigureDescGlobalDebug debug {};
-	debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
-	debug.effectId    = FFX_API_EFFECT_ID_FRAMEGENERATION;
-	debug.fpMessage   = &Message;
-	debug.debugLevel  = s.debug ? FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE : FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
-	const auto debug_result = s.configure(nullptr, &debug.header);
-	if (s.debug) {
-		std::printf("FSR FG: runtime messages configured (%u)\n", static_cast<unsigned>(debug_result));
-	}
-	std::printf("FSR FG: %s loaded (depth inverted %d, jitter sign %+.0f)\n", dll.c_str(), s.depth_inverted ? 1 : 0,
-	            static_cast<double>(s.jitter_sign));
-	std::fflush(stdout);
-	return true;
 }
 
 FfxApiResource Resource(VkImage image, uint32_t format, uint32_t width, uint32_t height, uint32_t usage,
@@ -793,65 +622,6 @@ void FillCamera(Slot& slot) {
 	s.camera_wanted.store(true, std::memory_order_release);
 }
 
-// ---- HUD-less colour. ----
-
-// The image in this format and size. A replaced image is retired, not destroyed: a submitted
-// command buffer may still use it.
-bool EnsureHudImage(HudImage& image, VkFormat format, uint32_t width, uint32_t height) {
-	auto& s = Get();
-	if (image.image != VK_NULL_HANDLE && image.format == format && image.width == width && image.height == height) {
-		return true;
-	}
-	if (image.image != VK_NULL_HANDLE) {
-		s.hud_retired.push_back(image);
-	}
-	image = {};
-	if (!CreateImage(format, width, height, image.image, image.memory)) {
-		image = {};
-		return false;
-	}
-	image.format = format;
-	image.width  = width;
-	image.height = height;
-	return true;
-}
-
-// Once per kind of frame end: the last colour targets drawn into before the flip, with their
-// unblended (o) and blended (b) draws, the display buffers (D) and where the copy was taken.
-void LogFrameTail(uint64_t address, uint32_t width, uint32_t height, bool copied) {
-	auto&          s     = Get();
-	const uint32_t first = s.hud_run_total > HUD_RUNS ? s.hud_run_total - HUD_RUNS : 0;
-	uint64_t       hash  = 1469598103934665603ull;
-	const auto     mix   = [&hash](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
-	for (uint32_t i = first; i < s.hud_run_total; i++) {
-		const auto& run = s.hud_runs[i % HUD_RUNS];
-		mix((static_cast<uint64_t>(run.width) << 32) | run.height);
-		mix((run.display ? 1u : 0u) | (run.opaque != 0 ? 2u : 0u) | (run.blended != 0 ? 4u : 0u) | (run.copy ? 8u : 0u));
-	}
-	mix(copied ? 3 : 2);
-	for (uint32_t i = 0; i < s.hud_tail_count; i++) {
-		if (s.hud_tails[i] == hash) {
-			return;
-		}
-	}
-	if (s.hud_tail_count >= s.hud_tails.size()) {
-		return;
-	}
-	s.hud_tails[s.hud_tail_count++] = hash;
-	std::string text;
-	for (uint32_t i = first; i < s.hud_run_total; i++) {
-		const auto& run = s.hud_runs[i % HUD_RUNS];
-		char        part[96];
-		std::snprintf(part, sizeof(part), "%s%s%ux%u o%u b%u%s", text.empty() ? "" : " > ", run.display ? "D " : "",
-		              run.width, run.height, run.opaque, run.blended, run.copy ? " (copy)" : "");
-		text += part;
-	}
-	std::printf("FSR FG: frame end before the flip of %llx (%ux%u), HUD-less copy %s: %s\n",
-	            static_cast<unsigned long long>(address), width, height, copied ? "taken" : "not taken",
-	            text.empty() ? "no draws" : text.c_str());
-	std::fflush(stdout);
-}
-
 void LogError(const char* what, ffxReturnCode_t code) {
 	auto& s = Get();
 	if (s.errors_logged < 40) {
@@ -860,285 +630,6 @@ void LogError(const char* what, ffxReturnCode_t code) {
 		std::fflush(stdout);
 	}
 }
-
-// ---- Frame generation (context_mutex held). ----
-
-// Frame generation is turned off on the swapchain first (that waits for the interpolation and
-// composition work that uses the context), then the context is destroyed.
-void DestroyFrameGenContext() {
-	auto& s = Get();
-	if (s.frame_gen_context != nullptr) {
-		ffxConfigureDescFrameGeneration off {};
-		off.header.type            = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-		off.swapChain              = reinterpret_cast<void*>(s.swapchain);
-		off.frameGenerationEnabled = false;
-		(void)s.configure(&s.frame_gen_context, &off.header);
-		(void)s.destroy(&s.frame_gen_context, nullptr);
-		s.frame_gen_context = nullptr;
-	}
-}
-
-void EnsureFrameGenContext(uint32_t render_width, uint32_t render_height) {
-	auto& s = Get();
-	if (s.swapchain_context == nullptr || s.frame_gen_failed) {
-		return;
-	}
-	if (s.frame_gen_context != nullptr && g_ffx_descriptor_failures.load() != 0) {
-		// FSR failed to allocate descriptor sets after its context was created: stop before it hangs.
-		QueueScope                                               queue;
-		ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait {};
-		wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
-		(void)s.dispatch(&s.swapchain_context, &wait.header);
-		DestroyFrameGenContext();
-		s.frame_gen_failed = true;
-		std::printf("FSR FG: FSR could not allocate descriptor sets while running; frame generation off\n");
-		std::fflush(stdout);
-		return;
-	}
-	// A context for a render size above the display size (the game's 3840x2160 menu passes in a
-	// smaller window) is asked for as before. If creating one fails, the display size is the cap
-	// from then on instead of turning generation off for the session: larger frames are shown as
-	// they are (Skip::Larger).
-	if (s.cap_render_to_display && (render_width > s.display.width || render_height > s.display.height)) {
-		return;
-	}
-	const uint32_t max_width  = s.cap_render_to_display ? s.display.width : std::max(s.display.width, render_width);
-	const uint32_t max_height = s.cap_render_to_display ? s.display.height : std::max(s.display.height, render_height);
-	if (s.frame_gen_context != nullptr && s.frame_gen_desc.maxRenderSize.width >= render_width &&
-	    s.frame_gen_desc.maxRenderSize.height >= render_height) {
-		return;
-	}
-	if (s.frame_gen_context != nullptr) {
-		// A larger render size: nothing of the old context may be in flight.
-		QueueScope                                           queue;
-		ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait {};
-		wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
-		(void)s.dispatch(&s.swapchain_context, &wait.header);
-		DestroyFrameGenContext();
-	}
-	s.frame_gen_backend                                = {};
-	s.frame_gen_backend.header.type                    = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-	s.frame_gen_backend.deviceContext.vkDevice         = s.device.device;
-	s.frame_gen_backend.deviceContext.vkPhysicalDevice = s.device.physical_device;
-	s.frame_gen_backend.deviceContext.vkDeviceProcAddr = &DeviceProcAddr;
-
-	// The runtime may offer several frame generation versions; the newest can need hardware other
-	// vendors lack (context creation then fails with FFX_API_RETURN_ERROR_RUNTIME_ERROR, as on Intel
-	// Arc). Each offered version is tried, newest first; ASTROHYBRID_FSRFG_VERSION=<prefix> picks
-	// one (e.g. "3.1"). Without async workload support last, for drivers that refuse it.
-	if (!s.frame_gen_versions_queried) {
-		s.frame_gen_versions_queried = true;
-		uint64_t                count = 0;
-		ffxQueryDescGetVersions query {};
-		query.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-		query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-		query.device         = &s.frame_gen_backend.deviceContext;
-		query.outputCount    = &count;
-		if (s.query != nullptr && s.query(nullptr, &query.header) == FFX_API_RETURN_OK && count > 0) {
-			std::vector<uint64_t>    ids(count);
-			std::vector<const char*> names(count);
-			query.versionIds   = ids.data();
-			query.versionNames = names.data();
-			(void)s.query(nullptr, &query.header);
-			const char* wanted = std::getenv("ASTROHYBRID_FSRFG_VERSION");
-			std::string offered;
-			for (uint64_t i = 0; i < count; i++) {
-				const std::string name = names[i] != nullptr ? names[i] : "?";
-				offered += (i == 0 ? "" : ", ") + name;
-				if (wanted != nullptr && wanted[0] != '\0' && std::strcmp(wanted, "auto") != 0 &&
-				    name.compare(0, std::strlen(wanted), wanted) != 0) {
-					continue;
-				}
-				s.frame_gen_version_ids.push_back(ids[i]);
-				s.frame_gen_version_names.push_back(name);
-			}
-			std::printf("FSR FG: frame generation versions offered: %s (ASTROHYBRID_FSRFG_VERSION=%s)\n",
-			            offered.c_str(), wanted != nullptr ? wanted : "auto");
-		} else {
-			std::printf("FSR FG: the runtime lists no frame generation versions; using its default\n");
-		}
-		std::fflush(stdout);
-	}
-
-	struct Attempt {
-		int  version; // index into frame_gen_version_ids, -1: the runtime's default
-		bool async_workload;
-	};
-	std::vector<Attempt> attempts;
-	if (s.frame_gen_version_ids.empty()) {
-		attempts.push_back({-1, true});
-	}
-	for (size_t i = 0; i < s.frame_gen_version_ids.size(); i++) {
-		attempts.push_back({static_cast<int>(i), true});
-	}
-	const size_t with_async = attempts.size();
-	for (size_t i = 0; i < with_async; i++) {
-		attempts.push_back({attempts[i].version, false});
-	}
-
-	ffxReturnCode_t    result = FFX_API_RETURN_ERROR;
-	ffxOverrideVersion override_version {};
-	for (const auto& attempt: attempts) {
-		// Since SDK 2.1 the version structure is required (without it the newer API is refused).
-		s.frame_gen_version              = {};
-		s.frame_gen_version.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
-		s.frame_gen_version.header.pNext = &s.frame_gen_backend.header;
-		s.frame_gen_version.version      = FFX_FRAMEGENERATION_VERSION;
-		s.frame_gen_backend.header.pNext = nullptr;
-		if (attempt.version >= 0) {
-			override_version             = {};
-			override_version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-			override_version.versionId   = s.frame_gen_version_ids[static_cast<size_t>(attempt.version)];
-			s.frame_gen_backend.header.pNext = &override_version.header;
-		}
-		s.frame_gen_desc              = {};
-		s.frame_gen_desc.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-		s.frame_gen_desc.header.pNext = &s.frame_gen_version.header;
-		s.frame_gen_desc.flags = (attempt.async_workload ? FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT : 0u) |
-		                         FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION |
-		                         (s.depth_inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) |
-		                         (s.display_hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
-		                         (s.debug ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
-		s.frame_gen_desc.displaySize      = {s.display.width, s.display.height};
-		s.frame_gen_desc.maxRenderSize    = {max_width, max_height};
-		s.frame_gen_desc.backBufferFormat = ffxApiGetSurfaceFormatVK(s.display_format);
-		s.frame_gen_context               = nullptr;
-		g_ffx_descriptor_failures.store(0);
-		result = s.create(&s.frame_gen_context, &s.frame_gen_desc.header, nullptr);
-		const char* name = attempt.version >= 0 ? s.frame_gen_version_names[static_cast<size_t>(attempt.version)].c_str()
-		                                        : "default";
-		if (result == FFX_API_RETURN_OK) {
-			std::printf("FSR FG: frame generation version %s%s\n", name,
-			            attempt.async_workload ? "" : " (without async workload support)");
-			s.async = s.async && attempt.async_workload;
-			break;
-		}
-		std::printf("FSR FG: frame generation version %s%s could not be created (%u)\n", name,
-		            attempt.async_workload ? "" : " without async workload support", static_cast<unsigned>(result));
-		std::fflush(stdout);
-	}
-	s.frame_gen_backend.header.pNext = nullptr; // override_version goes out of scope
-	if (result == FFX_API_RETURN_OK && g_ffx_descriptor_failures.load() != 0) {
-		// Created, but without all of its descriptor sets: its dispatches would hang the GPU.
-		std::printf("FSR FG: FSR could not allocate %u descriptor set(s) (driver memory); dropping the context\n",
-		            g_ffx_descriptor_failures.load());
-		DestroyFrameGenContext();
-		result = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
-	}
-	if (result != FFX_API_RETURN_OK && !s.cap_render_to_display &&
-	    (max_width > s.display.width || max_height > s.display.height)) {
-		s.frame_gen_context     = nullptr;
-		s.cap_render_to_display = true;
-		std::printf("FSR FG: frame generation context creation failed (%u) for display %ux%u, render up to %ux%u; "
-		            "trying again at the display size (larger frames shown without generation)\n",
-		            static_cast<unsigned>(result), s.display.width, s.display.height, max_width, max_height);
-	} else if (result != FFX_API_RETURN_OK) {
-		s.frame_gen_context = nullptr;
-		s.frame_gen_failed  = true;
-		std::printf("FSR FG: frame generation context creation failed (%u) for display %ux%u, render up to %ux%u: off\n",
-		            static_cast<unsigned>(result), s.display.width, s.display.height, max_width, max_height);
-	} else {
-		s.first_configure = true;
-		std::printf("FSR FG: FSR allocated %u descriptor sets so far (largest set layout: %u descriptors)\n",
-		            g_ffx_sets_allocated.load(), g_ffx_largest_layout.load());
-		std::printf("FSR FG: frame generation context created, display %ux%u (format %d%s), render up to %ux%u, %s\n",
-		            s.display.width, s.display.height, static_cast<int>(s.display_format), s.display_hdr ? ", HDR" : "",
-		            max_width, max_height, s.async ? "async compute queue" : "game queue");
-	}
-	std::fflush(stdout);
-}
-
-// Without inputs for the presented frame the swapchain still shows whatever is in the output:
-// the real frame again.
-void CopyPresentColor(const ffxDispatchDescFrameGeneration& params) {
-	auto&      d      = VULKAN_HPP_DEFAULT_DISPATCHER;
-	const auto cmd    = static_cast<VkCommandBuffer>(params.commandList);
-	const auto source = reinterpret_cast<VkImage>(params.presentColor.resource);
-	const auto target = reinterpret_cast<VkImage>(params.outputs[0].resource);
-	if (cmd == VK_NULL_HANDLE || source == VK_NULL_HANDLE || target == VK_NULL_HANDLE) {
-		return;
-	}
-	Barrier(cmd, source, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-	        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-	VkImageCopy region {};
-	region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-	region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-	region.extent         = {params.presentColor.description.width, params.presentColor.description.height, 1};
-	d.vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-	Barrier(cmd, source, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-	        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
-}
-
-// The swapchain's frame-generation callback: called inside QueuePresent on the present thread,
-// with the command buffer the interpolation is submitted in.
-ffxReturnCode_t FrameGenerationCallback(ffxDispatchDescFrameGeneration* params, void*) {
-	auto&            s = Get();
-	std::scoped_lock lock(s.context_mutex);
-	Skip             skip  = Skip::Count;
-	Slot             frame {};
-	if (s.frame_gen_context == nullptr) {
-		skip = Skip::NoContext;
-	} else if (params->frameID == s.generated_frame) {
-		skip = Skip::Repeat;
-	} else {
-		std::scoped_lock slots(s.slot_mutex);
-		const auto&      slot = s.slots[params->frameID % SLOT_COUNT];
-		if (slot.valid && slot.frame == params->frameID && slot.depth != VK_NULL_HANDLE &&
-		    slot.motion != VK_NULL_HANDLE &&
-		    (slot.width > s.frame_gen_desc.maxRenderSize.width || slot.height > s.frame_gen_desc.maxRenderSize.height)) {
-			skip = Skip::Larger;
-		} else if (slot.valid && slot.frame == params->frameID && slot.depth != VK_NULL_HANDLE &&
-		           slot.motion != VK_NULL_HANDLE) {
-			frame = slot;
-		} else {
-			skip = Skip::NoInputs;
-		}
-	}
-	if (skip == Skip::Count) {
-		ffxDispatchDescFrameGenerationPrepareV2 prepare {};
-		std::memcpy(prepare.cameraPosition, frame.camera_position, sizeof(prepare.cameraPosition));
-		std::memcpy(prepare.cameraUp, frame.camera_up, sizeof(prepare.cameraUp));
-		std::memcpy(prepare.cameraRight, frame.camera_right, sizeof(prepare.cameraRight));
-		std::memcpy(prepare.cameraForward, frame.camera_forward, sizeof(prepare.cameraForward));
-		prepare.header.type             = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-		// A gap in the frame IDs (a frame without inputs) resets the generation by itself.
-		prepare.reset                   = false;
-		prepare.frameID                 = params->frameID;
-		prepare.flags                   = s.debug ? FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW : 0u;
-		prepare.commandList             = params->commandList;
-		prepare.renderSize              = {frame.width, frame.height};
-		prepare.jitterOffset            = {frame.jitter[0], frame.jitter[1]};
-		prepare.motionVectorScale       = {-static_cast<float>(frame.width), -static_cast<float>(frame.height)};
-		prepare.frameTimeDelta          = frame.frame_ms;
-		prepare.cameraNear              = frame.camera_near;
-		prepare.cameraFar               = frame.camera_far;
-		prepare.cameraFovAngleVertical  = frame.camera_fov;
-		prepare.viewSpaceToMetersFactor = 1.0f;
-		prepare.depth = Resource(frame.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT, frame.image_width, frame.image_height,
-		                         FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-		prepare.motionVectors = Resource(frame.motion, ffxApiGetSurfaceFormatVK(frame.motion_format),
-		                                 frame.image_width, frame.image_height, FFX_API_RESOURCE_USAGE_READ_ONLY,
-		                                 FFX_API_RESOURCE_STATE_COMPUTE_READ);
-		if (const auto result = s.dispatch(&s.frame_gen_context, &prepare.header); result != FFX_API_RETURN_OK) {
-			LogError("frame generation prepare", result);
-			skip = Skip::Prepare;
-		} else if (const auto generated = s.dispatch(&s.frame_gen_context, &params->header);
-		           generated != FFX_API_RETURN_OK) {
-			LogError("frame generation dispatch", generated);
-			skip = Skip::Dispatch;
-		}
-	}
-	if (skip != Skip::Count) {
-		s.skips[static_cast<size_t>(skip)]++;
-		CopyPresentColor(*params);
-	} else {
-		s.generated_frame   = params->frameID;
-		s.present_generated = true;
-		s.generated++;
-	}
-	return FFX_API_RETURN_OK;
-}
-
 // What this process has allocated on the video card's own heaps and what the driver lets it have
 // (VK_EXT_memory_budget; zeros without it): a session that slows down as it goes on shows here.
 void VideoMemory(uint64_t& used, uint64_t& budget) {
@@ -1158,6 +649,103 @@ void VideoMemory(uint64_t& used, uint64_t& budget) {
 	}
 }
 
+// ---- Frame generation context (present thread, context_mutex held). ----
+
+void FreeRetiredContexts() {
+	auto& s = Get();
+	for (auto it = s.retired_contexts.begin(); it != s.retired_contexts.end();) {
+		if (it->generations == 0) {
+			(void)ffxDestroyContext(&it->context, nullptr);
+			it = s.retired_contexts.erase(it);
+		} else {
+			it->generations--;
+			++it;
+		}
+	}
+}
+
+// The context for this display (the presenter's frame) and render size. A context for another display
+// or a smaller render size is retired; it may still be in use by submitted commands.
+bool EnsureContext(const PresentImage& real, uint32_t render_width, uint32_t render_height) {
+	auto&      s       = Get();
+	auto&      current = s.current;
+	const bool same_display = current.display_width == real.width && current.display_height == real.height &&
+	                          current.format == real.format && current.hdr == real.hdr;
+	if (current.context != nullptr && same_display && current.max_render_width >= render_width &&
+	    current.max_render_height >= render_height) {
+		return true;
+	}
+	if (s.failed && same_display) {
+		return false;
+	}
+	if (current.context != nullptr) {
+		// Its last commands are in the output the presenter passes two calls from now (fsr.h).
+		s.retired_contexts.push_back({current.context, 2});
+		current.context = nullptr;
+	}
+	Context next;
+	next.display_width     = real.width;
+	next.display_height    = real.height;
+	next.format            = real.format;
+	next.hdr               = real.hdr;
+	next.max_render_width  = std::max({render_width, real.width, same_display ? current.max_render_width : 0u});
+	next.max_render_height = std::max({render_height, real.height, same_display ? current.max_render_height : 0u});
+
+	ffxCreateBackendVKEnabledDeviceDesc enabled {};
+	enabled.header.type             = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_ENABLED_DEVICE;
+	enabled.enabledExtensionCount   = static_cast<uint32_t>(s.enabled.extensions.size());
+	enabled.ppEnabledExtensionNames = s.enabled.extensions.data();
+	enabled.pEnabledFeatures        = s.enabled.chain;
+	ffxCreateBackendVKDesc backend {};
+	backend.header.type                    = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+	backend.header.pNext                   = &enabled.header;
+	backend.deviceContext.vkDevice         = s.device.device;
+	backend.deviceContext.vkPhysicalDevice = s.device.physical_device;
+	backend.deviceContext.vkDeviceProcAddr = &DeviceProcAddr;
+	ffxCreateContextDescFrameGenerationVersion version {};
+	version.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+	version.header.pNext = &backend.header;
+	version.version      = FFX_FRAMEGENERATION_VERSION;
+	ffxCreateContextDescFrameGeneration desc {};
+	desc.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+	desc.header.pNext = &version.header;
+	desc.flags        = FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION |
+	             (s.depth_inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) |
+	             (real.hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
+	             (s.debug ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
+	desc.displaySize      = {real.width, real.height};
+	desc.maxRenderSize    = {next.max_render_width, next.max_render_height};
+	desc.backBufferFormat = ffxApiGetSurfaceFormatVK(real.format);
+	g_ffx_descriptor_failures.store(0);
+	auto result = ffxCreateContext(&next.context, &desc.header, nullptr);
+	if (result == FFX_API_RETURN_OK && g_ffx_descriptor_failures.load() != 0) {
+		// Created, but without all of its descriptor sets: its dispatches would hang the GPU.
+		std::printf("FSR FG: FSR could not allocate %u descriptor set(s); dropping the context\n",
+		            g_ffx_descriptor_failures.load());
+		(void)ffxDestroyContext(&next.context, nullptr);
+		result = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+	}
+	if (result != FFX_API_RETURN_OK) {
+		s.failed       = true;
+		next.context   = nullptr;
+		current        = next;
+		std::printf("FSR FG: frame generation context creation failed (%u) for display %ux%u (format %d), render up "
+		            "to %ux%u: off for this display\n",
+		            static_cast<unsigned>(result), real.width, real.height, static_cast<int>(real.format),
+		            next.max_render_width, next.max_render_height);
+		std::fflush(stdout);
+		return false;
+	}
+	s.failed = false;
+	current  = next;
+	std::printf("FSR FG: frame generation context created, display %ux%u (format %d%s), render up to %ux%u; FSR "
+	            "descriptor sets %u (largest layout %u descriptors)\n",
+	            real.width, real.height, static_cast<int>(real.format), real.hdr ? ", HDR" : "", next.max_render_width,
+	            next.max_render_height, g_ffx_sets_allocated.load(), g_ffx_largest_layout.load());
+	std::fflush(stdout);
+	return true;
+}
+
 void Summary() {
 	auto&      s   = Get();
 	const auto now = NowNs();
@@ -1165,7 +753,8 @@ void Summary() {
 		s.print_ns = now;
 		return;
 	}
-	if (now - s.print_ns < 10'000'000'000LL) {
+	const double seconds = static_cast<double>(now - s.print_ns) / 1e9;
+	if (seconds < 10.0) {
 		return;
 	}
 	s.print_ns = now;
@@ -1178,75 +767,95 @@ void Summary() {
 	Slot last {};
 	{
 		std::scoped_lock slots(s.slot_mutex);
-		last = s.slots[s.configured_frame % SLOT_COUNT];
+		last = s.slots[s.generated_frame % SLOT_COUNT];
 	}
-	uint64_t video_used = 0, video_budget = 0;
+	const double count    = static_cast<double>(s.intervals);
+	const double mean     = count == 0 ? 0.0 : s.interval_sum / count;
+	const double variance = count == 0 ? 0.0 : std::max(0.0, s.interval_squares / count - mean * mean);
+	uint64_t     video_used = 0, video_budget = 0;
 	VideoMemory(video_used, video_budget);
-	std::printf("FSR FG 10s: %llu game presents, %llu generated (%.2f shown per game frame) | not generated:%s | "
-	            "inputs %llu, %ux%u, jitter %.3f %.3f px, frame %.1f ms, camera near %.3f far %.1f vfov %.1f deg | "
-	            "HUD-less: %llu copies, %llu used, %llu unavailable | FSR descriptor sets %u | video memory %llu of %llu MiB\n",
-	            static_cast<unsigned long long>(s.presents), static_cast<unsigned long long>(s.generated),
-	            s.presents == 0 ? 1.0 : 1.0 + static_cast<double>(s.generated) / static_cast<double>(s.presents),
-	            text.empty() ? " none" : text.c_str(),
+	std::printf("FSR FG 10s: %llu presents (%.1f/s), %llu rendered (%.1f/s), %llu generated | not generated:%s | "
+	            "present interval mean %.2f ms, sd %.2f, min %.2f, max %.2f | inputs %llu, %ux%u, jitter %.3f %.3f px, "
+	            "frame %.1f ms, camera near %.3f far %.1f vfov %.1f deg | FSR descriptor sets %u | video memory %llu of %llu MiB\n",
+	            static_cast<unsigned long long>(s.presents), static_cast<double>(s.presents) / seconds,
+	            static_cast<unsigned long long>(s.real), static_cast<double>(s.real) / seconds,
+	            static_cast<unsigned long long>(s.generated), text.empty() ? " none" : text.c_str(), mean / 1e6,
+	            std::sqrt(variance) / 1e6, s.interval_min / 1e6, s.interval_max / 1e6,
 	            static_cast<unsigned long long>(s.tags.exchange(0, std::memory_order_relaxed)), last.width, last.height,
 	            static_cast<double>(last.jitter[0]), static_cast<double>(last.jitter[1]),
 	            static_cast<double>(last.frame_ms), static_cast<double>(last.camera_near),
 	            static_cast<double>(last.camera_far), static_cast<double>(last.camera_fov) * 57.29577951308232,
-	            static_cast<unsigned long long>(s.hud_copies.exchange(0, std::memory_order_relaxed)),
-	            static_cast<unsigned long long>(s.hud_used),
-	            static_cast<unsigned long long>(s.hud_unavailable.exchange(0, std::memory_order_relaxed)),
-	            g_ffx_sets_allocated.load(), static_cast<unsigned long long>(video_used >> 20), static_cast<unsigned long long>(video_budget >> 20));
+	            g_ffx_sets_allocated.load(), static_cast<unsigned long long>(video_used >> 20),
+	            static_cast<unsigned long long>(video_budget >> 20));
 	std::fflush(stdout);
-	s.hud_used = 0;
-	s.presents = s.generated = 0;
-	s.skips                  = {};
+	s.real      = s.generated = s.presents = 0;
+	s.skips     = {};
+	s.intervals = 0;
+	s.interval_sum = s.interval_squares = s.interval_min = s.interval_max = 0.0;
 }
 
 } // namespace
 
 // ---- Device. ----
 
-uint32_t ExtraQueues(uint32_t family_queue_count, uint32_t used) {
+void OnDeviceCreated(VkPhysicalDevice, const VkDeviceCreateInfo& info) {
 	if (!FrameGenRequested()) {
-		return 0;
+		return;
 	}
-	if (family_queue_count < used + 3) {
-		std::printf("FSR FG: frame generation needs 3 more queues of the graphics family (it has %u, %u in use): off\n",
-		            family_queue_count, used);
-		std::fflush(stdout);
-		return 0;
+	auto& e = Get().enabled;
+	for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
+		e.extension_names.emplace_back(info.ppEnabledExtensionNames[i]);
 	}
-	return 3;
+	for (const auto& name: e.extension_names) {
+		e.extensions.push_back(name.c_str());
+	}
+	const auto keep = [&e](auto& copy, const VkBaseInStructure* found) {
+		std::memcpy(&copy, found, sizeof(copy));
+		copy.pNext = e.chain;
+		e.chain    = reinterpret_cast<VkBaseOutStructure*>(&copy);
+	};
+	for (auto* it = static_cast<const VkBaseInStructure*>(info.pNext); it != nullptr; it = it->pNext) {
+		switch (it->sType) {
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: keep(e.features12, it); break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: keep(e.features13, it); break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: keep(e.float16, it); break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: keep(e.subgroup_size, it); break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: keep(e.synchronization2, it); break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: keep(e.descriptor_indexing, it); break;
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD: keep(e.coherent_memory, it); break;
+			default: break;
+		}
+	}
 }
 
-void OnDeviceReady(const DeviceInfo& info) {
-	auto& s  = Get();
-	s.device = info;
+void OnDeviceReady(VkPhysicalDevice physical_device, VkDevice device) {
+	auto& s = Get();
+	s.device.physical_device = physical_device;
+	s.device.device          = device;
 	if (!FrameGenRequested()) {
 		return;
 	}
-	if (!LoadFfx()) {
-		return;
+	if (const char* value = std::getenv("ASTROHYBRID_FSR_DEPTH_INVERTED"); value != nullptr) {
+		s.depth_inverted = std::strcmp(value, "0") != 0;
+	} else if (const char* dlss = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED"); dlss != nullptr) {
+		s.depth_inverted = std::strcmp(dlss, "0") != 0;
 	}
-	if (FrameGenRequested()) {
-		if (info.extra_count == 3) {
-			s.frame_gen_active.store(true, std::memory_order_release);
-			std::printf("FSR FG: frame generation on, queues %p (game, family %u) %p %p %p (family %u)\n",
-			            reinterpret_cast<void*>(info.game_queue), info.queue_family,
-			            reinterpret_cast<void*>(info.extra_queues[0]), reinterpret_cast<void*>(info.extra_queues[1]),
-			            reinterpret_cast<void*>(info.extra_queues[2]), info.extra_families[0]);
-			// Queues of another family: the interpolation reads Kyty's images, which belong to the
-			// graphics family, so it runs on the game queue unless ASTROHYBRID_FSRFG_ASYNC=1.
-			if (info.extra_families[0] != info.queue_family && !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "1") && s.async) {
-				s.async = false;
-				std::printf("FSR FG: interpolation on the game queue (FSR's queues are of another family; "
-				            "ASTROHYBRID_FSRFG_ASYNC=1 to try async compute)\n");
-			}
-		} else {
-			std::printf("FSR FG: frame generation off (no extra queues)\n");
-		}
-		std::fflush(stdout);
+	if (const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN"); value != nullptr) {
+		s.jitter_sign = std::strtof(value, nullptr) < 0 ? -1.0f : 1.0f;
 	}
+	s.debug       = EnvIs("ASTROHYBRID_FSRFG_DEBUG", "1");
+	ffxConfigureDescGlobalDebug debug {};
+	debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
+	debug.effectId    = FFX_API_EFFECT_ID_FRAMEGENERATION;
+	debug.fpMessage   = &Message;
+	debug.debugLevel  = s.debug ? FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE : FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
+	(void)ffxConfigure(nullptr, &debug.header);
+	s.frame_gen_active.store(true, std::memory_order_release);
+	std::printf("FSR FG: frame generation on (FSR frame generation API %u.%u.%u built in, depth inverted %d, jitter sign %+.0f, %zu "
+	            "device extensions)\n",
+	            FFX_FRAMEGENERATION_VERSION_MAJOR, FFX_FRAMEGENERATION_VERSION_MINOR, FFX_FRAMEGENERATION_VERSION_PATCH,
+	            s.depth_inverted ? 1 : 0, static_cast<double>(s.jitter_sign), s.enabled.extensions.size());
+	std::fflush(stdout);
 }
 
 // ---- Frame generation. ----
@@ -1335,73 +944,20 @@ bool TagFrame(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, const Fram
 	return true;
 }
 
-void PresentStart(uint64_t frame) {
+void PresentEnd() {
 	auto&            s = Get();
 	std::scoped_lock lock(s.context_mutex);
-	s.present_generated = false;
-	if (s.swapchain_context == nullptr || frame == 0 || frame == s.configured_frame) {
-		return; // a present without a new frame keeps the last configuration
+	const auto       now = NowNs();
+	if (s.present_ns != 0) {
+		const auto interval = static_cast<double>(now - s.present_ns);
+		s.interval_min      = s.intervals == 0 ? interval : std::min(s.interval_min, interval);
+		s.interval_max      = std::max(s.interval_max, interval);
+		s.interval_sum += interval;
+		s.interval_squares += interval * interval;
+		s.intervals++;
 	}
-	uint32_t render_width = 0, render_height = 0;
-	{
-		std::scoped_lock slots(s.slot_mutex);
-		const auto&      slot = s.slots[frame % SLOT_COUNT];
-		if (slot.valid && slot.frame == frame) {
-			render_width  = slot.width;
-			render_height = slot.height;
-		}
-	}
-	if (render_width != 0) {
-		EnsureFrameGenContext(render_width, render_height);
-	}
-	if (s.frame_gen_context == nullptr) {
-		return;
-	}
-	ffxConfigureDescFrameGeneration config {};
-	config.header.type             = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-	config.swapChain               = reinterpret_cast<void*>(s.swapchain);
-	config.frameGenerationCallback = &FrameGenerationCallback;
-	config.frameGenerationEnabled  = true;
-	config.allowAsyncWorkloads     = s.async;
-	config.flags = s.debug ? FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES
-	                       : 0u;
-	config.onlyPresentGenerated = false;
-	config.generationRect       = {0, 0, static_cast<int32_t>(s.display.width), static_cast<int32_t>(s.display.height)};
-	config.frameID              = frame;
-	// The presented frame without its HUD (fsr.h), when one was taken for it at this size.
-	const auto hud = std::exchange(s.present_hud, HudImage {});
-	if (hud.image != VK_NULL_HANDLE && hud.width == s.display.width && hud.height == s.display.height &&
-	    hud.format == s.display_format) {
-		config.HUDLessColor = Resource(hud.image, ffxApiGetSurfaceFormatVK(hud.format), hud.width, hud.height,
-		                               FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-		s.hud_used++;
-	}
-	ffxReturnCode_t result      = FFX_API_RETURN_OK;
-	if (s.first_configure) {
-		// Turning interpolation on waits for the queues to be idle.
-		QueueScope queue;
-		result = s.configure(&s.frame_gen_context, &config.header);
-	} else {
-		result = s.configure(&s.frame_gen_context, &config.header);
-	}
-	if (result != FFX_API_RETURN_OK) {
-		LogError("frame generation configure", result);
-		return;
-	}
-	s.first_configure  = false;
-	s.configured_frame = frame;
-}
-
-void PresentEnd(uint64_t) {
-	auto&            s = Get();
-	std::scoped_lock lock(s.context_mutex);
-	if (s.swapchain_context == nullptr) {
-		return;
-	}
+	s.present_ns = now;
 	s.presents++;
-	const double shown = s.present_generated ? 2.0 : 1.0;
-	const double old   = s.shown_ratio.load(std::memory_order_relaxed);
-	s.shown_ratio.store(old + (shown - old) * 0.1, std::memory_order_relaxed);
 	Summary();
 }
 
@@ -1409,297 +965,116 @@ double ShownPerGameFrame() {
 	return FrameGenActive() ? Get().shown_ratio.load(std::memory_order_relaxed) : 1.0;
 }
 
-// ---- Swapchain. ----
-
-bool CreateSwapchain(const VkSwapchainCreateInfoKHR& info, VkSwapchainKHR* swapchain) {
+bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkImage output) {
 	auto& s = Get();
-	if (!FrameGenActive() || swapchain == nullptr) {
+	if (!FrameGenActive() || cmd == VK_NULL_HANDLE || frame == 0 || real.image == VK_NULL_HANDLE ||
+	    output == VK_NULL_HANDLE) {
 		return false;
 	}
 	std::scoped_lock lock(s.context_mutex);
-	if (s.swapchain_context != nullptr) {
-		std::printf("FSR FG: a second swapchain is created normally\n");
-		return false;
+	FreeRetiredContexts();
+	const auto now = NowNs();
+	if (s.real_ns != 0) {
+		const auto interval = static_cast<double>(now - s.real_ns);
+		s.real_interval_ns  = s.real_interval_ns == 0.0 ? interval : s.real_interval_ns + (interval - s.real_interval_ns) * 0.1;
 	}
-	const auto queue = [&](VkQueue handle, uint32_t family, PFN_vkQueueSubmitFFXAPI submit) {
-		VkQueueInfoFFXAPI q {};
-		q.queue       = handle;
-		q.familyIndex = family;
-		q.submitFunc  = submit;
-		return q;
-	};
-	VkSwapchainKHR handle              = VK_NULL_HANDLE;
-	s.swapchain_desc                   = {};
-	s.swapchain_desc.header.type       = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
-	s.swapchain_desc.physicalDevice    = s.device.physical_device;
-	s.swapchain_desc.device            = s.device.device;
-	s.swapchain_desc.swapchain         = &handle;
-	s.swapchain_desc.allocator         = nullptr;
-	s.swapchain_desc.createInfo        = info;
-	s.swapchain_desc.gameQueue         = queue(s.device.game_queue, s.device.queue_family, &SubmitGameQueue);
-	s.swapchain_desc.asyncComputeQueue = queue(s.device.extra_queues[0], s.device.extra_families[0], nullptr);
-	s.swapchain_desc.presentQueue      = queue(s.device.extra_queues[1], s.device.extra_families[1], nullptr);
-	s.swapchain_desc.imageAcquireQueue = queue(s.device.extra_queues[2], s.device.extra_families[2], nullptr);
-	s.swapchain_version                = {};
-	s.swapchain_version.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK;
-	s.swapchain_version.version        = FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION;
-	s.swapchain_desc.header.pNext      = &s.swapchain_version.header;
-	ffxReturnCode_t result             = FFX_API_RETURN_OK;
+	s.real_ns = now;
+	s.real++;
+
+	Slot slot {};
 	{
-		QueueScope queue_lock;
-		result = s.create(&s.swapchain_context, &s.swapchain_desc.header, nullptr);
+		std::scoped_lock slots(s.slot_mutex);
+		const auto&      found = s.slots[frame % SLOT_COUNT];
+		if (found.valid && found.frame == frame && found.depth != VK_NULL_HANDLE && found.motion != VK_NULL_HANDLE) {
+			slot = found;
+		}
 	}
-	s.swapchain_desc.swapchain = nullptr;
-	if (result != FFX_API_RETURN_OK || handle == VK_NULL_HANDLE) {
-		s.swapchain_context = nullptr;
-		std::printf("FSR FG: frame generation swapchain creation failed (%u): normal swapchain\n",
-		            static_cast<unsigned>(result));
-		std::fflush(stdout);
+	Skip skip = Skip::Count;
+	if (!slot.valid) {
+		skip = Skip::NoInputs;
+	} else if (ffxApiGetSurfaceFormatVK(real.format) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
+		skip = Skip::Format;
+	} else if (!EnsureContext(real, slot.width, slot.height)) {
+		skip = Skip::NoContext;
+	}
+	if (skip == Skip::Count) {
+		ffxConfigureDescFrameGeneration config {};
+		config.header.type            = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+		config.frameGenerationEnabled = true;
+		config.flags                  = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY |
+		               (s.debug ? FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW : 0u);
+		config.generationRect = {0, 0, static_cast<int32_t>(real.width), static_cast<int32_t>(real.height)};
+		config.frameID        = frame;
+		ffxDispatchDescFrameGenerationPrepareV2 prepare {};
+		std::memcpy(prepare.cameraPosition, slot.camera_position, sizeof(prepare.cameraPosition));
+		std::memcpy(prepare.cameraUp, slot.camera_up, sizeof(prepare.cameraUp));
+		std::memcpy(prepare.cameraRight, slot.camera_right, sizeof(prepare.cameraRight));
+		std::memcpy(prepare.cameraForward, slot.camera_forward, sizeof(prepare.cameraForward));
+		prepare.header.type             = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+		// A gap in the frame IDs (a frame without inputs) resets the generation by itself.
+		prepare.reset                   = false;
+		prepare.frameID                 = frame;
+		prepare.flags                   = config.flags;
+		prepare.commandList             = cmd;
+		prepare.renderSize              = {slot.width, slot.height};
+		prepare.jitterOffset            = {slot.jitter[0], slot.jitter[1]};
+		prepare.motionVectorScale       = {-static_cast<float>(slot.width), -static_cast<float>(slot.height)};
+		prepare.frameTimeDelta          = slot.frame_ms;
+		prepare.cameraNear              = slot.camera_near;
+		prepare.cameraFar               = slot.camera_far;
+		prepare.cameraFovAngleVertical  = slot.camera_fov;
+		prepare.viewSpaceToMetersFactor = 1.0f;
+		prepare.depth = Resource(slot.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT, slot.image_width, slot.image_height,
+		                         FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+		prepare.motionVectors = Resource(slot.motion, ffxApiGetSurfaceFormatVK(slot.motion_format), slot.image_width,
+		                                 slot.image_height, FFX_API_RESOURCE_USAGE_READ_ONLY,
+		                                 FFX_API_RESOURCE_STATE_COMPUTE_READ);
+		ffxDispatchDescFrameGeneration dispatch {};
+		dispatch.header.type  = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+		dispatch.commandList  = cmd;
+		dispatch.presentColor = Resource(real.image, ffxApiGetSurfaceFormatVK(real.format), real.width, real.height,
+		                                 FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+		dispatch.outputs[0]   = Resource(output, ffxApiGetSurfaceFormatVK(real.format), real.width, real.height,
+		                                 FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+		dispatch.numGeneratedFrames         = 1;
+		dispatch.reset                      = false;
+		dispatch.backbufferTransferFunction = real.hdr ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
+		                                               : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+		dispatch.minMaxLuminance[0] = 0.0f;
+		dispatch.minMaxLuminance[1] = 1000.0f;
+		dispatch.generationRect     = config.generationRect;
+		dispatch.frameID            = frame;
+		if (const auto result = ffxConfigure(&s.current.context, &config.header); result != FFX_API_RETURN_OK) {
+			LogError("frame generation configure", result);
+			skip = Skip::Prepare;
+		} else if (const auto prepared = ffxDispatch(&s.current.context, &prepare.header);
+		           prepared != FFX_API_RETURN_OK) {
+			LogError("frame generation prepare", prepared);
+			skip = Skip::Prepare;
+		} else if (const auto generated = ffxDispatch(&s.current.context, &dispatch.header);
+		           generated != FFX_API_RETURN_OK) {
+			LogError("frame generation dispatch", generated);
+			skip = Skip::Dispatch;
+		}
+	}
+	const double shown = skip == Skip::Count ? 2.0 : 1.0;
+	const double old   = s.shown_ratio.load(std::memory_order_relaxed);
+	s.shown_ratio.store(old + (shown - old) * 0.1, std::memory_order_relaxed);
+	if (skip != Skip::Count) {
+		s.skips[static_cast<size_t>(skip)]++;
 		return false;
 	}
-	s.functions             = {};
-	s.functions.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
-	result                  = s.query(&s.swapchain_context, &s.functions.header);
-	if (result != FFX_API_RETURN_OK || s.functions.pOutGetSwapchainImagesKHR == nullptr ||
-	    s.functions.pOutAcquireNextImageKHR == nullptr || s.functions.pOutQueuePresentKHR == nullptr) {
-		std::printf("FSR FG: swapchain replacement functions unavailable (%u): normal swapchain\n",
-		            static_cast<unsigned>(result));
-		std::fflush(stdout);
-		QueueScope queue_lock;
-		(void)s.destroy(&s.swapchain_context, nullptr);
-		s.swapchain_context = nullptr;
-		return false;
-	}
-	s.swapchain        = handle;
-	s.display          = info.imageExtent;
-	s.display_format   = info.imageFormat;
-	s.display_hdr      = info.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-	s.frame_gen_failed = false;
-	s.configured_frame = 0;
-	s.generated_frame  = 0;
-	s.hud_display_width.store(info.imageExtent.width, std::memory_order_relaxed);
-	s.hud_display_height.store(info.imageExtent.height, std::memory_order_relaxed);
-	s.hud_display_format.store(static_cast<uint32_t>(info.imageFormat), std::memory_order_release);
-	*swapchain         = handle;
-	std::printf("FSR FG: frame generation swapchain %ux%u, format %d, %u images, present mode %d\n", info.imageExtent.width,
-	            info.imageExtent.height, static_cast<int>(info.imageFormat), info.minImageCount,
-	            static_cast<int>(info.presentMode));
-	std::fflush(stdout);
+	s.generated_frame = frame;
+	s.generated++;
 	return true;
 }
 
-bool OwnsSwapchain(VkSwapchainKHR swapchain) {
-	auto& s = Get();
-	return swapchain != VK_NULL_HANDLE && s.swapchain == swapchain;
-}
-
-void DestroySwapchain(VkSwapchainKHR swapchain) {
+int64_t RealFrameDue() {
 	auto&            s = Get();
 	std::scoped_lock lock(s.context_mutex);
-	if (s.swapchain_context == nullptr || s.swapchain != swapchain) {
-		return;
-	}
-	QueueScope queue_lock;
-	ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait {};
-	wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
-	(void)s.dispatch(&s.swapchain_context, &wait.header);
-	DestroyFrameGenContext();
-	(void)s.destroy(&s.swapchain_context, nullptr);
-	s.swapchain_context = nullptr;
-	// SDK 2.x: the swapchain handle outlives its context and is destroyed through the replacement
-	// function afterwards (its context argument is unused).
-	if (s.functions.pOutDestroySwapchainFFXAPI != nullptr) {
-		s.functions.pOutDestroySwapchainFFXAPI(s.device.device, swapchain, nullptr, nullptr);
-	}
-	s.functions         = {};
-	s.swapchain         = VK_NULL_HANDLE;
-	s.configured_frame  = 0;
-	s.generated_frame   = 0;
-	s.present_hud       = {};
-	s.hud_display_format.store(0, std::memory_order_release);
-}
-
-// ---- HUD-less colour. ----
-
-uint64_t NoteDisplayFrame(uint64_t address, VkFormat frame_format, uint32_t width, uint32_t height) {
-	auto& s = Get();
-	if (!s.hud_enabled || !FrameGenActive() || address == 0) {
-		return 0;
-	}
-	if (std::find(s.hud_addresses.begin(), s.hud_addresses.end(), address) == s.hud_addresses.end()) {
-		s.hud_addresses[s.hud_address_next++ % s.hud_addresses.size()] = address;
-	}
-	s.hud_frame_format   = frame_format;
-	s.hud_frame_width    = width;
-	s.hud_frame_height   = height;
-	const uint64_t token = s.hud_captured != 0 && s.hud_captured_address == address ? s.hud_captured : 0;
-	LogFrameTail(address, width, height, token != 0);
-	s.hud_captured       = 0;
-	s.hud_opaque_address = 0;
-	s.hud_tried          = false;
-	s.hud_run_total      = 0;
-	return token;
-}
-
-bool DisplayAddress(uint64_t address) {
-	const auto& s = Get();
-	return address != 0 && std::find(s.hud_addresses.begin(), s.hud_addresses.end(), address) != s.hud_addresses.end();
-}
-
-bool HudlessDraw(uint64_t address, uint32_t width, uint32_t height, bool blended) {
-	auto& s = Get();
-	if (!s.hud_enabled || !FrameGenActive()) {
-		return false;
-	}
-	const bool display = std::find(s.hud_addresses.begin(), s.hud_addresses.end(), address) != s.hud_addresses.end();
-	HudRun*    run     = s.hud_run_total != 0 ? &s.hud_runs[(s.hud_run_total - 1) % HUD_RUNS] : nullptr;
-	if (run == nullptr || run->address != address) {
-		run          = &s.hud_runs[s.hud_run_total++ % HUD_RUNS];
-		*run         = {};
-		run->address = address;
-		run->width   = width;
-		run->height  = height;
-		run->display = display;
-	}
-	(blended ? run->blended : run->opaque)++;
-	if (!display || s.hud_tried) {
-		return false;
-	}
-	if (!blended) {
-		s.hud_opaque_address = address;
-		return false;
-	}
-	if (s.hud_opaque_address != address) {
-		return false;
-	}
-	// The first blended draw over the picture the last full-screen pass left: the HUD starts.
-	s.hud_tried = true;
-	run->copy   = true;
-	return true;
-}
-
-void HudlessUnavailable() {
-	Get().hud_unavailable.fetch_add(1, std::memory_order_relaxed);
-}
-
-void CaptureHudless(VkCommandBuffer cmd, VkImage source, VkFormat format, uint32_t width, uint32_t height,
-                    VkImageLayout layout, VkAccessFlags access, uint64_t address) {
-	auto&          s              = Get();
-	auto&          d              = VULKAN_HPP_DEFAULT_DISPATCHER;
-	const uint32_t display_width  = s.hud_display_width.load(std::memory_order_relaxed);
-	const uint32_t display_height = s.hud_display_height.load(std::memory_order_relaxed);
-	const auto     display_format = static_cast<VkFormat>(s.hud_display_format.load(std::memory_order_acquire));
-	if (cmd == VK_NULL_HANDLE || source == VK_NULL_HANDLE || display_format == VK_FORMAT_UNDEFINED ||
-	    display_width == 0 || display_height == 0 || s.hud_frame_format == VK_FORMAT_UNDEFINED ||
-	    width != s.hud_frame_width || height != s.hud_frame_height || layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-		HudlessUnavailable();
-		return;
-	}
-	// The presenter copies the display buffer into a frame of its own format (no conversion) and
-	// scales that into the swapchain image: the same two steps, the first one only when the
-	// formats differ, give the same pixels wherever the HUD does not draw.
-	const bool direct = format == s.hud_frame_format;
-	if (!direct && !EnsureHudImage(s.hud_source, s.hud_frame_format, width, height)) {
-		HudlessUnavailable();
-		return;
-	}
-	HudImage target;
-	uint32_t index = 0;
-	{
-		std::scoped_lock lock(s.hud_mutex);
-		index      = s.hud_next;
-		s.hud_next = (s.hud_next + 1) % HUD_COUNT;
-		auto& slot = s.hud_ring[index];
-		slot.serial = 0;
-		if (!EnsureHudImage(slot, display_format, display_width, display_height)) {
-			HudlessUnavailable();
-			return;
-		}
-		target = slot;
-	}
-	Barrier(cmd, source, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access,
-	        VK_ACCESS_TRANSFER_READ_BIT);
-	VkImage from = source;
-	if (!direct) {
-		Barrier(cmd, s.hud_source.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-		        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-		VkImageCopy copy {};
-		copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		copy.extent         = {width, height, 1};
-		d.vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.hud_source.image,
-		                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-		Barrier(cmd, s.hud_source.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-		from = s.hud_source.image;
-	}
-	Barrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-	        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-	// The same placement as the presented picture (swapchain.cpp): letterbox bars are black in both.
-	const auto picture = Libs::Graphics::WindowFit::FitPicture(
-	    static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
-	    static_cast<int>(display_width), static_cast<int>(display_height));
-	if (picture.width != static_cast<int>(display_width) || picture.height != static_cast<int>(display_height)) {
-		const VkClearColorValue       black {};
-		const VkImageSubresourceRange range {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-		d.vkCmdClearColorImage(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-		VkMemoryBarrier clear_done {};
-		clear_done.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		clear_done.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		clear_done.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		d.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &clear_done, 0,
-		                       nullptr, 0, nullptr);
-	}
-	VkImageBlit blit {};
-	blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-	blit.srcOffsets[1]  = {static_cast<int32_t>(width), static_cast<int32_t>(height), 1};
-	blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-	blit.dstOffsets[0]  = {picture.x, picture.y, 0};
-	blit.dstOffsets[1]  = {picture.x + picture.width, picture.y + picture.height, 1};
-	d.vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-	                 1, &blit, VK_FILTER_LINEAR);
-	Barrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-	        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-	Barrier(cmd, source, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout,
-	        VK_ACCESS_TRANSFER_READ_BIT, access);
-	{
-		std::scoped_lock lock(s.hud_mutex);
-		auto&            slot = s.hud_ring[index];
-		slot.serial           = ++s.hud_serial;
-		slot.address          = address;
-		s.hud_captured        = slot.serial;
-		s.hud_captured_address = address;
-	}
-	s.hud_copies.fetch_add(1, std::memory_order_relaxed);
-}
-
-void SetPresentHudless(uint64_t token) {
-	auto&    s = Get();
-	HudImage found {};
-	if (token != 0) {
-		std::scoped_lock lock(s.hud_mutex);
-		for (const auto& slot: s.hud_ring) {
-			if (slot.serial == token) {
-				found = slot;
-			}
-		}
-	}
-	s.present_hud = found;
-}
-
-VkResult GetSwapchainImages(VkSwapchainKHR swapchain, uint32_t* count, VkImage* images) {
-	auto& s = Get();
-	return s.functions.pOutGetSwapchainImagesKHR(s.device.device, swapchain, count, images);
-}
-
-VkResult AcquireNextImage(VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence,
-                          uint32_t* index) {
-	auto& s = Get();
-	return s.functions.pOutAcquireNextImageKHR(s.device.device, swapchain, timeout, semaphore, fence, index);
-}
-
-VkResult QueuePresent(VkQueue queue, const VkPresentInfoKHR* present) {
-	return Get().functions.pOutQueuePresentKHR(queue, present);
+	// Half the interval between rendered frames; a stall (a loading hitch) is not waited out.
+	const double half = std::clamp(s.real_interval_ns * 0.5, 0.0, 50e6);
+	return NowNs() + static_cast<int64_t>(half);
 }
 
 #endif

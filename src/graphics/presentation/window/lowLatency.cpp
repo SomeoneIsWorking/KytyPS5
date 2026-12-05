@@ -375,6 +375,10 @@ void SetNextPresentFrame(uint64_t frame) {
 	}
 }
 
+uint64_t NextPresentFrame() {
+	return Get().next_present_frame;
+}
+
 uint64_t BeginPresent(VkSwapchainKHR swapchain) {
 	if (FrameGen::Active()) {
 		auto& s              = Get();
