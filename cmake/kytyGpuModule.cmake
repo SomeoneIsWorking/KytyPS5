@@ -53,6 +53,11 @@ function(add_kyty_gpu_module sources link_libraries include_dirs)
 	if(NOT KYTY_CP_DIAGNOSTICS)
 		target_compile_definitions(kyty_gpu PRIVATE KYTY_CP_DIAGNOSTICS=0)
 	endif()
+	if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+		# The module already needs static TLS (DF_STATIC_TLS: it loads with the program), so its
+		# thread_locals are read from the thread pointer instead of through __tls_get_addr.
+		target_compile_options(kyty_gpu PRIVATE -ftls-model=initial-exec)
+	endif()
 	if(KYTY_EMULATOR_IPO)
 		set_property(TARGET kyty_gpu PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 	endif()
