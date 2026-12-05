@@ -4078,10 +4078,17 @@ public:
         shaders.SetPsShaderResource2({.user_sgpr = 20});
       }
 
-      std::vector<u32> stream;
-      stream.reserve(size_t{draws} * 32u);
+      // KYTY_CP_RECORDER_BENCH_BURST=N: the stream is processed as slices of N draws, so the
+      // preparation window starts empty and is committed at the end of each (the game's draw
+      // bursts between ordering points). 0 (default): one slice.
+      const auto *burst_env = std::getenv("KYTY_CP_RECORDER_BENCH_BURST");
+      const uint32_t burst = burst_env != nullptr ? static_cast<uint32_t>(std::strtoul(burst_env, nullptr, 10)) : 0u;
+      std::vector<std::vector<u32>> streams(1);
       for (uint32_t i = 0; i < draws; i++) {
-        append_draw(stream, i);
+        if (burst != 0 && i != 0 && i % burst == 0) {
+          streams.emplace_back();
+        }
+        append_draw(streams.back(), i);
       }
       // Warm-up: programs, pipelines, the target and the bound resources exist before the timed
       // rounds.
@@ -4104,15 +4111,24 @@ public:
       uint64_t max_instructions = 0;
       uint64_t continued = 0;
       uint64_t run_draws = 0;
+      auto &prep_totals = DrawPrep::GetTotals();
+      uint64_t head_waits = 0;
+      uint64_t head_wait_ns = 0;
+      uint64_t head_self = 0;
       for (int round = 0; round < 5; round++) {
+        const auto waits_before = prep_totals.head_waits.load();
+        const auto wait_ns_before = prep_totals.head_wait_ns.load();
+        const auto self_before = prep_totals.head_self.load();
         const auto busy_before = recorder != nullptr ? recorder->BusyNs() : 0;
         const auto continued_before = run_totals.continued.load();
         const auto run_draws_before = run_totals.draws.load();
         const auto start = std::chrono::steady_clock::now();
         const auto instructions_before = instructions.Read();
-        Pm4Execution execution;
-        Require(name, "stream", processor.Process(execution, stream) == Pm4ProcessResult::Complete,
-                "the bench stream did not complete");
+        for (const auto &slice: streams) {
+          Pm4Execution execution;
+          Require(name, "stream", processor.Process(execution, slice) == Pm4ProcessResult::Complete,
+                  "the bench stream did not complete");
+        }
         processor.BufferFlush();
         const auto round_instructions = instructions.Read() - instructions_before;
         const auto cp_ns =
@@ -4123,6 +4139,9 @@ public:
         if (cp_ns < best_cp) {
           best_cp = cp_ns;
           best_busy = busy;
+          head_waits = prep_totals.head_waits.load() - waits_before;
+          head_wait_ns = prep_totals.head_wait_ns.load() - wait_ns_before;
+          head_self = prep_totals.head_self.load() - self_before;
         }
         min_instructions = std::min(min_instructions, round_instructions);
         max_instructions = std::max(max_instructions, round_instructions);
@@ -4132,12 +4151,15 @@ public:
       const char *mode = recorder == nullptr ? "off"
                          : recorder->GetMode() == CommandRecorder::Mode::Thread ? "thread"
                                                                                   : "inline";
-      std::printf("[bench]   %-32s shape %s run %u, mode %-6s %u draws: CP %.0f ns/draw, recorder thread "
+      std::printf("[bench]   %-32s shape %s run %u burst %u, mode %-6s %u draws: CP %.0f ns/draw, recorder thread "
                   "%.0f ns/draw, drains %" PRIu64 " (%" PRIu64 " idle, %.3f ms in all)\n",
-                  name, game ? "game" : "switch", run, mode, draws, best_cp / draws, best_busy / draws,
+                  name, game ? "game" : "switch", run, burst, mode, draws, best_cp / draws, best_busy / draws,
                   recorder != nullptr ? recorder->Drains() : 0,
                   recorder != nullptr ? recorder->IdleDrains() : 0,
                   recorder != nullptr ? static_cast<double>(recorder->DrainNs()) / 1e6 : 0.0);
+      std::printf("[bench]   %-32s best round: %" PRIu64 " heads waited for (%.0f ns/draw spin), %" PRIu64
+                  " prepared by the CP\n",
+                  name, head_waits, static_cast<double>(head_wait_ns) / draws, head_self);
       if (instructions.Valid()) {
         std::printf("[bench]   %-32s CP instructions:u per draw: min %.0f max %.0f (spread %.2f%%); "
                     "draw-run continued %" PRIu64 " of %" PRIu64 " committed draws per round\n",
