@@ -816,6 +816,68 @@ void TestKnownZeroBitsThroughLoopPhis() {
   Check(!folded(unmasked_five), "a lane outside the write mask was taken to hold the write");
 }
 
+void TestKnownZeroBitsAfterLaterFolds() {
+  // Astro Bot's foliage vertex shader 0xa93d2973527d02e9 (waterfall at pc 0x1350): the loop's
+  // EXEC reaches its header phi through Select(true, ...), an EXEC merge that the sweep folds only
+  // after it has passed the V_MOVRELS compares above it in the block.
+  namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+  const auto saved = Recompiler::GetCodegenOptions();
+  struct Restore {
+    Recompiler::CodegenOptions options;
+    ~Restore() { Recompiler::SetCodegenOptions(options); }
+  } restore{saved};
+  auto options = saved;
+  options.movrel_range = true;
+  options.movrel_known_zeros = true;
+  Recompiler::SetCodegenOptions(options);
+
+  Fixture fixture(2);
+  auto &entry = fixture.BlockAt(0);
+  auto &loop = fixture.BlockAt(1);
+  entry.AddBranch(&loop);
+  loop.AddBranch(&loop);
+  const auto user = fixture.Emit(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(2))});
+  const auto other = fixture.Emit(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(3))});
+  const auto entry_exec = fixture.Emit(ValueOpcode::IEqual32, {user, Value(3u)});
+  const auto masked = fixture.Emit(
+      ValueOpcode::SelectU32,
+      {entry_exec, fixture.Emit(ValueOpcode::ShiftLeftLogical32, {other, Value(2u)}), user});
+  auto &loop_exec = loop.AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U1));
+  const auto index = fixture.Emit(
+      ValueOpcode::BitwiseAnd32,
+      {fixture.Emit(ValueOpcode::ReadFirstLane, {masked, Value(&loop_exec)}, 0, 1), Value(0xffu)},
+      0, 1);
+  const auto compare = [&](uint32_t constant) {
+    return fixture.Emit(
+        ValueOpcode::ReferenceU32,
+        {fixture.Emit(ValueOpcode::SelectU32,
+                      {fixture.Emit(ValueOpcode::IEqual32, {index, Value(constant)}, 0, 1),
+                       Value(1u), Value(2u)},
+                      0, 1)},
+        0, 1);
+  };
+  const auto eight = compare(8u);
+  const auto five = compare(5u);
+  const auto done = fixture.Emit(
+      ValueOpcode::LogicalNot, {fixture.Emit(ValueOpcode::IEqual32, {other, Value(9u)}, 0, 1)},
+      0, 1);
+  const auto remaining = fixture.Emit(ValueOpcode::LogicalAnd, {Value(&loop_exec), done}, 0, 1);
+  const auto merged = fixture.Emit(
+      ValueOpcode::SelectU1,
+      {Value(true), remaining, fixture.Emit(ValueOpcode::IEqual32, {other, Value(7u)}, 0, 1)}, 0,
+      1);
+  loop_exec.AddPhiOperand(&entry, entry_exec);
+  loop_exec.AddPhiOperand(&loop, merged);
+
+  ConstantPropagationPass(fixture.program.blocks);
+
+  const auto folded = [](Value reference) {
+    return reference.ResolveInstruction()->Arg(0).Resolve() == Value(2u);
+  };
+  Check(!folded(eight), "a waterfall compare the known bits allow was folded");
+  Check(folded(five), "a waterfall index lost its known bits to an EXEC merge folded later");
+}
+
 } // namespace
 
 namespace Common {
@@ -856,6 +918,7 @@ int main() {
     TestUndefinedRuntimeValueFails();
     TestKnownZeroBitsFoldIndexedReads();
     TestKnownZeroBitsThroughLoopPhis();
+    TestKnownZeroBitsAfterLaterFolds();
     std::cout << "TypedValuePlanningTests: all cases passed\n";
     return 0;
   } catch (const std::exception &e) {

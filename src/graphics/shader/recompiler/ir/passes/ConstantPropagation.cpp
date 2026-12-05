@@ -1198,6 +1198,37 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 	}
 }
 
+// Value sets and known zeros read through phis whose back-edge operands come later in block order,
+// so during the sweep they see those operands unfolded: a waterfall loop's EXEC reaches its header
+// phi as Select(true, ...), which hides that its key is the EXEC-masked M0 written before the loop
+// and leaves the loop's V_MOVRELS chains whole. Once the sweep is done, the compares those analyses
+// decide are tried again with fresh ones, followed by the folds of what consumes them.
+void RetrySetCompares(const BlockList& blocks, std::unordered_set<Inst*>& lowered_ancillary,
+                      bool known_zeros) {
+	ValueSetAnalysis settled;
+	settled.known_zeros = known_zeros;
+	for (auto* block: blocks) {
+		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+			switch (inst->GetOpcode()) {
+				case ValueOpcode::IEqual32:
+				case ValueOpcode::INotEqual32:
+				case ValueOpcode::ULessThan32:
+				case ValueOpcode::ULessThanEqual32:
+				case ValueOpcode::UGreaterThan32:
+				case ValueOpcode::UGreaterThanEqual32:
+				case ValueOpcode::SelectU1:
+				case ValueOpcode::SelectU32:
+				case ValueOpcode::SelectF32:
+				case ValueOpcode::LogicalAnd:
+				case ValueOpcode::LogicalOr:
+				case ValueOpcode::LogicalNot:
+				case ValueOpcode::Phi: FoldInstruction(*block, inst, lowered_ancillary, &settled); break;
+				default: break;
+			}
+		}
+	}
+}
+
 // Full and empty masks have a constant predicate in either wave size. In wave32,
 // ballot projection also survives scalar EXEC operations and loop-carried mask Phis.
 class LaneMaskProjection {
@@ -1610,6 +1641,9 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 			mask_projection.Fold(*inst, wave_size);
 			FoldInstruction(*block, inst, lowered_ancillary, sets);
 		}
+	}
+	if (sets != nullptr) {
+		RetrySetCompares(blocks, lowered_ancillary, value_sets.known_zeros);
 	}
 	// Normalize retained PHI/select values only after every supported field read has
 	// been lowered; direct raw consumers remain unsupported.
