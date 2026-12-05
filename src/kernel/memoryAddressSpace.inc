@@ -1941,71 +1941,81 @@ private:
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-		std::vector<std::pair<uint64_t, uint64_t>> occupied;
-		FILE*                                      maps = fopen("/proc/self/maps", "r");
-		EXIT_IF(maps == nullptr);
-
-		char line[512];
-		while (fgets(line, sizeof(line), maps) != nullptr) {
-			unsigned long long mapping_start = 0;
-			unsigned long long mapping_end   = 0;
-			if (sscanf(line, "%llx-%llx", &mapping_start, &mapping_end) == 2) {
-				occupied.emplace_back(static_cast<uint64_t>(mapping_start),
-				                      static_cast<uint64_t>(mapping_end));
+		auto read_occupied = [] {
+			std::vector<std::pair<uint64_t, uint64_t>> occupied;
+			FILE* maps = fopen("/proc/self/maps", "r");
+			EXIT_IF(maps == nullptr);
+			char line[512];
+			while (fgets(line, sizeof(line), maps) != nullptr) {
+				unsigned long long mapping_start = 0;
+				unsigned long long mapping_end   = 0;
+				if (sscanf(line, "%llx-%llx", &mapping_start, &mapping_end) == 2) {
+					occupied.emplace_back(static_cast<uint64_t>(mapping_start),
+					                      static_cast<uint64_t>(mapping_end));
+				}
 			}
-		}
-		fclose(maps);
+			fclose(maps);
+			return occupied;
+		};
 
+		enum class Reserve { Done, Occupied };
+		// Occupied: a mapping made after the maps snapshot (the brk heap grows while the snapshot
+		// is read and the free list is filled) holds part of the gap.
 		auto reserve_range = [this](uint64_t start, uint64_t end) {
 			start = AlignUp(start, PageSize());
 			end   = AlignDown(end, PageSize());
 			if (start == 0 || end <= start) {
-				return;
+				return Reserve::Done;
 			}
 
-			const auto size = end - start;
+			const auto size  = end - start;
 			int        flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
-#if defined(KYTY_LINKED_GUEST_ADDRESS_SPACE)
-			flags |= MAP_FIXED;
-#elif defined(MAP_FIXED_NOREPLACE)
+#if defined(MAP_FIXED_NOREPLACE)
 			flags |= MAP_FIXED_NOREPLACE;
 #endif
 
 			void* ptr = mmap(reinterpret_cast<void*>(start), size, PROT_NONE, flags, -1, 0);
+			if (ptr == MAP_FAILED && errno == EEXIST) {
+				return Reserve::Occupied;
+			}
 			if (ptr == MAP_FAILED || reinterpret_cast<uint64_t>(ptr) != start) {
 				if (ptr != MAP_FAILED) {
 					munmap(ptr, size);
 				}
-				return;
+				return Reserve::Done;
 			}
 
 			AddFreeUnlocked(start, size);
 			m_owned.emplace_back(start, size);
+			return Reserve::Done;
 		};
 
+		auto occupied = read_occupied();
 		for (const auto& [region_start, region_end]: regions) {
 			auto current = region_start;
-
-			for (const auto& [mapping_start, mapping_end]: occupied) {
-				if (mapping_end <= current) {
+			while (current < region_end) {
+				auto gap_end = region_end;
+				auto next    = region_end;
+				for (const auto& [mapping_start, mapping_end]: occupied) {
+					if (mapping_end <= current) {
+						continue;
+					}
+					if (mapping_start > current) {
+						gap_end = std::min(mapping_start, region_end);
+						next    = gap_end;
+					} else {
+						gap_end = current;
+						next    = std::min(mapping_end, region_end);
+					}
+					break;
+				}
+				if (gap_end > current && reserve_range(current, gap_end) == Reserve::Occupied) {
+					auto fresh = read_occupied();
+					EXIT_IF(fresh == occupied);
+					occupied = std::move(fresh);
 					continue;
 				}
-				if (mapping_start >= region_end) {
-					break;
-				}
-
-				if (mapping_start > current) {
-					reserve_range(current, std::min(mapping_start, region_end));
-				}
-
-				current = std::max(current, mapping_end);
-				if (current >= region_end) {
-					break;
-				}
-			}
-
-			if (current < region_end) {
-				reserve_range(current, region_end);
+				current = next;
 			}
 		}
 #else
