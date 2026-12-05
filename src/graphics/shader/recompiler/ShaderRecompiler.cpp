@@ -936,6 +936,13 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 		IR::RemoveIdentities(ir.blocks);
 		IR::EliminateDeadCode(ir.blocks);
 	}
+	// After read-lane elimination, which forwards EXEC saved in a VGPR lane to its restore.
+	if (IR::FoldNggVertexMask(ir) != 0) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::ResolveControlFlowIdentities(ir);
+		IR::RemoveIdentities(ir.blocks);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 	LowerTessellationMemory(ir, options);
 	// KYTY_DUMP_STDOUT=1 with the early dump: the decoded ISA and the IR that resource tracking is
 	// about to see go to stdout, so a shader the tracker rejects can still be inspected offline.

@@ -1594,7 +1594,136 @@ Value EmitLaneBitUncached(LaneFold& fold, Value word, uint32_t part, Block& bloc
 	}
 }
 
+// Component `part` of the ballot of true: the entry EXEC of a stage without helper invocations.
+bool IsBallotOfTrue(Value value, uint32_t part) {
+	const auto* extract = value.TryInstruction();
+	if (extract == nullptr || extract->GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
+	    !IsImmediate(Arg(*extract, 1), Type::U32) || Arg(*extract, 1).U32() != part) {
+		return false;
+	}
+	const auto* ballot = Arg(*extract, 0).TryInstruction();
+	return ballot != nullptr && ballot->GetOpcode() == ValueOpcode::Ballot &&
+	       IsImmediate(Arg(*ballot, 0), Type::U1) && Arg(*ballot, 0).U1();
+}
+
+// The ballot of true whose population `count` is (Translator: the NGG vertex count in s3 is the
+// BitCount32 of each wave word of the entry ballot, summed in wave64), or nullptr.
+Inst* PopulationBallot(Value count, uint32_t wave_size) {
+	const auto* inst = count.TryInstruction();
+	if (inst == nullptr) {
+		return nullptr;
+	}
+	const auto population = [](Value word, uint32_t part) -> Inst* {
+		const auto* bits = word.TryInstruction();
+		if (bits == nullptr || bits->GetOpcode() != ValueOpcode::BitCount32 ||
+		    !IsBallotOfTrue(Arg(*bits, 0), part)) {
+			return nullptr;
+		}
+		return Arg(*Arg(*bits, 0).TryInstruction(), 0).TryInstruction();
+	};
+	if (wave_size == 32u) {
+		return population(count, 0u);
+	}
+	if (inst->GetOpcode() != ValueOpcode::IAdd32) {
+		return nullptr;
+	}
+	for (const auto [low, high]: {std::pair {0u, 1u}, std::pair {1u, 0u}}) {
+		auto* ballot = population(Arg(*inst, low), 0u);
+		if (ballot != nullptr && population(Arg(*inst, high), 1u) == ballot) {
+			return ballot;
+		}
+	}
+	return nullptr;
+}
+
+// The ballot of true when `amount` is 0 - count (mod width), count being the population of that
+// ballot, possibly ORed with bits at or above the width (s3 also holds the GS primitive count
+// field and bit 28); else nullptr.
+Inst* NegatedPopulationBallot(Value amount, uint32_t width, uint32_t wave_size) {
+	const auto* negate = amount.TryInstruction();
+	if (negate == nullptr || negate->GetOpcode() != ValueOpcode::ISub32 ||
+	    !IsImmediate(Arg(*negate, 0), Type::U32) || Arg(*negate, 0).U32() != 0u) {
+		return nullptr;
+	}
+	auto        count = Arg(*negate, 1);
+	const auto* inst  = count.TryInstruction();
+	if (inst != nullptr && inst->GetOpcode() == ValueOpcode::BitwiseOr32) {
+		for (const uint32_t constant: {0u, 1u}) {
+			const auto high = Arg(*inst, constant);
+			if (IsImmediate(high, Type::U32) && (high.U32() & (width - 1u)) == 0u) {
+				count = Arg(*inst, 1u - constant);
+				break;
+			}
+		}
+	}
+	return PopulationBallot(count, wave_size);
+}
+
 } // namespace
+
+// The NGG contract: merged_wave_info's vertex count n says lanes 0 to n-1 hold the wave's
+// vertices, so a vertex shader builds its EXEC as ~0 >> (0 - n) (S_LSHR_B64 exec, -1, -s3). The
+// translator's n is the number of running host invocations, so that mask is the set of vertex
+// lanes, the ballot of true, whichever host lanes run: on a host that packs them from lane 0, as
+// AMD does, the two are equal bit for bit; on any other, the ballot is what the guest asked for.
+uint32_t FoldNggVertexMask(Program& program) {
+	if (!GetCodegenOptions().ngg_vertex_mask || program.stage != ShaderType::Vertex ||
+	    program.blocks.empty()) {
+		return 0;
+	}
+	const auto wave_size = program.wave_size;
+	uint32_t   folded    = 0;
+	for (auto* block: program.blocks) {
+		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+			const auto opcode = inst->GetOpcode();
+			if (opcode == ValueOpcode::ShiftRightLogical64 && wave_size == 64u &&
+			    IsImmediate(Arg(*inst, 0), Type::U64) && Arg(*inst, 0).U64() == UINT64_MAX) {
+				auto* ballot = NegatedPopulationBallot(Arg(*inst, 1), 64u, wave_size);
+				if (ballot == nullptr) {
+					continue;
+				}
+				const auto word = [&](uint32_t part) {
+					return Value(&*block->PrependNewInst(inst, ValueOpcode::CompositeExtractU32x4,
+					                                     {Value(ballot), Value(part)}));
+				};
+				const auto low  = word(0u);
+				const auto high = word(1u);
+				Replace(*inst, Value(&*block->PrependNewInst(inst, ValueOpcode::CompositeConstructU64,
+				                                             {low, high})));
+				folded++;
+			} else if (opcode == ValueOpcode::ShiftRightLogical32 && wave_size == 32u &&
+			           IsImmediate(Arg(*inst, 0), Type::U32) && Arg(*inst, 0).U32() == UINT32_MAX) {
+				auto* ballot = NegatedPopulationBallot(Arg(*inst, 1), 32u, wave_size);
+				if (ballot == nullptr) {
+					continue;
+				}
+				Replace(*inst, Value(&*block->PrependNewInst(inst, ValueOpcode::CompositeExtractU32x4,
+				                                             {Value(ballot), Value(0u)})));
+				folded++;
+			}
+		}
+	}
+	if (folded == 0) {
+		return 0;
+	}
+	// EXEC saved and restored across control flow reaches its reads through phis of the mask.
+	ConstantPropagationPass(program.blocks, wave_size);
+	// A running invocation's own bit of the ballot of true is set (no helpers outside pixel shaders).
+	LaneFold fold {program, false, Value {}};
+	for (auto* block: program.blocks) {
+		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+			if (inst->GetOpcode() != ValueOpcode::INotEqual32) {
+				continue;
+			}
+			const auto read = MatchLaneBit(*inst);
+			if (read && LaneBitSet(fold, read->low, 0u, 0, false) &&
+			    (read->high_half.IsEmpty() || LaneBitSet(fold, read->high, 1u, 0, false))) {
+				Replace(*inst, Value(true));
+			}
+		}
+	}
+	return folded;
+}
 
 // KYTY_FOLD_LANE_MASKS=1 (CodegenOptions::fold_lane_masks, default off).
 uint32_t FoldLaneMasks(Program& program) {
