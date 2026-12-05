@@ -5,6 +5,9 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -36,6 +39,20 @@ struct DebugStats {
 	uint64_t page_entries_total  = 0; // Per side.
 };
 [[nodiscard]] DebugStats GetDebugStats();
+
+// One entry of the guest virtual range table: the game's own range name (sceKernelSetVirtualRangeName
+// or a named map) and, for direct memory, its offset in the direct-memory backing.
+struct VirtualRangeEntry {
+	uint64_t    start       = 0;
+	uint64_t    size        = 0;
+	uint64_t    offset      = 0;
+	int         protection  = 0;
+	int         memory_type = 0;
+	const char* type        = "";
+	char        name[32]    = {};
+};
+// The whole table, sorted by address; takes only the table's bookkeeping lock.
+[[nodiscard]] std::vector<VirtualRangeEntry> VirtualRangeTable();
 
 struct Lifecycle {
 	static constexpr const char* name       = "Memory";

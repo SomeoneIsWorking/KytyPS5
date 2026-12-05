@@ -591,6 +591,11 @@ public:
 		return m_generation.load(std::memory_order_acquire);
 	}
 
+	[[nodiscard]] std::vector<Range> All() {
+		Common::LockGuard lock(m_mutex);
+		return m_ranges;
+	}
+
 	uint64_t CountPageTableEntries(bool gpu) {
 		Common::LockGuard lock(m_mutex);
 
@@ -5245,6 +5250,42 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 	}
 
 	return OK;
+}
+
+static const char* VirtualRangeTypeName(VirtualRangeType type) {
+	switch (type) {
+		case VirtualRangeType::Reserved: return "reserved";
+		case VirtualRangeType::PoolReserved: return "pool-reserved";
+		case VirtualRangeType::Direct: return "direct";
+		case VirtualRangeType::Flexible: return "flexible";
+		case VirtualRangeType::Pooled: return "pooled";
+		case VirtualRangeType::Stack: return "stack";
+		case VirtualRangeType::Code: return "code";
+		case VirtualRangeType::Runtime: return "runtime";
+	}
+	return "?";
+}
+
+std::vector<VirtualRangeEntry> VirtualRangeTable() {
+	std::vector<VirtualRangeEntry> table;
+	if (g_virtual_ranges == nullptr) {
+		return table;
+	}
+	const auto ranges = g_virtual_ranges->All();
+	table.reserve(ranges.size());
+	for (const auto& range: ranges) {
+		VirtualRangeEntry entry;
+		entry.start       = range.start;
+		entry.size        = range.size;
+		entry.offset      = range.offset;
+		entry.protection  = range.protection;
+		entry.memory_type = range.memory_type;
+		entry.type        = VirtualRangeTypeName(range.type);
+		std::memcpy(entry.name, range.name, sizeof(entry.name));
+		entry.name[sizeof(entry.name) - 1] = '\0';
+		table.push_back(entry);
+	}
+	return table;
 }
 
 DebugStats GetDebugStats() {
