@@ -25,7 +25,9 @@
 //    frames fill 60 Hz evenly.
 //  - The whole composited frame is interpolated, HUD included: no HUD-less input, so world-anchored
 //    UI moves with the world in generated frames instead of being held from the real frame.
-//  - A frame without inputs (loading screens, menus drawn without the upscale pass) is shown alone.
+//  - A frame without inputs (loading screens, menus drawn without the upscale pass) is shown alone,
+//    without the presenter scaling it (CanGenerate).
+//  - A descriptor set FSR cannot allocate while running turns frame generation off.
 //  Statistics: fsrStats.h.
 
 namespace Libs::Graphics::Fsr {
@@ -53,6 +55,9 @@ struct PresentImage {
 	uint32_t height  = 0;
 	bool     hdr     = false;
 };
+// Present thread, before preparing `real`: whether `frame` has inputs and a format FSR takes (counted
+// as not generated when false).
+[[nodiscard]] bool CanGenerate(uint64_t frame, VkFormat format);
 // Present thread. `frame` is the game frame `real` shows. True: the frame between the previous one
 // and `real` is recorded into `output` (same size and format, storage usage, in GENERAL before and
 // after). The presenter alternates between two outputs and waits for the commands that last used one

@@ -408,8 +408,16 @@ struct Presenter::Impl {
 		Frame* real      = nullptr;
 	};
 	Generated GenerateFrame();
-	// `source` over all of `target`, filtered as the present would draw it.
+	// `source` over all of `target`, filtered as the present would draw it (drawn when `target` is
+	// drawable, else blitted).
 	void ScaleFrame(vk::CommandBuffer command, Frame& source, Frame& target);
+	// What GenerateFrame can do with frames of one format.
+	struct GenerateSupport {
+		vk::Format format   = vk::Format::eUndefined;
+		bool       usable   = false; // FSR writes it as storage and the scaled copy can be blitted
+		bool       drawable = false; // the scaled copy can be drawn (the present's filter)
+	};
+	const GenerateSupport& SupportFor(vk::Format format);
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -421,9 +429,10 @@ struct Presenter::Impl {
 	std::array<Layer, 2>  layers {};
 	std::array<Frame, 2>  generated {}; // GenerateFrame's outputs, used in turn
 	std::array<Frame, 2>  scaled {};    // the game frames they were generated before, at the same size
-	PresentFilter         scale_filter;
-	uint32_t              generated_next          = 0;
-	bool                  generated_unsupported   = false;
+	PresentFilter         scale_filter; // draws the scaled copies; rebuilt when their format changes
+	vk::Format            scaled_format  = vk::Format::eUndefined;
+	uint32_t              generated_next = 0;
+	GenerateSupport       generate_support;
 	std::atomic<uint64_t> presented_overlay_revision {0};
 };
 
@@ -1318,8 +1327,9 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
 // thread records on it), the presenter's frames (the flip queue hands a frame over only once the GPU
 // completed its copy, FlipQueue::Complete) and the swapchain images, and the graphics queue, which
 // has its own lock (queue_mutex, also taken by the RenderDoc capture boundaries). Under the
-// renderer's lock the GPU thread waited for that whole recording and submission once a frame. (This
-// tree has no frame generation, which shares the renderer's state and keeps the lock in theirs.)
+// renderer's lock the GPU thread waited for that whole recording and submission once a frame. FSR frame
+// generation records on present_scheduler too (GenerateFrame, under present_mutex); it reads only its
+// own copies of the frame's inputs (renderer/fsr.h).
 static bool PresentUnlocked() {
 	static const bool enabled = [] {
 		const auto* value = std::getenv("KYTY_PRESENT_UNLOCKED");
@@ -1380,7 +1390,9 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 		EXIT_IF(producer->IsInvalid());
 		frame->Clear(*producer, clear);
 	} else {
-		auto& command = m_impl->present_scheduler.BeginCommand();
+		// present_scheduler is the present path's (Present, GenerateFrame): one recorder at a time.
+		Common::LockGuard present_lock(m_impl->present_mutex);
+		auto&             command = m_impl->present_scheduler.BeginCommand();
 		frame->Clear(command, clear);
 		frame->present_tick = m_impl->present_scheduler.Submit();
 	}
@@ -1479,30 +1491,55 @@ void Presenter::Impl::Present() {
 	(void)PresentSource(layers[0].frame);
 }
 
+const Presenter::Impl::GenerateSupport& Presenter::Impl::SupportFor(vk::Format format) {
+	if (generate_support.format == format) {
+		return generate_support;
+	}
+	const auto features       = window.graphic_ctx.GetFormatProperties(format).optimalTilingFeatures;
+	generate_support.format   = format;
+	generate_support.usable   = static_cast<bool>(features & vk::FormatFeatureFlagBits::eStorageImage) &&
+	                          static_cast<bool>(features & vk::FormatFeatureFlagBits::eBlitDst);
+	generate_support.drawable = static_cast<bool>(features & vk::FormatFeatureFlagBits::eColorAttachment);
+	LOGF("FSR FG: presented frame format %s: %s\n", vk::to_string(format).c_str(),
+	     generate_support.usable ? "frames are generated" : "no storage or blit support, frames are not generated");
+	return generate_support;
+}
+
 Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {
 	auto* real = layers[0].frame;
-	if (!Fsr::FrameGenActive() || real == nullptr || real->blank || generated_unsupported) {
+	if (!Fsr::FrameGenActive() || real == nullptr || real->blank) {
 		return {};
 	}
 	const uint64_t frame_number = LowLatency::NextPresentFrame();
 	const auto     extent       = swapchain.PictureExtent();
-	if (frame_number == 0 || extent.width == 0 || extent.height == 0) {
+	const auto     format       = real->image.format;
+	if (frame_number == 0 || extent.width == 0 || extent.height == 0 ||
+	    !Fsr::CanGenerate(frame_number, static_cast<VkFormat>(format))) {
 		return {};
 	}
-	auto&      graphics = window.graphic_ctx;
-	const auto format   = real->image.format;
-	if (!(graphics.GetFormatProperties(format).optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage)) {
-		generated_unsupported = true;
-		LOGF("FSR FG: the presented frame format %s is not a storage format; frame generation off\n",
-		     vk::to_string(format).c_str());
+	const auto& support = SupportFor(format);
+	if (!support.usable) {
 		return {};
+	}
+	std::optional<RenderLockGuard> render_lock;
+	if (!PresentUnlocked()) {
+		render_lock.emplace(renderer.GetMutex());
+	}
+	auto& graphics = window.graphic_ctx;
+	if (scaled_format != format) {
+		// The scale pipeline is rebuilt for the new format: no scale of the other pair may still run.
+		for (size_t i = 0; i < generated.size(); i++) {
+			present_scheduler.Wait(std::max(generated[i].present_tick, scaled[i].present_tick));
+		}
+		scaled_format = format;
 	}
 	// FSR interpolates at the size the picture is presented at, not the game's output size.
 	auto& output = generated[generated_next];
 	auto& source = scaled[generated_next];
 	present_scheduler.Wait(std::max(output.present_tick, source.present_tick));
 	output.Configure(graphics, extent, format, vk::ImageUsageFlagBits::eStorage);
-	source.Configure(graphics, extent, format, vk::ImageUsageFlagBits::eColorAttachment);
+	source.Configure(graphics, extent, format,
+	                 support.drawable ? vk::ImageUsageFlags {vk::ImageUsageFlagBits::eColorAttachment} : vk::ImageUsageFlags {});
 	auto& command = present_scheduler.BeginCommand();
 	ScaleFrame(command.Handle(), *real, source);
 	source.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
@@ -1537,8 +1574,7 @@ void Presenter::Impl::ScaleFrame(vk::CommandBuffer command, Frame& source, Frame
 	const vk::Extent2D from {source.image.extent.width, source.image.extent.height};
 	const vk::Extent2D to {target.image.extent.width, target.image.extent.height};
 	auto&              graphics = window.graphic_ctx;
-	const bool         drawable = static_cast<bool>(graphics.GetFormatProperties(target.image.format).optimalTilingFeatures &
-	                                                vk::FormatFeatureFlagBits::eColorAttachment);
+	const bool         drawable = static_cast<bool>(target.image.usage & vk::ImageUsageFlagBits::eColorAttachment);
 	if (drawable && PresentBoxDownscaleEnabled() && PresentNeedsFilter(from, to)) {
 		for (auto* frame: {&source, &target}) {
 			if (frame->view == nullptr) {
