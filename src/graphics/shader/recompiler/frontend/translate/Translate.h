@@ -43,4 +43,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason = nullptr,
                      bool* uniform_loads = nullptr);
 
+// KYTY_EXEC_BRANCH_PER_LANE (LaneLocal.cpp): the pcs of the S_CBRANCH_EXECZ/EXECNZ that a program running one
+// guest lane per host invocation may branch on per invocation (on the lane's own EXEC bit) with the same results.
+std::vector<uint32_t> PerLaneExecBranches(const Decoder::Program& program);
+
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

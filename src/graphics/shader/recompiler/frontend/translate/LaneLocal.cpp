@@ -49,6 +49,7 @@ constexpr int VccLo  = 106;
 constexpr int VccHi  = 107;
 constexpr int M0     = 124;
 constexpr int Scc    = 125; // (the null register's number: SCC in the sets of scalar registers)
+constexpr int SccFromLane = 120; // (no register: in the ways' symbols, whether SCC holds one lane's mask bit)
 constexpr int ExecLo = 126;
 constexpr int ExecHi = 127;
 
@@ -323,10 +324,67 @@ public:
 
 	bool Run(std::string* reason) {
 		const auto& blocks = m_cfg.blocks;
+		std::vector<State> in;
+		std::vector<bool>  reached;
+		if (!Fixpoint(in, reached, reason)) return false;
+		// The checks, on the fixpoint's states.
+		std::vector<State> out(blocks.size());
+		for (size_t block = 0; block < blocks.size(); ++block) {
+			if (!reached[block]) continue;
+			State state = in[block];
+			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i) {
+				if (const char* refused = Check(block, i, state)) {
+					if (reason != nullptr) *reason = fmt::format("{} (0x{:x})", refused, m_program.instructions[i].pc);
+					return false;
+				}
+				Transfer(m_program.instructions[i], state);
+			}
+			out[block] = state;
+		}
+		return WaveBranches(out, reached, reason);
+	}
+
+	// KYTY_EXEC_BRANCH_PER_LANE: the pcs of the S_CBRANCH_EXECZ/EXECNZ a lane may take on its own when the
+	// program runs one lane per host invocation. A lane whose EXEC bit is clear goes the way of a wave without
+	// active lanes while the others go on; that changes nothing when the way it skips leads straight to the merge,
+	// never sets its EXEC bit, reads none of its registers or mask bits from the other lanes, and leaves the
+	// scalar registers the merge reads as the wave would.
+	std::vector<uint32_t> PerLaneExecBranches() {
+		std::vector<uint32_t> pcs;
+		const auto&           blocks = m_cfg.blocks;
+		std::vector<State>    in;
+		std::vector<bool>     reached;
+		if (!Fixpoint(in, reached, nullptr)) return pcs;
+		std::vector<State> out(blocks.size());
+		for (size_t block = 0; block < blocks.size(); ++block) {
+			if (!reached[block]) continue;
+			out[block] = in[block];
+			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i)
+				Transfer(m_program.instructions[i], out[block]);
+		}
+		const BranchGraph graph(*this);
+		for (size_t b = 0; b < blocks.size(); ++b) {
+			const auto& terminator = blocks[b].terminator;
+			if (!reached[b] || blocks[b].inst_end == blocks[b].inst_begin ||
+			    terminator.kind != CFG::TerminatorKind::ConditionalBranch || terminator.true_block == terminator.false_block ||
+			    (terminator.condition != CFG::BranchCondition::ExecZero &&
+			     terminator.condition != CFG::BranchCondition::ExecNonZero))
+				continue;
+			const auto& branch = m_program.instructions[blocks[b].inst_end - 1];
+			if (branch.opcode != Opcode::S_CBRANCH_EXECZ && branch.opcode != Opcode::S_CBRANCH_EXECNZ) continue;
+			if (BranchHolds(b, out[b], graph, &in, nullptr)) pcs.push_back(branch.pc);
+		}
+		return pcs;
+	}
+
+private:
+	// The fixpoint of the forward facts: each block's state on entry, and which blocks the entry reaches.
+	bool Fixpoint(std::vector<State>& in, std::vector<bool>& reached, std::string* reason) {
+		const auto& blocks = m_cfg.blocks;
 		if (blocks.empty() || m_cfg.irreducible) return Refuse(reason, "control flow");
 		for (size_t i = 0; i < blocks.size(); ++i) m_index_of[blocks[i].id] = i;
-		std::vector<State> in(blocks.size());
-		std::vector<bool>  reached(blocks.size(), false);
+		in.assign(blocks.size(), State {});
+		reached.assign(blocks.size(), false);
 		size_t             entry = 0;
 		if (const auto found = m_index_of.find(m_cfg.entry_block); found != m_index_of.end()) entry = found->second;
 		in[entry].mask.set(ExecLo).set(ExecHi);
@@ -363,24 +421,9 @@ public:
 				}
 			}
 		}
-		// The checks, on the fixpoint's states.
-		std::vector<State> out(blocks.size());
-		for (size_t block = 0; block < blocks.size(); ++block) {
-			if (!reached[block]) continue;
-			State state = in[block];
-			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i) {
-				if (const char* refused = Check(block, i, state)) {
-					if (reason != nullptr) *reason = fmt::format("{} (0x{:x})", refused, m_program.instructions[i].pc);
-					return false;
-				}
-				Transfer(m_program.instructions[i], state);
-			}
-			out[block] = state;
-		}
-		return WaveBranches(out, reached, reason);
+		return true;
 	}
 
-private:
 	static bool Refuse(std::string* reason, std::string_view why) {
 		if (reason != nullptr) *reason = why;
 		return false;
@@ -906,9 +949,65 @@ private:
 		return nullptr;
 	}
 
-	// The scalar registers at `merge` after the ways from `seed` (none reaching it: all unknown).
+	// On a way the other lanes take while one lane, its EXEC bit clear, is not running (PerLaneExecBranches): what
+	// would read that lane (its registers from another lane, its bit of a lane mask as data, SCC or a branch on VCC
+	// made from that bit) or act once for the wave.
+	static const char* LaneRefusal(const Instruction& inst, const State& before, const Syms& syms) {
+		switch (inst.opcode) {
+			case Opcode::V_READLANE_B32: return "V_READLANE";
+			case Opcode::V_WRITELANE_B32: return "V_WRITELANE";
+			case Opcode::V_PERMLANE16_B32:
+			case Opcode::V_PERMLANEX16_B32: return "V_PERMLANE";
+			case Opcode::DS_SWIZZLE_B32:
+			case Opcode::DS_PERMUTE_B32:
+			case Opcode::DS_BPERMUTE_B32: return "an LDS lane exchange";
+			case Opcode::DS_APPEND:
+			case Opcode::DS_CONSUME:
+			case Opcode::DS_ORDERED_COUNT: return "a wave counter";
+			case Opcode::S_GETPC_B64:
+			case Opcode::S_SETPC_B64:
+			case Opcode::S_SUBVECTOR_LOOP_BEGIN:
+			case Opcode::S_SUBVECTOR_LOOP_END: return "program counter";
+			case Opcode::S_SENDMSG:
+			case Opcode::S_SETREG_B32:
+			case Opcode::S_TRAP:
+			case Opcode::S_TTRACEDATA: return "wave message";
+			case Opcode::UNKNOWN:
+			case Opcode::UNSUPPORTED: return "unknown instruction";
+			default: break;
+		}
+		const auto lane_bit = [&](int reg, uint32_t count) {
+			for (uint32_t k = 0; reg >= 0 && k < count && reg + static_cast<int>(k) < 128; ++k)
+				if (before.mask.test(static_cast<size_t>(reg) + k) && syms[static_cast<size_t>(reg) + k] != Sym::Zero) return true;
+			return false;
+		};
+		const bool scc_read = ReadsScc(inst.opcode) || inst.src0.kind == OperandKind::Scc || inst.src1.kind == OperandKind::Scc ||
+		                      inst.src2.kind == OperandKind::Scc;
+		if (scc_read && before.scc_mask && syms[SccFromLane] != Sym::Zero) return "SCC made from the lane's mask bit";
+		if ((inst.opcode == Opcode::S_CBRANCH_VCCZ || inst.opcode == Opcode::S_CBRANCH_VCCNZ) &&
+		    (syms[VccLo] != Sym::Zero || syms[VccHi] != Sym::Zero))
+			return "a branch on VCC with the lane's bit";
+		const bool valu = inst.family == Family::VOP1 || inst.family == Family::VOP2 || inst.family == Family::VOP3 ||
+		                  inst.family == Family::VOP3P || inst.family == Family::VOPC;
+		const bool sop = inst.family == Family::SOP1 || inst.family == Family::SOP2 || inst.family == Family::SOPK ||
+		                 inst.family == Family::SOPC;
+		const int  select = valu ? LaneSelectSource(inst) : -1;
+		for (uint32_t s = 0; s < 4; ++s) {
+			const auto& source = *Source(inst, s);
+			if (source.dpp) return "DPP";
+			if (source.kind == OperandKind::VccZ || source.kind == OperandKind::ExecZ) return "VCCZ/EXECZ as data";
+			// (A lane select and a mask operation keep each lane's bit to that lane.)
+			if (static_cast<int>(s) == select || (sop && MaskOperation(inst.opcode))) continue;
+			if (lane_bit(ScalarIndex(source), SourceWidth(inst, s))) return "the lane's mask bit as data";
+		}
+		if (inst.opcode == Opcode::V_READFIRSTLANE_B32 && !before.active) return "V_READFIRSTLANE where no lane may be active";
+		return nullptr;
+	}
+
+	// The scalar registers at `merge` after the ways from `seed` (none reaching it: all unknown). With `lane`
+	// (the fixpoint's entry states), the way of the lanes still running while one is not (LaneRefusal).
 	bool Ways(size_t seed, size_t merge, const Syms& entry, const std::vector<std::vector<size_t>>& successors,
-	          Syms& at_merge, std::string* reason) const {
+	          Syms& at_merge, const std::vector<State>* lane, std::string* reason) const {
 		const auto& blocks = m_cfg.blocks;
 		const auto  join   = [](Syms& into, const Syms& from) {
             bool changed = false;
@@ -936,13 +1035,31 @@ private:
 			const auto block = work.front();
 			work.pop_front();
 			queued[block] = false;
-			Syms syms     = in[block];
+			Syms  syms    = in[block];
+			State state   = lane != nullptr ? (*lane)[block] : State {};
 			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i) {
 				const auto& inst = m_program.instructions[i];
-				if (const char* refused = SymTransfer(inst, syms)) {
+				const char* refused = lane != nullptr ? LaneRefusal(inst, state, syms) : nullptr;
+				if (refused == nullptr) refused = SymTransfer(inst, syms);
+				if (refused != nullptr) {
 					if (reason != nullptr)
 						*reason = fmt::format("{} between a lane-mask branch and its merge (0x{:x})", refused, inst.pc);
 					return false;
+				}
+				if (lane != nullptr) {
+					const State before = state;
+					Transfer(inst, state);
+					if (WritesScc(inst.opcode) || !KeepsScc(inst.opcode)) {
+						// SCC made from masks carries the lane's bit unless each mask it read has it clear.
+						bool lane_bit = false;
+						for (uint32_t s = 0; s < 4; ++s) {
+							const int reg = ScalarIndex(*Source(inst, s));
+							for (uint32_t k = 0; reg >= 0 && k < 2 && reg + static_cast<int>(k) < 128; ++k)
+								lane_bit = lane_bit || (before.mask.test(static_cast<size_t>(reg) + k) &&
+								                        syms[static_cast<size_t>(reg) + k] != Sym::Zero);
+						}
+						syms[SccFromLane] = state.scc_mask && lane_bit ? Sym::Unknown : Sym::Zero;
+					}
 				}
 			}
 			for (const auto s: successors[block]) {
@@ -967,105 +1084,131 @@ private:
 		return true;
 	}
 
+	// Successors by index, scalar liveness and post-dominators of the graph.
+	struct BranchGraph {
+		std::vector<std::vector<size_t>> successors;
+		std::vector<Scalars>             live_in;
+		std::vector<std::vector<bool>>   post; // (a block's set: itself and what every path from it to an exit passes)
+
+		explicit BranchGraph(const Analysis& analysis) {
+			const auto&  blocks = analysis.m_cfg.blocks;
+			const size_t count  = blocks.size();
+			successors.resize(count);
+			for (size_t b = 0; b < count; ++b)
+				for (const auto id: blocks[b].successors)
+					if (const auto found = analysis.m_index_of.find(id); found != analysis.m_index_of.end())
+						successors[b].push_back(found->second);
+			std::vector<Scalars> use(count), def(count);
+			live_in.assign(count, Scalars {});
+			for (size_t b = 0; b < count; ++b)
+				for (auto i = blocks[b].inst_begin; i < blocks[b].inst_end; ++i) {
+					Scalars reads, writes;
+					ScalarUses(analysis.m_program.instructions[i], reads);
+					ScalarDefs(analysis.m_program.instructions[i], true, writes);
+					use[b] |= reads & ~def[b];
+					def[b] |= writes;
+				}
+			for (bool changed = true; changed;) {
+				changed = false;
+				for (size_t b = count; b-- > 0;) {
+					Scalars out_live;
+					for (const auto s: successors[b]) out_live |= live_in[s];
+					const auto in = use[b] | (out_live & ~def[b]);
+					if (in != live_in[b]) {
+						live_in[b] = in;
+						changed    = true;
+					}
+				}
+			}
+			post.assign(count, std::vector<bool>(count, true));
+			for (size_t b = 0; b < count; ++b)
+				if (successors[b].empty()) {
+					post[b].assign(count, false);
+					post[b][b] = true;
+				}
+			for (bool changed = true; changed;) {
+				changed = false;
+				for (size_t b = count; b-- > 0;) {
+					if (successors[b].empty()) continue;
+					std::vector<bool> next(count, true);
+					for (const auto s: successors[b])
+						for (size_t k = 0; k < count; ++k) next[k] = next[k] && post[s][k];
+					next[b] = true;
+					if (next != post[b]) {
+						post[b] = std::move(next);
+						changed = true;
+					}
+				}
+			}
+		}
+	};
+
+	// Whether the branch ending block `b` (on EXEC or VCC) changes nothing when a half (`lane` null: the fixpoint's
+	// checks hold) or one lane (`lane`: the fixpoint's entry states) without active lanes goes its own way: both ways
+	// to the merge keep its lanes inactive and the scalar registers the merge reads are the same both ways.
+	bool BranchHolds(size_t b, const State& at_branch, const BranchGraph& graph, const std::vector<State>* lane,
+	                 std::string* reason) const {
+		const auto&  blocks     = m_cfg.blocks;
+		const size_t count      = blocks.size();
+		const auto&  terminator = blocks[b].terminator;
+		bool         vcc = false, zero_taken = false; // (the way of a half without an active lane)
+		switch (terminator.condition) {
+			case CFG::BranchCondition::ExecZero: zero_taken = true; break;
+			case CFG::BranchCondition::ExecNonZero: break;
+			case CFG::BranchCondition::VccZero: vcc = zero_taken = true; break;
+			case CFG::BranchCondition::VccNonZero: vcc = true; break;
+			default: return true;
+		}
+		const auto half_way = m_index_of.find(zero_taken ? terminator.true_block : terminator.false_block);
+		const auto wave_way = m_index_of.find(zero_taken ? terminator.false_block : terminator.true_block);
+		if (half_way == m_index_of.end() || wave_way == m_index_of.end()) return Refuse(reason, "control flow");
+		// The merge: the nearest block both ways pass (none: no code after both).
+		std::vector<bool> common = graph.post[half_way->second];
+		for (size_t k = 0; k < count; ++k) common[k] = common[k] && graph.post[wave_way->second][k];
+		const auto members = static_cast<size_t>(std::ranges::count(common, true));
+		size_t     merge   = count;
+		for (size_t k = 0; k < count && merge == count; ++k)
+			if (common[k] && static_cast<size_t>(std::ranges::count(graph.post[k], true)) == members) merge = k;
+		// A lane alone runs nothing before the merge (it would see only its own bits in the wave's masks).
+		if (lane != nullptr && half_way->second != merge) return Refuse(reason, "code on the way of an inactive lane");
+		// At the branch, the half's bits are zero in EXEC, in VCC (a branch on VCC) and in masks within EXEC.
+		Syms entry;
+		entry.fill(Sym::Original);
+		entry[ExecLo] = entry[ExecHi] = Sym::Zero;
+		entry[SccFromLane] = Sym::Zero;
+		if (vcc) entry[VccLo] = entry[VccHi] = Sym::Zero;
+		for (int r = 0; r < M0; r += 2)
+			if (PairFacts(r, at_branch).within) entry[r] = entry[r + 1] = Sym::Zero;
+		Syms half, wave;
+		if (!Ways(half_way->second, merge, entry, graph.successors, half, lane, reason) ||
+		    !Ways(wave_way->second, merge, entry, graph.successors, wave, lane, reason))
+			return false;
+		if (merge == count) return true;
+		std::string escaping;
+		for (size_t r = 0; r < 128; ++r)
+			if (graph.live_in[merge].test(r) && (half[r] == Sym::Unknown || half[r] != wave[r]))
+				escaping += " " + ScalarName(static_cast<int>(r));
+		if (!escaping.empty()) {
+			if (reason != nullptr) {
+				const auto& last = m_program.instructions[blocks[b].inst_end - 1];
+				*reason = fmt::format("scalar state escapes a lane-mask branch (0x{:x}:{})", last.pc, escaping);
+			}
+			return false;
+		}
+		return true;
+	}
+
 	// A branch on EXEC or VCC (within the checks above) goes another way for a half than for the wave only when the
 	// half has no active lane. Both ways to the merge must keep the half's lanes inactive, and the scalar registers the
 	// merge reads must be the same both ways.
 	bool WaveBranches(const std::vector<State>& out, const std::vector<bool>& reached, std::string* reason) const {
-		const auto&  blocks = m_cfg.blocks;
-		const size_t count  = blocks.size();
-		std::vector<std::vector<size_t>> successors(count);
-		for (size_t b = 0; b < count; ++b)
-			for (const auto id: blocks[b].successors)
-				if (const auto found = m_index_of.find(id); found != m_index_of.end()) successors[b].push_back(found->second);
-		// Liveness (backward, to a fixpoint).
-		std::vector<Scalars> use(count), def(count), live_in(count);
-		for (size_t b = 0; b < count; ++b)
-			for (auto i = blocks[b].inst_begin; i < blocks[b].inst_end; ++i) {
-				Scalars reads, writes;
-				ScalarUses(m_program.instructions[i], reads);
-				ScalarDefs(m_program.instructions[i], true, writes);
-				use[b] |= reads & ~def[b];
-				def[b] |= writes;
-			}
-		for (bool changed = true; changed;) {
-			changed = false;
-			for (size_t b = count; b-- > 0;) {
-				Scalars out_live;
-				for (const auto s: successors[b]) out_live |= live_in[s];
-				const auto in = use[b] | (out_live & ~def[b]);
-				if (in != live_in[b]) {
-					live_in[b] = in;
-					changed    = true;
-				}
-			}
-		}
-		// Post-dominators (a block's set: itself and what every path from it to an exit passes).
-		std::vector<std::vector<bool>> post(count, std::vector<bool>(count, true));
-		for (size_t b = 0; b < count; ++b)
-			if (successors[b].empty()) {
-				post[b].assign(count, false);
-				post[b][b] = true;
-			}
-		for (bool changed = true; changed;) {
-			changed = false;
-			for (size_t b = count; b-- > 0;) {
-				if (successors[b].empty()) continue;
-				std::vector<bool> next(count, true);
-				for (const auto s: successors[b])
-					for (size_t k = 0; k < count; ++k) next[k] = next[k] && post[s][k];
-				next[b] = true;
-				if (next != post[b]) {
-					post[b] = std::move(next);
-					changed = true;
-				}
-			}
-		}
-		for (size_t b = 0; b < count; ++b) {
-			const auto& terminator = blocks[b].terminator;
+		const BranchGraph graph(*this);
+		for (size_t b = 0; b < m_cfg.blocks.size(); ++b) {
+			const auto& terminator = m_cfg.blocks[b].terminator;
 			if (!reached[b] || terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
 			    terminator.true_block == terminator.false_block)
 				continue;
-			bool vcc = false, zero_taken = false; // (the way of a half without an active lane)
-			switch (terminator.condition) {
-				case CFG::BranchCondition::ExecZero: zero_taken = true; break;
-				case CFG::BranchCondition::ExecNonZero: break;
-				case CFG::BranchCondition::VccZero: vcc = zero_taken = true; break;
-				case CFG::BranchCondition::VccNonZero: vcc = true; break;
-				default: continue;
-			}
-			const auto half_way = m_index_of.find(zero_taken ? terminator.true_block : terminator.false_block);
-			const auto wave_way = m_index_of.find(zero_taken ? terminator.false_block : terminator.true_block);
-			if (half_way == m_index_of.end() || wave_way == m_index_of.end()) return Refuse(reason, "control flow");
-			// The merge: the nearest block both ways pass (none: no code after both).
-			std::vector<bool> common = post[half_way->second];
-			for (size_t k = 0; k < count; ++k) common[k] = common[k] && post[wave_way->second][k];
-			const auto members = static_cast<size_t>(std::ranges::count(common, true));
-			size_t     merge   = count;
-			for (size_t k = 0; k < count && merge == count; ++k)
-				if (common[k] && static_cast<size_t>(std::ranges::count(post[k], true)) == members) merge = k;
-			// At the branch, the half's bits are zero in EXEC, in VCC (a branch on VCC) and in masks within EXEC.
-			Syms entry;
-			entry.fill(Sym::Original);
-			entry[ExecLo] = entry[ExecHi] = Sym::Zero;
-			if (vcc) entry[VccLo] = entry[VccHi] = Sym::Zero;
-			for (int r = 0; r < M0; r += 2)
-				if (PairFacts(r, out[b]).within) entry[r] = entry[r + 1] = Sym::Zero;
-			Syms half, wave;
-			if (!Ways(half_way->second, merge, entry, successors, half, reason) ||
-			    !Ways(wave_way->second, merge, entry, successors, wave, reason))
-				return false;
-			if (merge == count) continue;
-			std::string escaping;
-			for (size_t r = 0; r < 128; ++r)
-				if (live_in[merge].test(r) && (half[r] == Sym::Unknown || half[r] != wave[r]))
-					escaping += " " + ScalarName(static_cast<int>(r));
-			if (!escaping.empty()) {
-				if (reason != nullptr) {
-					const auto& last = m_program.instructions[blocks[b].inst_end - 1];
-					*reason = fmt::format("scalar state escapes a lane-mask branch (0x{:x}:{})", last.pc, escaping);
-				}
-				return false;
-			}
+			if (!BranchHolds(b, out[b], graph, nullptr, reason)) return false;
 		}
 		return true;
 	}
@@ -1144,6 +1287,11 @@ bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason, bool*
 	if (!UniformLoadsEnabled() || !Analysis(program, cfg, true).Run(reason)) return false;
 	if (uniform_loads != nullptr) *uniform_loads = true;
 	return true;
+}
+
+std::vector<uint32_t> PerLaneExecBranches(const Decoder::Program& program) {
+	const auto cfg = CFG::BuildGraph(program);
+	return Analysis(program, cfg).PerLaneExecBranches();
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

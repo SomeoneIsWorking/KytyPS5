@@ -742,7 +742,8 @@ void Translator::WriteCompareResult(const Decoder::Operand& operand, IR::U1 valu
 	WriteMask(operand, ir.LogicalAnd(ir.GetExec(), value));
 }
 
-void Translator::AddBranchCondition(const CFG::BasicBlock& source, IR::BlockInfo& info) {
+void Translator::AddBranchCondition(const CFG::BasicBlock& source, IR::BlockInfo& info,
+                                     bool per_lane_exec) {
 	if (source.terminator.goto_value >= 0) {
 		if (source.terminator.goto_variable == UINT32_MAX) {
 			EXIT("block %u sets an invalid goto variable", source.id);
@@ -772,8 +773,12 @@ void Translator::AddBranchCondition(const CFG::BasicBlock& source, IR::BlockInfo
 		case CFG::BranchCondition::SccNonZero: condition = ir.GetScc(); break;
 		case CFG::BranchCondition::VccZero: condition = ir.LogicalNot(ir.AnyLane(ir.GetVcc())); break;
 		case CFG::BranchCondition::VccNonZero: condition = ir.AnyLane(ir.GetVcc()); break;
-		case CFG::BranchCondition::ExecZero: condition = ir.LogicalNot(ir.AnyLane(ir.GetExec())); break;
-		case CFG::BranchCondition::ExecNonZero: condition = ir.AnyLane(ir.GetExec()); break;
+		case CFG::BranchCondition::ExecZero:
+			condition = ir.LogicalNot(per_lane_exec ? ir.GetExec() : ir.AnyLane(ir.GetExec()));
+			break;
+		case CFG::BranchCondition::ExecNonZero:
+			condition = per_lane_exec ? ir.GetExec() : ir.AnyLane(ir.GetExec());
+			break;
 		case CFG::BranchCondition::ScalarInstruction:
 			EXIT_IF(instruction_branch_condition.IsEmpty());
 			condition = instruction_branch_condition;
@@ -1498,6 +1503,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}
 	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
 	                             (options.input_info.compute->float_mode & 0x10u) == 0;
+	// KYTY_EXEC_BRANCH_PER_LANE: a vertex shader runs one guest lane per host invocation.
+	std::vector<uint32_t> per_lane_exec;
+	if (options.stage == ShaderType::Vertex && GetCodegenOptions().exec_branch_per_lane) {
+		per_lane_exec = PerLaneExecBranches(decoded);
+	}
 	bool lds_write_pending = false;
 	for (const auto& cfg_block: cfg.blocks) {
 		const auto typed_index = block_indices.at(cfg_block.id);
@@ -1528,7 +1538,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			}
 			translator.TranslateInstruction(instruction);
 		}
-		translator.AddBranchCondition(cfg_block, result.block_info[typed_index]);
+		const bool per_lane =
+		    cfg_block.inst_end > cfg_block.inst_begin &&
+		    std::ranges::find(per_lane_exec, decoded.instructions[cfg_block.inst_end - 1].pc) != per_lane_exec.end();
+		translator.AddBranchCondition(cfg_block, result.block_info[typed_index], per_lane);
 		lds_write_pending = translator.LdsWritePending();
 	}
 	if (IR::ValidationEnabled()) {

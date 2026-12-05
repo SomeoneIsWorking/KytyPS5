@@ -17,7 +17,7 @@ public:
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
-	void AddBranchCondition(const CFG::BasicBlock& source, IR::BlockInfo& info);
+	void AddBranchCondition(const CFG::BasicBlock& source, IR::BlockInfo& info, bool per_lane_exec);
 	// LDS writes not yet ordered by a barrier; carried across blocks in program order.
 	[[nodiscard]] bool LdsWritePending() const { return lds_write_pending; }
 	void               SetLdsWritePending(bool pending) { lds_write_pending = pending; }
