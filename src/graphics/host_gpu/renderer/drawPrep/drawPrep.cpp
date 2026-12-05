@@ -792,6 +792,10 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
 }
 
 static void CountCertificate(const PreparedDraw& prepared) {
+	// The sums below only feed the counters (every committed draw would walk its read set).
+	if (!Profiler::FrameEventsCounted()) [[likely]] {
+		return;
+	}
 	const auto ranges = prepared.reads.Ranges();
 	Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepCertRanges, ranges.size());
 	uint64_t bytes = 0;
