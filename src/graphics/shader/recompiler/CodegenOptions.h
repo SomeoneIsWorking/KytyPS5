@@ -308,11 +308,12 @@ struct CodegenOptions {
 	// and shorter driver compiles; not in hull shaders, and in pixel shaders ANDed with the lane's
 	// own bit of a ballot of true (helper invocations may sit out of ballots).
 	bool fold_lane_masks = false;
-	// KYTY_NGG_VERTEX_MASK=0: keep the EXEC a vertex shader builds from its vertex count as a shift
-	// of lane bits. With it, that mask is the ballot of the running invocations (IR::FoldNggVertexMask),
-	// so EXEC is every running invocation and its VGPR merges are plain writes. Exact. RADV then
-	// applies its NGG culling to small vertex shaders whose position no longer sits in a branch.
-	bool ngg_vertex_mask = true;
+	// KYTY_NGG_VERTEX_MASK=1 (default off): the EXEC a wave64 vertex shader builds from its vertex
+	// count as a shift of lane bits becomes the ballot of the running invocations
+	// (IR::FoldNggVertexMask), so its VGPR merges are plain writes; exact on hosts that pack vertices
+	// from lane 0 (AMD). RADV then applies its NGG culling to small vertex shaders whose position no
+	// longer sits in a branch, which makes most of them larger.
+	bool ngg_vertex_mask = false;
 	// KYTY_RT_STUB=1: translate IMAGE_BVH_INTERSECT_RAY / IMAGE_BVH64_INTERSECT_RAY (MIMG
 	// 0xe6/0xe7) as "no intersection" for every lane instead of skipping compute dispatches that
 	// contain them (and failing other stages). A box node returns four invalid child pointers
