@@ -14745,6 +14745,47 @@ void TestRegisteredShaderCodeIdentity() {
   Check(prepare() == second, "re-registration after unmap did not restore identity");
 }
 
+// Shaders at 4 KiB-aligned addresses, prepared in turn, each see their own registration, before and
+// after one of them is registered again with different data (the per-thread shader map memo).
+void TestShaderMapMemoAlignedShaders() {
+  struct alignas(4096) Page {
+    std::array<uint32_t, 1024> words{};
+  };
+  constexpr uint32_t Shaders = 4;
+  std::vector<Page> pages(Shaders);
+  std::array<uint32_t, Shaders> scratch{};
+  const auto map = [&](uint32_t index, uint32_t scratch_dwords) {
+    ShaderMappedData mapped{};
+    mapped.code_size_bytes = sizeof(uint32_t);
+    mapped.scratch_size_dwords = scratch_dwords;
+    ShaderMapUserData(reinterpret_cast<uint64_t>(pages[index].words.data()), mapped);
+    scratch[index] = scratch_dwords;
+  };
+  const auto prepared_scratch = [&](uint32_t index) {
+    HW::ComputeShaderInfo regs{};
+    regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(pages[index].words.data());
+    regs.cs_regs.num_thread_x = 64;
+    regs.cs_regs.num_thread_y = regs.cs_regs.num_thread_z = 1;
+    ShaderComputeInputInfo input{};
+    (void)PrepareProgram(regs, HW::ShaderRegisters{}, input);
+    return input.scratch_size_dwords;
+  };
+  const auto check_all = [&](const char* message) {
+    for (uint32_t round = 0; round < 3; round++) {
+      for (uint32_t index = 0; index < Shaders; index++) {
+        Check(prepared_scratch(index) == scratch[index], message);
+      }
+    }
+  };
+  for (uint32_t index = 0; index < Shaders; index++) {
+    pages[index].words[0] = EncodeSopp(0x01); // s_endpgm
+    map(index, 16u * (index + 1u));
+  }
+  check_all("a 4 KiB-aligned shader was prepared with another shader's registration");
+  map(2, 1000);
+  check_all("a re-registered 4 KiB-aligned shader kept its previous registration");
+}
+
 void TestComputeLdsAllocationIdentity() {
   const uint32_t shader[] = {
       EncodeDs0(0x0d, 4288u), // ds_write_b32 v0, v1 offset:4288
@@ -15890,6 +15931,10 @@ int main(int argc, char **argv) {
     TestRegisteredShaderCodeIdentity();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--shader-map-memo-only") == 0) {
+    TestShaderMapMemoAlignedShaders();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--isa-accuracy-only") == 0) {
     TestRdna2IsaAccuracyDecode();
     TestRdna2LdsWaitcntBarrierAndFloatControls();
@@ -16117,6 +16162,7 @@ int main(int argc, char **argv) {
   TestGraphicsCreateInterpolantMapping();
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();
+  TestShaderMapMemoAlignedShaders();
   TestPixelProgramCacheBindingIdentity();
   TestGraphicsPushConstantPlacement();
   TestCapturedBufferLoadUbyteD16Decode();
