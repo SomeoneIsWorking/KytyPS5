@@ -618,6 +618,28 @@ inline constexpr std::array<VideoOutFormatPolicy, 8> VIDEO_OUT_FORMAT_POLICIES {
 	return DecodePackedColorClear(format, uint64_t {packed} | (uint64_t {packed} << 32u), clear);
 }
 
+// The clear of an 8- or 16-bit texel whose memory a uniform fill wrote with one 32-bit word: the
+// word must repeat the texel.
+[[nodiscard]] inline bool DecodeNarrowFillClear(vk::Format format, uint32_t word,
+                                                vk::ClearColorValue& clear) {
+	const auto unorm8 = [](uint32_t bits) { return static_cast<float>(bits & 0xffu) / 255.0f; };
+	switch (format) {
+		case vk::Format::eR8Unorm:
+			if (word != (word & 0xffu) * 0x01010101u) {
+				return false;
+			}
+			clear.float32 = std::array {unorm8(word), 0.0f, 0.0f, 1.0f};
+			return true;
+		case vk::Format::eR8G8Unorm:
+			if ((word & 0xffffu) != (word >> 16u)) {
+				return false;
+			}
+			clear.float32 = std::array {unorm8(word), unorm8(word >> 8u), 0.0f, 1.0f};
+			return true;
+		default: return false;
+	}
+}
+
 // KYTY_WIDE_FILL_CLEAR=1 (default off; ported from chenxiao07/KytyPS5 e6b7fb0b1): the clear of a
 // texel whose memory a uniform fill wrote with one 32-bit word. A 32-bit texel is the packed clear
 // above, a 64- or 128-bit one holds the word in each of its 32-bit parts. A NaN or infinity
