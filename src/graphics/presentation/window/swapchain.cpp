@@ -356,9 +356,14 @@ struct Presenter::Impl {
 		LOGF("Recovering Vulkan swapchain%s\n",
 		     status == Swapchain::Status::SurfaceLost ? " and surface" : "");
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::SwapchainRecreations);
+		const auto before = swapchain.PictureExtent();
 		swapchain.Recreate(status == Swapchain::Status::SurfaceLost);
 		if (!swapchain.IsMinimized()) {
 			frames.SetFormat(swapchain.Format());
+		}
+		if (const auto after = swapchain.PictureExtent(); after != before) {
+			Log::WriteToConsoleAndLog(fmt::sprintf("Presented picture %ux%u -> %ux%u (swapchain recreated)\n", before.width,
+			                                       before.height, after.width, after.height));
 		}
 	}
 
