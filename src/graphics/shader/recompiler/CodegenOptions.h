@@ -85,9 +85,14 @@ struct CodegenOptions {
 	// shaders) leaves every fourth register of each chain. Exact.
 	bool movrel_known_zeros = true;
 	// KYTY_MOVREL_SWITCH (default on since claude/u59-gpu; =0 off): a V_MOVRELS select chain of 16 or more links is emitted as
-	// an OpSwitch on M0 / 16 whose cases hold the select chains of their 16 index values. M0 is
-	// uniform, so the host runs one short chain instead of a select per register. Exact.
+	// a branch on M0 / 16 into the select chains of its 16 index values. M0 is uniform, so the
+	// host runs one short chain instead of a select per register. Exact.
 	bool movrel_switch = true;
+	// KYTY_MOVREL_BRANCH_TREE=0: with movrel_switch, branch on M0 / 16 with an OpSwitch instead of a
+	// balanced tree of DontFlatten selections. Mesa lowers an OpSwitch to if-ladders and flattens
+	// them back into selects, so RADV ran the selects of every case plus the switch's own; a
+	// DontFlatten selection whose blocks compute anything stays a branch. Exact.
+	bool movrel_branch_tree = true;
 	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
 	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
 	// which returns it unchanged but lets the host compiler treat it and everything derived from

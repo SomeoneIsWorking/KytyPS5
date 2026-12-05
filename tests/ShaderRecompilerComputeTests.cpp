@@ -59242,9 +59242,9 @@ int main(int argc, char **argv) {
     BdaWriteTests::RunAll(&vulkan);
     return 0;
   }
-  if (argc == 2 && std::strcmp(argv[1], "--codegen-only") == 0) {
+  if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--codegen-only") == 0) {
     VulkanHarness vulkan;
-    CodegenTests::RunAll(&vulkan);
+    CodegenTests::RunAll(&vulkan, argc == 3 ? std::string_view(argv[2]) : std::string_view());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--bvh-only") == 0) {

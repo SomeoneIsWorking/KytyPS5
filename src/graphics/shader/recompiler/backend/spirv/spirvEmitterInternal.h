@@ -215,8 +215,8 @@ struct EmitterState {
 	// perspective mode (KYTY_INTERP_MODES): variable -> sampling location its decoration selects.
 	std::unordered_map<uint32_t, IR::InterpolationMode> input_interpolation;
 	// KYTY_MOVREL_SWITCH: long select(index == constant, ...) chains (V_MOVRELS reads) become one
-	// OpSwitch at their outermost select; their inner selects emit nothing (EmitIndexedSelect),
-	// found on first use.
+	// branch on the index at their outermost select; their inner selects emit nothing
+	// (EmitIndexedSelect), found on first use.
 	bool                                indexed_selects_found = false;
 	std::unordered_set<const IR::Inst*> indexed_select_heads;
 	std::unordered_set<const IR::Inst*> indexed_select_members;
