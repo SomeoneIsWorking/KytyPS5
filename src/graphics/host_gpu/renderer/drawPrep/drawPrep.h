@@ -136,6 +136,11 @@ struct Totals {
 	std::atomic<uint64_t> dispatch_unused {0};
 	std::atomic<uint64_t> dispatch_verify_checks {0};
 	std::atomic<uint64_t> dispatch_verify_mismatches {0};
+	// ReadyHead: heads the resolver prepared itself, heads it waited for (a worker held them) and
+	// its spin on them (ns, steals excluded).
+	std::atomic<uint64_t> head_self {0};
+	std::atomic<uint64_t> head_waits {0};
+	std::atomic<uint64_t> head_wait_ns {0};
 };
 [[nodiscard]] Totals& GetTotals();
 

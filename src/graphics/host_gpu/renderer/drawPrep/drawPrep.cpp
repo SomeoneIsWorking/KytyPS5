@@ -1502,6 +1502,7 @@ Engine::Slot& Engine::ReadyHead() {
 		PrepareSlot(m_renderer.GetPipelineCache(), slot, true);
 		HashForRepeatTrace(slot);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepSelfPrepared);
+		OwnedCounters::Add(g_totals.head_self, 1);
 		if (stats_start != 0) {
 			CommitStats::NoteHead(CommitStats::Now() - stats_start, 0);
 		}
@@ -1547,6 +1548,8 @@ Engine::Slot& Engine::ReadyHead() {
 		    [] { Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes); });
 		// One call per held head; its time is only the idle spin (steals are DrawPrepSteal).
 		Profiler::AddFrameWait(Profiler::FrameWait::DrawPrepCommitWait, 1, stats.spin_ns);
+		OwnedCounters::Add(g_totals.head_waits, 1);
+		OwnedCounters::Add(g_totals.head_wait_ns, stats.spin_ns);
 		// Actual idle CP wait on a shader miss, capped by the compiler call duration. Steals
 		// are accounted separately above. Whole-route flip intervals remain the hitch metric.
 		m_renderer.GetPipelineCache().NoteProgramPrefetchWait(
