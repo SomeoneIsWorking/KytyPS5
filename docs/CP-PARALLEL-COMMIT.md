@@ -1,0 +1,89 @@
+# Parallel commit and recording: what crosses guest command buffers
+
+Scope: the graphics queue with the release preset (`tools/u59-preset.json`: `KYTY_CP_SEQ=1`,
+`KYTY_CP_RECORDER=1`, DrawPrep parallel with `KYTY_DRAW_PREP_BINDINGS=1`).
+
+## The pipeline today
+
+| Thread | Owner | Work |
+|---|---|---|
+| `CpSequencer` | `CpSeq::Sequencer` (cpSequencer.h) | parses PM4 in admission order, snapshots registers, publishes draws to the DrawPrep window, emits ops |
+| `DrawPrep#k` | `DrawPrep::Engine::Workers` (drawPrep.h) | `Prepare`: programs, SRT materialization, binding plan; never touches caches, scheduler or Vulkan |
+| GPU thread (resolver) | `CommandProcessor::ResolveSubmission`, `DrawPrep::Engine::Commit`, `RenderExecutor` | executes ops in order: every cache decision, then encodes native commands |
+| `CpRecorder` | `CommandRecorder` (commandRecorder.h) | replays the encoded stream into the guest scheduler's `VkCommandBuffer`, ends and submits it |
+
+Vulkan recording is already off the command processor. What stays serial on the resolver is the
+commit's decisions, not the recording.
+
+Aerial Garden intro flight, this PC under other agents' load (load average 16-25), `ctl profile` 10 s,
+samples per thread (499 Hz):
+
+| Thread | samples | busy | waiting |
+|---|---|---|---|
+| resolver | 2,574 | Commit + CommitHead 74.5 % (ExecutePreparedDraw 46 %, PrepareGraphicsBindings 17 %), dispatches 5 % | `ReadyHead` 6.2 %, starved loop 4.7 %, `sched_yield` 4.7 % |
+| sequencer | 1,973 | parse ~20 % | `WaitForWindowSpace` 77 % (the window is full: it waits for the resolver) |
+| recorder | 1,626 | replay and RADV ~60 % | `Ring::WaitPublished` 38 % |
+| DrawPrep (2 hot) | 1,350 each | Prepare ~60 % | spin ~15 % |
+
+The recorder replays in about 45 % of the resolver's busy time and idles waiting for packets.
+Recording more command buffers in parallel (secondary buffers, per-thread pools, several
+recorders) cannot raise the frame rate until the resolver's per-draw cost falls below the
+recorder's; it is not the lever now.
+
+## State that crosses guest command-buffer boundaries
+
+Every item below is mutated by commits and read by later commits of other guest command buffers.
+All of it is single-threaded by design (the GPU thread, or the recorder behind it).
+
+1. Registers. Solved: each draw commits from the sequencer's snapshot (`CommandScheduler::BindRegisters`).
+2. Programs and pipelines (`PipelineCache`). Lookups are already concurrent-safe for DrawPrep
+   workers; replacement is ordered by `PipelineGeneration`.
+3. `BufferCache`: buffers keyed by guest range; `ObtainBuffer` creates, joins and retires buffers
+   (`UnregisterEpoch`, `KYTY_REBIND_AFTER_JOIN`), uploads CPU-dirty pages, records GPU-written
+   ranges, BDA tables (`PrepareBda`, `SynchronizeBdaDirtied`), read-binding memos keyed by epochs.
+   A compute write in one command buffer decides whether a later one uploads from guest memory or
+   reads the GPU copy, and which barrier precedes the read.
+4. `TextureCache`: images by address and format, render-target identity, layouts and the
+   transitions recorded from them (`Image::RecordedTransitions`), CPU-dirty and GPU-dirty state,
+   DCC and HTile metadata (`MaterializeDccClear`), aliases between images and buffers,
+   `TextureBindingMemo`.
+5. Guest-memory coherence: page protection and write-tracking faults (`PageManager`,
+   `MemoryTracker`), the coherence log DrawPrep certificates check, readbacks at waits.
+6. The scheduler: one timeline (`MasterSemaphore` ticks). Every resource lifetime, ring allocation
+   (`StreamBuffer`, upload DMA, descriptor pools, shader-data dedup keyed by `CurrentTick`) and
+   deferred operation is keyed by the tick of the one current recording.
+7. Per-recording shadows: rendering instance (`BeginRendering`/`EndRendering` continuity,
+   `ActiveRenderingSerial`), `DynamicState`, push-descriptor shadow, DrawRun records. These would
+   reset per Vulkan command buffer and are the only items that split cleanly.
+8. Guest-visible ordering: end-of-pipe labels, `WRITE_DATA`, occlusion and timestamp queries,
+   flips. They must reach the queue in guest order.
+
+What must stay ordered: every cache decision in guest order (items 3-6), and submission in tick
+order (item 8). What can run out of order: preparation (done), Vulkan replay of distinct ticks
+(each tick is its own `VkCommandBuffer`), nothing else.
+
+## Designs and why each is or is not exact
+
+- Whole guest command buffers committed on several threads. Blocked: items 3-6 are mutated by
+  nearly every draw and read across command buffers (a G-buffer pass reads what an earlier compute
+  or shadow pass wrote). Exact would need each cache split into a thread-local journal of
+  decisions taken against a predicted state plus an in-order resolve step that replays or rejects
+  them (the D3D12 command-list model: record with assumed resource states, fix up transitions at
+  submit), and a scheduler with one tick per stream. That is a rewrite of the caches, not a step.
+- Several recorder threads, one tick each, submitted in tick order: exact (the stream between
+  `Begin` and `Submit` is self-contained; pools would be per thread), but the recorder is not the
+  bound (above).
+- Splitting commit into a decision stage and an emission stage on two threads: the emission part
+  (`CommitBindings`, descriptor writes, `CommandSink` encoding) is about 6-8 % of the resolver; a
+  per-draw handoff costs a share of that back. Under 6 % at best, and it overlaps the per-draw
+  binding work in progress on `opt/cp-bindings`.
+- Speculative decisions on the DrawPrep workers, certified at commit (as programs and binding
+  plans are now): the one form of parallel commit that is exact without a cache rewrite. It is the
+  lane of `opt/cp-prepare` and `opt/cp-plan`.
+
+## Checking it
+
+`ctl profile <label> --seconds 10 --threads 5` in a session; the resolver is the thread under
+`GuestGpu::ProcessSequenced`, the recorder under `CommandRecorder::Run`. The recorder's share of
+`Ring::WaitPublished` is its headroom; parallel recording only pays once it nears zero.
+`KYTY_CP_GAP_STATS=1` splits the resolver's wall time by cause (cpGaps.h).
