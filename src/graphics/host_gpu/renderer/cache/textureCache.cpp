@@ -4962,6 +4962,63 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
 	MarkImageGpuModified(image);
 }
 
+// Two images whose guest bytes hold the same texel layout, so a byte copy of one's range into the
+// other's gives the second the first's texels.
+static bool SameGuestLayout(const ImageInfo& a, const ImageInfo& b) {
+	return a.data.size == b.data.size && a.pixel_format == b.pixel_format &&
+	       a.guest_format == b.guest_format && a.type == b.type && a.extent == b.extent &&
+	       a.resources == b.resources && a.pitch == b.pitch && a.bytes_per_block == b.bytes_per_block &&
+	       a.samples == 1 && b.samples == 1 && a.tile_mode == b.tile_mode && a.bgra16 == b.bgra16 &&
+	       a.mip_layout == b.mip_layout && !a.HasStencil() && !b.HasStencil() &&
+	       a.metadata.compression == VideoOutCompression::Uncompressed &&
+	       b.metadata.compression == VideoOutCompression::Uncompressed;
+}
+
+bool TextureCache::CopyImageBytes(CommandBuffer& command, GuestRange source,
+                                  GuestRange destination) {
+	KYTY_GPU_OP_SITE("texcache.copy_bytes");
+	if (command.IsInvalid() || !source.Valid() || !destination.Valid()) {
+		EXIT("TextureCache: invalid image byte copy\n");
+	}
+	std::scoped_lock lock {m_lock};
+	// The source's bytes are all in one image: no other image owns any of them.
+	ImageId source_id {};
+	for (const auto id: FindImagesInRegion(source.address, source.size, false)) {
+		const auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->IsGpuModified()) {
+			continue;
+		}
+		if (source_id || image->info.data != source || !image->SafeToDownload() || image->depth_id ||
+		    image->backing.image == nullptr || !image->FullyResident()) {
+			return false;
+		}
+		source_id = id;
+	}
+	if (!source_id) {
+		return false;
+	}
+	// Images partly over the destination lose the copied bytes, as for any image write.
+	ImageId destination_id {};
+	for (const auto id: FindImagesInRegion(destination.address, destination.size, false)) {
+		const auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || image->info.data != destination || image->depth_id) {
+			continue;
+		}
+		if (!destination_id && image->backing.image != nullptr &&
+		    image->backing.format == m_slot_images[source_id].backing.format &&
+		    SameGuestLayout(image->info, m_slot_images[source_id].info)) {
+			destination_id = id;
+		}
+	}
+	if (!destination_id) {
+		return false;
+	}
+	command.EndRendering();
+	(void)CopyImage(destination_id, source_id, "compute-copy");
+	CommitGpuWrite(m_slot_images[destination_id]);
+	return true;
+}
+
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
                                         uint32_t packed_clear) {
 	KYTY_GPU_OP_SITE("texcache.clear_from_buffer");
@@ -5019,8 +5076,15 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 			const auto* value = std::getenv("KYTY_WIDE_FILL_CLEAR");
 			return value != nullptr && std::strcmp(value, "1") == 0;
 		}();
+		// KYTY_NARROW_FILL_CLEAR=1 (default off): a fill of an image with 8- or 16-bit texels whose
+		// word repeats one texel is a clear too.
+		static const bool narrow_fill = [] {
+			const auto* value = std::getenv("KYTY_NARROW_FILL_CLEAR");
+			return value != nullptr && std::strcmp(value, "1") == 0;
+		}();
 		if (!(wide_fill ? DecodeFilledColorClear(image.info.pixel_format, packed_clear, clear.color)
-		                : DecodeColorDwordFill(image.info.pixel_format, packed_clear, clear.color))) {
+		                : DecodeColorDwordFill(image.info.pixel_format, packed_clear, clear.color)) &&
+		    !(narrow_fill && DecodeNarrowFillClear(image.info.pixel_format, packed_clear, clear.color))) {
 			return false;
 		}
 	} else {
