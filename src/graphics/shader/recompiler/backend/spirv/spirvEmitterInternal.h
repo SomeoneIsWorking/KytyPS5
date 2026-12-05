@@ -329,6 +329,8 @@ struct ValueEmitContext {
 	uint32_t                                                           scratch_u32_variable = 0;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
+	// KYTY_MOVREL_SHARED_TREE: converted chains already emitted in an earlier chain's tree.
+	std::unordered_set<const IR::Inst*> grouped_indexed_selects;
 };
 
 enum class VertexInputScalarKind { Float, Sint, Uint };
