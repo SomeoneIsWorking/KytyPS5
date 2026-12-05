@@ -19,7 +19,7 @@ from pathlib import Path
 STAGES = ("vs", "ps", "cs")
 HOST_STATS = ("VGPRs", "Spilled SGPRs", "Spilled VGPRs", "Code size", "Instructions",
               "Branches", "Latency", "Inverse Throughput", "Subgroups per SIMD")
-DEFAULT_BEFORE = ("KYTY_MOVREL_RETRY=0", "KYTY_MOVREL_BRANCH_TREE=0")
+DEFAULT_BEFORE = ("KYTY_MOVREL_RETRY=0", "KYTY_MOVREL_BRANCH_TREE=0", "KYTY_MOVREL_SHARED_TREE=0")
 
 
 def stage_of(path):
