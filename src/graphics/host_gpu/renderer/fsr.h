@@ -20,10 +20,10 @@
 //    On the present thread, in the presenter's command buffer, FSR prepares that frame's depth and
 //    motion vectors and interpolates between the previous presented frame and this one into an
 //    image of the size the picture is presented at (the presenter scales the game frame to it
-//    first, as its present would) in the frame's format with storage usage. The presenter shows that
-//    image at once and its pacer thread shows the game frame at RealFrameDue, so the guest's flip
-//    never waits for it: two presents per rendered frame, evenly spaced at half the measured
-//    interval between rendered frames.
+//    first, as its present would) in the frame's format with storage usage. The presenter queues that
+//    image and then the game frame on a FIFO swapchain (FIFO whenever frame generation is asked
+//    for): each is shown for one vblank and the full queue holds the next flip, so 30 rendered
+//    frames fill 60 Hz evenly.
 //  - The whole composited frame is interpolated, HUD included: no HUD-less input, so world-anchored
 //    UI moves with the world in generated frames instead of being held from the real frame.
 //  - A frame without inputs (loading screens, menus drawn without the upscale pass) is shown alone.
@@ -66,9 +66,6 @@ struct PresentImage {
 // after). The presenter alternates between two outputs and waits for the commands that last used one
 // before passing it again; FSR's retired contexts are freed on that guarantee.
 bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkImage output);
-// After Generate: the steady-clock time (ns) the presenter's pacer is to present the real frame,
-// half a rendered interval after it reached Generate.
-[[nodiscard]] int64_t RealFrameDue();
 
 } // namespace Libs::Graphics::Fsr
 
