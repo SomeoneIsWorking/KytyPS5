@@ -270,6 +270,71 @@ bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& i
 	return true;
 }
 
+// KYTY_COMPUTE_IMAGE_COPY=1 (default off): TryConsumeComputeImageCopy.
+static bool ComputeImageCopyEnabled() {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_COMPUTE_IMAGE_COPY");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+// Bit-exact through a formatted load and store: integer formats.
+static uint32_t CopyElementBytes(Prospero::BufferFormat format) {
+	switch (format) {
+		case Prospero::BufferFormat::k32UInt: return 4;
+		case Prospero::BufferFormat::k32_32UInt: return 8;
+		case Prospero::BufferFormat::k32_32_32UInt: return 12;
+		case Prospero::BufferFormat::k32_32_32_32UInt: return 16;
+		default: return 0;
+	}
+}
+
+bool RenderExecutor::TryConsumeComputeImageCopy(const ShaderComputeInputInfo& input,
+                                               CommandBuffer& command, uint32_t group_x,
+                                               uint32_t group_y, uint32_t group_z, uint32_t mode) {
+	const auto& resources = *input.stage.resources;
+	const auto& copy      = resources.uniform_fill;
+	if (copy.kind != ShaderRecompiler::IR::UniformFillKind::Copy || !ComputeImageCopyEnabled()) {
+		return false;
+	}
+	const auto destination =
+	    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[copy.resource]);
+	const auto source = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[copy.source]);
+	const auto element = CopyElementBytes(destination.Format());
+	// Components past the format's are dropped by the store; the load fills at most `words`.
+	if (element == 0 || element > copy.words * sizeof(uint32_t) ||
+	    source.Format() != destination.Format()) {
+		return false;
+	}
+	for (const auto& descriptor: {source, destination}) {
+		if (descriptor.Stride() != element || descriptor.SwizzleEnabled() ||
+		    descriptor.IndexStride() != 0 || descriptor.AddTid() || descriptor.Base48() == 0) {
+			return false;
+		}
+		// Each stored component is the loaded one: identity selects (4 = X) over the format's.
+		for (uint32_t component = 0; component < element / sizeof(uint32_t); ++component) {
+			if (((descriptor.DstSelXYZW() >> (3u * component)) & 0x7u) != 4u + component) {
+				return false;
+			}
+		}
+	}
+	// Every element of both buffers is copied once: whole workgroups over exactly their records.
+	if (input.dispatch_thread_dimensions || input.threads_num[0] == 0 ||
+	    input.threads_num[0] != copy.group_stride[0] || input.threads_num[1] != 1 ||
+	    input.threads_num[2] != 1 || group_y != 1 || group_z != 1 || mode != 0x41u ||
+	    uint64_t {group_x} * input.threads_num[0] != destination.NumRecords() ||
+	    source.NumRecords() != destination.NumRecords()) {
+		return false;
+	}
+	const GuestRange from {source.Base48(), source.GetSize()};
+	const GuestRange to {destination.Base48(), destination.GetSize()};
+	if (from.address < to.End() && to.address < from.End()) {
+		return false;
+	}
+	return command.GetContext().GetTextureCache().CopyImageBytes(command, from, to);
+}
+
 // KYTY_LDS_DEVICE_BUFFER_MB (default 1024): the most memory the compute LDS device buffer may
 // take; a direct dispatch with more workgroups than it holds runs its excess workgroups without
 // LDS (their accesses read zero and drop writes), and says so once per shader.
@@ -474,6 +539,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	if (TryConsumeComputeImageClear(input_info, buffer, thread_group_x, thread_group_y,
 	                                thread_group_z, mode)) {
+		ResetBindings();
+		return;
+	}
+	if (TryConsumeComputeImageCopy(input_info, buffer, thread_group_x, thread_group_y,
+	                               thread_group_z, mode)) {
 		ResetBindings();
 		return;
 	}
