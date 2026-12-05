@@ -19,7 +19,8 @@
 //  - The presenter (swapchain.cpp) calls Generate with each new game frame it is about to show.
 //    On the present thread, in the presenter's command buffer, FSR prepares that frame's depth and
 //    motion vectors and interpolates between the previous presented frame and this one into an
-//    image of the presenter's (frame size and format, storage usage). The presenter shows that
+//    image of the size the picture is presented at (the presenter scales the game frame to it
+//    first, as its present would) in the frame's format with storage usage. The presenter shows that
 //    image at once and its pacer thread shows the game frame at RealFrameDue, so the guest's flip
 //    never waits for it: two presents per rendered frame, evenly spaced at half the measured
 //    interval between rendered frames.
@@ -65,8 +66,8 @@ struct PresentImage {
 // after). The presenter alternates between two outputs and waits for the commands that last used one
 // before passing it again; FSR's retired contexts are freed on that guarantee.
 bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkImage output);
-// Once the generated frame is presented: the steady-clock time (ns) the presenter's pacer is to
-// present the real frame.
+// After Generate: the steady-clock time (ns) the presenter's pacer is to present the real frame,
+// half a rendered interval after it reached Generate.
 [[nodiscard]] int64_t RealFrameDue();
 
 } // namespace Libs::Graphics::Fsr
