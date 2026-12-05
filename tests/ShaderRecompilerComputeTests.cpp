@@ -19502,6 +19502,319 @@ public:
                 static_cast<unsigned long long>(DrawRun::GetTotals().verify_checks.load()));
   }
 
+  // KYTY_DRAW_RUN with vertex input that changes inside one run: draws of one structure (programs,
+  // registers, no T# or S#) whose vertex tables, passed in user SGPRs, give each draw another
+  // layout: stride, attribute offset (in the V# and in the attribute word), one or two bindings,
+  // vertex or instance rate, and back. Each draw's pipeline must follow its own vertex input
+  // (PipelineVertexInputState identity), through the command processor as serially, and every draw
+  // after the stream's first continues the run.
+  void CheckDrawRunVertexInput() {
+    constexpr const char *name = "DrawRunVertexInput";
+    constexpr uintptr_t base = 0x000000020d000000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t vertex_offset = 0x1000;
+    constexpr uint64_t pixel_offset = 0x2000;
+    constexpr uint64_t metadata_offset = 0x3000;
+    constexpr uint64_t tables_offset = 0x4000;
+    constexpr uint64_t data_offset = 0x10000;
+    constexpr uint64_t target_offset = 0x80000;
+    constexpr uint32_t extent = 32;
+    constexpr float junk = 1000.0f;
+
+    // Attribute 0 (position xy) from buffer-table V# 0, attribute 1 (a colour value) from V# 1;
+    // the fetch index selects the vertex (v5) or instance (v8) index, as fetch code does.
+    std::vector<u32> vertex_code;
+    vertex_code.push_back(EncodeSMovB32(0, InlineU32(0)));
+    vertex_code.push_back(EncodeSmem0(0x02u, 20, 4)); // s_load_dwordx4 s[20:23], s[8:9], 0
+    vertex_code.push_back(EncodeSmem1(0));
+    vertex_code.push_back(EncodeSmem0(0x02u, 24, 4)); // s_load_dwordx4 s[24:27], s[8:9], 16
+    vertex_code.push_back(EncodeSmem1(16));
+    vertex_code.push_back(EncodeSopp(0x0c, 0));
+    vertex_code.push_back(EncodeVop2(0x01u, 0, Vgpr(8), 5)); // v_cndmask_b32 v0, v8, v5
+    vertex_code.push_back(EncodeMubuf0(0x01u, 0, true, false)); // buffer_load_format_xy v[10:11]
+    vertex_code.push_back(EncodeMubuf1(10, 5, 0));
+    vertex_code.push_back(EncodeMubuf0(0x00u, 0, true, false)); // buffer_load_format_x v12
+    vertex_code.push_back(EncodeMubuf1(12, 6, 0));
+    vertex_code.push_back(EncodeSopp(0x0c, 0));
+    AppendVMovU32(&vertex_code, 13, 0);
+    AppendVMovLiteral(&vertex_code, 14, 0x3f800000u);
+    vertex_code.push_back(EncodeExp0(0x0c, 0xf));
+    vertex_code.push_back(EncodeExp1(10, 11, 13, 14));
+    vertex_code.push_back(EncodeExp0(0x20, 0xf));
+    vertex_code.push_back(EncodeExp1(12, 12, 12, 14));
+    AppendEnd(&vertex_code);
+    // The interpolated colour value in red, green and blue, 1 in alpha.
+    std::vector<u32> pixel_code;
+    pixel_code.push_back(EncodeVintrp(0, 20, 0, 0, 0));
+    pixel_code.push_back(EncodeVintrp(1, 20, 0, 0, 1));
+    AppendVMovLiteral(&pixel_code, 21, 0x3f800000u);
+    pixel_code.push_back(EncodeExp0(0x00, 0xf));
+    pixel_code.push_back(EncodeExp1(20, 20, 20, 21));
+    AppendEnd(&pixel_code);
+
+    EnsureRuntimeContext();
+    const PushDescriptorsScope push_descriptors(m_runtime_context, MaxPushDescriptors());
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                allocation_alignment, 0, &direct_offset) == 0,
+            "vertex input allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                           direct_offset,
+                                                           allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "vertex input mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memset(memory, 0, allocation_size);
+    const auto vertex_address = base + vertex_offset;
+    const auto pixel_address = base + pixel_offset;
+    std::memcpy(memory + vertex_offset, vertex_code.data(), vertex_code.size() * sizeof(u32));
+    std::memcpy(memory + pixel_offset, pixel_code.data(), pixel_code.size() * sizeof(u32));
+
+    // AGC metadata in guest memory: the tables in user SGPRs 0-1 (buffers) and 2-3 (attributes).
+    auto *user_data = reinterpret_cast<ShaderUserData *>(memory + metadata_offset);
+    auto *direct = reinterpret_cast<uint16_t *>(memory + metadata_offset + 0x100);
+    constexpr auto direct_count = static_cast<uint32_t>(AgcDirectResourceType::Last) + 1u;
+    std::fill_n(direct, direct_count, AGC_ILLEGAL_DIRECT_OFFSET);
+    direct[static_cast<size_t>(AgcDirectResourceType::PtrVertexBufferTable)] = 0;
+    direct[static_cast<size_t>(AgcDirectResourceType::PtrVertexAttribDescTable)] = 2;
+    user_data->direct_resource_offset = direct;
+    user_data->direct_resource_count = static_cast<uint16_t>(direct_count);
+    auto *semantics = reinterpret_cast<ShaderSemantic *>(memory + metadata_offset + 0x200);
+    semantics[0] = {.semantic = 0, .hardware_mapping = 10, .size_in_elements = 2};
+    semantics[1] = {.semantic = 1, .hardware_mapping = 12, .size_in_elements = 1};
+    ShaderMapUserData(vertex_address,
+                      {.type = Prospero::ShaderBinaryType::kGs,
+                       .user_data = user_data,
+                       .input_semantics = semantics,
+                       .num_input_semantics = 2,
+                       .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+    ShaderMapUserData(pixel_address,
+                      {.type = Prospero::ShaderBinaryType::kPs,
+                       .code_size_bytes = static_cast<uint32_t>(pixel_code.size() * sizeof(u32))});
+
+    // Draw k's vertex data, buffer table (two V#s) and attribute table, and its user SGPRs.
+    enum class Layout : uint8_t { Packed12, Packed16, WordOffset16, Split, SplitInstance, SplitStride8 };
+    constexpr std::array<Layout, 7> layouts{Layout::Packed12, Layout::Packed16,
+                                            Layout::WordOffset16, Layout::Split,
+                                            Layout::SplitInstance, Layout::SplitStride8,
+                                            Layout::Packed12};
+    constexpr std::array<float, 6> positions{-1, -1, 3, -1, -1, 3};
+    const auto value = [](u32 k) { return static_cast<float>(k + 1u); };
+    std::array<std::array<u32, 4>, layouts.size()> user_sgprs{};
+    for (u32 k = 0; k < layouts.size(); k++) {
+      const auto data = base + data_offset + uint64_t{k} * 0x1000u;
+      auto *floats = reinterpret_cast<float *>(memory + (data - base));
+      const auto colors = data + 0x100u;
+      auto *color_floats = reinterpret_cast<float *>(memory + (colors - base));
+      struct Attribute {
+        uint64_t address;
+        u32 stride;
+        u32 word_offset;
+        bool instance;
+      };
+      std::array<Attribute, 2> attributes{};
+      switch (layouts[k]) {
+      case Layout::Packed12:
+      case Layout::Packed16:
+      case Layout::WordOffset16: {
+        const u32 stride = layouts[k] == Layout::Packed12 ? 12u : 16u;
+        for (u32 v = 0; v < 3; v++) {
+          auto *vertex = floats + v * (stride / 4u);
+          vertex[0] = positions[2 * v];
+          vertex[1] = positions[2 * v + 1];
+          vertex[stride / 4u - 1u] = value(k);
+          if (stride == 16u) {
+            vertex[2] = junk;
+          }
+        }
+        attributes[0] = {data, stride, 0, false};
+        attributes[1] = layouts[k] == Layout::WordOffset16
+                            ? Attribute{data, stride, stride - 4u, false}
+                            : Attribute{data + stride - 4u, stride, 0, false};
+        break;
+      }
+      case Layout::Split:
+      case Layout::SplitInstance:
+      case Layout::SplitStride8: {
+        std::copy(positions.begin(), positions.end(), floats);
+        const bool instance = layouts[k] == Layout::SplitInstance;
+        const u32 stride = layouts[k] == Layout::SplitStride8 ? 8u : 4u;
+        for (u32 v = 0; v < 3; v++) {
+          // Per instance only the first value is read; a vertex-rate read would see the junk.
+          color_floats[v * (stride / 4u)] = instance && v != 0 ? junk : value(k);
+          if (stride == 8u) {
+            color_floats[v * 2u + 1u] = junk;
+          }
+        }
+        attributes[0] = {data, 8u, 0, false};
+        attributes[1] = {colors, stride, 0, instance};
+        break;
+      }
+      }
+      const auto buffer_table = base + tables_offset + uint64_t{k} * 0x40u;
+      const auto attribute_table = buffer_table + 0x20u;
+      auto *sharps = reinterpret_cast<u32 *>(memory + (buffer_table - base));
+      auto *words = reinterpret_cast<u32 *>(memory + (attribute_table - base));
+      for (u32 a = 0; a < 2; a++) {
+        const auto format = a == 0 ? Prospero::BufferFormat::k32_32Float
+                                   : Prospero::BufferFormat::k32Float;
+        sharps[4 * a + 0] = static_cast<u32>(attributes[a].address);
+        sharps[4 * a + 1] = static_cast<u32>(attributes[a].address >> 32u) |
+                            (attributes[a].stride << 16u);
+        sharps[4 * a + 2] = 3;
+        sharps[4 * a + 3] = DstSel(4, a == 0 ? 5 : 0, 0, 1) | (BufferFormat(format) << 12u);
+        words[a] = a | (attributes[a].word_offset << 14u) |
+                   (attributes[a].instance ? 1u << 26u : 0u);
+      }
+      user_sgprs[k] = {static_cast<u32>(buffer_table), static_cast<u32>(buffer_table >> 32u),
+                       static_cast<u32>(attribute_table),
+                       static_cast<u32>(attribute_table >> 32u)};
+    }
+    const std::array<u32, 3> draw{0xc0012d00u, 3u, 0x2u};
+
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    uint64_t continued = 0;
+    context.GetGpu().SendCommandSync([&] {
+      GraphicsInitJmpTables();
+      CommandProcessor processor(context, 0);
+      processor.Reset();
+      processor.BufferInit();
+      context.MapMemory(base, allocation_size);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &executor = context.GetRenderExecutor();
+      auto &texture_cache = context.GetTextureCache();
+      auto &registers = processor.GetCtx();
+      auto &shaders = processor.GetShCtx();
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, extent, extent);
+      registers.SetWindowScissor(0, 0, extent, extent, false);
+      registers.SetGenericScissor(0, 0, extent, extent, false);
+      registers.SetViewportScissor(0, 0, 0, extent, extent, false);
+      registers.SetRenderTargetMask(0xf);
+      registers.SetShaderMask(0xf);
+      registers.SetPsInControl(0x8001);
+      registers.SetPsInputEna(2);
+      registers.SetPsInputAddr(2);
+      registers.SetPsInputSettings(0, 0);
+      registers.SetColorBase(0, {.addr = base + target_offset});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                                 .channel_type = Prospero::ChannelType::kFloat,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+      registers.SetTargetOutputMode(0, 4);
+      auto blend = registers.GetBlendControl(0);
+      blend.enable = true;
+      blend.color_srcblend = blend.color_destblend = blend.alpha_srcblend =
+          blend.alpha_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+      registers.SetBlendControl(0, blend);
+      auto target_info = registers.GetRenderTarget(0).info;
+      target_info.blend_bypass = false;
+      registers.SetColorInfo(0, target_info);
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      shaders.SetEsShaderBase(vertex_address);
+      shaders.SetPsShaderBase(pixel_address);
+      shaders.SetGsShaderResource2({.user_sgpr = 4});
+
+      RenderColorInfo color{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), color, 0);
+      Require(name, "color target", static_cast<bool>(color.image_id),
+              "the 32x32 RGBA32F target was not created");
+      const auto clear = [&] {
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), color.image_id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+      };
+      const auto read = [&] {
+        return ReadCachedTexel(name, context, color.image_id, {}, {extent, extent, 1});
+      };
+
+      // Serial reference: never a run.
+      clear();
+      for (u32 k = 0; k < layouts.size(); k++) {
+        for (u32 i = 0; i < 4; i++) {
+          shaders.SetGsUserSgpr(i, user_sgprs[k][i], HW::UserSgprType::Unknown);
+        }
+        RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                           {.vertex_count = 3, .instance_count = 1});
+      }
+      const auto serial = read();
+      float sum = 0;
+      for (u32 k = 0; k < layouts.size(); k++) {
+        sum += value(k);
+      }
+      bool drawn = serial.size() == size_t{extent} * extent * 4u;
+      for (size_t i = 0; drawn && i < serial.size(); i++) {
+        const float wanted = i % 4 == 3 ? static_cast<float>(layouts.size()) : sum;
+        drawn = std::abs(std::bit_cast<float>(serial[i]) - wanted) < 1e-3f;
+      }
+      Require(name, "serial draws", drawn,
+              "the serial draws did not read their vertex layouts: " +
+                  (serial.size() >= 4 ? std::to_string(std::bit_cast<float>(serial[0])) + ", " +
+                                            std::to_string(std::bit_cast<float>(serial[3]))
+                                      : std::string("no pixels")));
+
+      std::vector<u32> words;
+      for (u32 k = 0; k < layouts.size(); k++) {
+        words.push_back(KYTY_PM4(6, Pm4::IT_SET_SH_REG, Pm4::R_ZERO));
+        words.push_back(Pm4::SPI_SHADER_USER_DATA_GS_0);
+        words.insert(words.end(), user_sgprs[k].begin(), user_sgprs[k].end());
+        words.insert(words.end(), draw.begin(), draw.end());
+      }
+      auto &totals = DrawRun::GetTotals();
+      const auto continued_before = totals.continued.load();
+      const auto mismatches_before = totals.verify_mismatches.load();
+      const auto &binding = DrawPrep::GetBindingTotals();
+      const auto binding_mismatches = binding.verify_mismatches.load();
+      clear();
+      {
+        Pm4Execution execution;
+        Require(name, "run stream", processor.Process(execution, words) == Pm4ProcessResult::Complete,
+                "the draw stream did not complete");
+      }
+      continued = totals.continued.load() - continued_before;
+      Require(name, "serial and command-processor draws", read() == serial,
+              "the command processor's draws differ from the serial draws (continued " +
+                  std::to_string(continued) + ")");
+      Require(name, "verify", totals.verify_mismatches.load() == mismatches_before,
+              "a continuation would have reused a different value");
+      Require(name, "binding plan verify", binding.verify_mismatches.load() == binding_mismatches,
+              "a binding plan item differed from its serial value");
+      const auto *code_cert = std::getenv("KYTY_DRAW_PREP_CODE_CERT");
+      const bool certified = code_cert == nullptr || std::strcmp(code_cert, "0") != 0;
+      if (DrawRun::Enabled() && DrawPrep::GetMode() != DrawPrep::Mode::Off && certified) {
+        Require(name, "continuations", continued == layouts.size() - 1,
+                "continued " + std::to_string(continued) + "; expected " +
+                    std::to_string(layouts.size() - 1));
+      } else {
+        Require(name, "no run without the switch", continued == 0,
+                "the run bookkeeping ran without KYTY_DRAW_RUN");
+      }
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "vertex input mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "vertex input allocation release failed");
+    std::printf("[gpu]     %-32s ok (continued %llu)\n", name,
+                static_cast<unsigned long long>(continued));
+  }
+
   // KYTY_DRAW_PREP_DISPATCH (drawPrep.h): direct dispatches of a compute shader that stores its
   // user SGPR s4 through the V# s[0:3], each into its own dword, as a command stream: serially
   // (the processor's direct front), then through a sequencer thread, where parallel draw prep
@@ -55993,9 +56306,14 @@ void CheckDynamicRenderingState() {
   rate.bindings[0].instance = true;
   auto count = unbound;
   count.attribute_count = 3;
+  auto two_bindings = vertex_input;
+  two_bindings.binding_count = 2;
+  two_bindings.bindings[1] = {.stride = 4, .instance = false};
+  auto rebound = two_bindings;
+  rebound.attributes[1].binding = 1;
   Require("DynamicRenderingState", "vertex input bound entries",
           vertex_input != stride && vertex_input != offset && vertex_input != rate &&
-              unbound != count,
+              unbound != count && two_bindings != rebound,
           "a bound vertex binding, attribute or count did not take part in pipeline identity");
 
   RenderDepthInfo attachment{};
@@ -59552,7 +59870,13 @@ int main(int argc, char **argv) {
     vulkan.CheckDrawRun(true);
     vulkan.CheckDrawRun(false, true);
     vulkan.CheckDrawRun(true, true);
+    vulkan.CheckDrawRunVertexInput();
     vulkan.CheckDepthFeedbackKeep();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--draw-run-vertex-input-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDrawRunVertexInput();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-run-recall-only") == 0) {
