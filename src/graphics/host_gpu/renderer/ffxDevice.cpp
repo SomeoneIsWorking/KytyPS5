@@ -114,7 +114,7 @@ void Device::OnDeviceCreated(VkPhysicalDevice, const VkDeviceCreateInfo& info) {
 	for (const auto& name: e.extension_names) {
 		e.extensions.push_back(name.c_str());
 	}
-	const auto keep = [&e](auto& copy, const VkBaseInStructure* found) {
+	const auto keep = [](auto& copy, const VkBaseInStructure* found) {
 		std::memcpy(&copy, found, sizeof(copy));
 		copy.pNext = e.chain;
 		e.chain    = reinterpret_cast<VkBaseOutStructure*>(&copy);
