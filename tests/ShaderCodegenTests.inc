@@ -349,6 +349,115 @@ void CheckMoveRelSharedTree(VulkanHarness *vulkan) {
               branches[0], branches[1], words[0], words[1]);
 }
 
+// KYTY_MOVREL_NARROW_LEAVES: the shared branch tree splits down to single index constants. M0 = s
+// (every register above the base: leaves of one index value, no compare) and M0 = s << 2 (every
+// fourth: leaves of four index values, one compare for both reads), each read twice per M0, with
+// in-range, past-the-last-VGPR (VGPR0) and masked (M0 & 0xff) indices changing every iteration.
+void CheckMoveRelNarrowLeaves(VulkanHarness *vulkan) {
+  constexpr const char *name = "CodegenMoveRelNarrowLeaves";
+  using O = ShaderOpcode;
+  constexpr u32 OutBase = 16;
+  constexpr u32 Count = 9;
+  constexpr u32 Reads = 4;
+  constexpr u32 Limit = 91; // the highest named VGPR is v90
+  constexpr u32 Destinations[Reads] = {2u, 3u, 4u, 5u};
+  constexpr u32 Bases[Reads] = {10u, 11u, 12u, 13u};
+  constexpr u32 Shifts[Reads] = {0u, 0u, 2u, 2u};
+  const u32 sources[Count] = {0u, 1u, 2u, 7u, 19u, 33u, 0x40u, 0x150u, 0xffu};
+  TestCase test;
+  test.name = name;
+  AppendVMovLiteral(&test.code, 0, 0xdeadbeefu);
+  for (u32 reg = 10; reg <= 90; reg++) {
+    if (reg != 30u) {
+      AppendVMovLiteral(&test.code, reg, 0xa0000000u + reg);
+    }
+  }
+  for (u32 k = 0; k < Count; k++) {
+    AppendSmemLoadOpcode(&test.code, 0x08, 33, k * 4u); // s_buffer_load_dword s33
+    test.code.push_back(EncodeSopp(0x0c, 0));             // s_waitcnt 0
+    test.code.push_back(EncodeSop2(0x1e, 34, 33, InlineU32(2))); // s_lshl_b32 s34, s33, 2
+    for (u32 read = 0; read < Reads; read++) {
+      if (read == 0u || read == 2u) {
+        test.code.push_back(EncodeSMovB32(124, Shifts[read] == 0u ? 33u : 34u)); // s_mov_b32 m0
+      }
+      test.code.push_back(EncodeVop1(0x43, Destinations[read], Vgpr(Bases[read]))); // v_movrels
+    }
+    for (u32 read = 0; read < Reads; read++) {
+      AppendStoreVgpr(&test.code, Destinations[read], OutBase + Reads * k + read);
+    }
+  }
+  AppendEnd(&test.code);
+  test.initial.assign(OutBase + Reads * Count, 0u);
+  std::copy(std::begin(sources), std::end(sources), test.initial.begin());
+  test.opcodes = {O::V_MOV_B32, O::S_BUFFER_LOAD_DWORD, O::S_WAITCNT,     O::S_LSHL_B32,
+                  O::S_MOV_B32, O::V_MOVRELS_B32,       O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+
+  // RDNA2 3.6.1: a source past the last VGPR reads VGPR0. v30 is never written and reads zero;
+  // v31 holds store addresses and no index reaches it.
+  std::vector<u32> registers(Limit, 0u);
+  registers[0] = 0xdeadbeefu;
+  for (u32 reg = 10; reg <= 90; reg++) {
+    registers[reg] = reg == 30u ? 0u : 0xa0000000u + reg;
+  }
+  std::vector<u32> expected(OutBase + Reads * Count, 0u);
+  std::copy(std::begin(sources), std::end(sources), expected.begin());
+  for (u32 k = 0; k < Count; k++) {
+    for (u32 read = 0; read < Reads; read++) {
+      const u32 index = (sources[k] << Shifts[read]) & 0xffu;
+      const u32 reg = Bases[read] + index;
+      Require(name, "reference", reg != 31u, "an index reads the address register");
+      registers[Destinations[read]] = reg < Limit ? registers[reg] : registers[0];
+      expected[OutBase + Reads * k + read] = registers[Destinations[read]];
+    }
+  }
+
+  CodegenOptions base = GetCodegenOptions();
+  base.movrel_range = true;
+  base.movrel_known_zeros = true;
+  base.movrel_switch = true;
+  base.movrel_branch_tree = true;
+  // [narrow][shared]
+  size_t compares[2][2] = {};
+  size_t selects[2][2] = {};
+  size_t branches[2][2] = {};
+  for (const bool narrow : {false, true}) {
+    for (const bool shared : {false, true}) {
+      CodegenOptions options = base;
+      options.movrel_narrow_leaves = narrow;
+      options.movrel_shared_tree = shared;
+      std::vector<u32> spirv;
+      std::vector<u32> actual;
+      {
+        ScopedCodegenOptions scope(options);
+        actual = RunCollect(vulkan, test, OutBase + Reads * Count, &spirv);
+      }
+      const std::string stage = std::string(narrow ? "narrow" : "16-value") +
+                                (shared ? " shared" : " own trees") + " readback";
+      RequireEqualWords(name, stage.c_str(), expected, actual);
+      compares[narrow][shared] = CountSpirv(spirv, "OpIEqual");
+      selects[narrow][shared] = CountSpirv(spirv, "OpSelect ");
+      branches[narrow][shared] = CountSpirv(spirv, "DontFlatten");
+    }
+  }
+  for (const bool narrow : {false, true}) {
+    Require(name, "shared compares", compares[narrow][1] < compares[narrow][0],
+            std::string(narrow ? "narrow" : "16-value") +
+                " leaves of a shared tree compare per chain: OpIEqual " +
+                std::to_string(compares[narrow][0]) + " -> " + std::to_string(compares[narrow][1]));
+  }
+  Require(name, "narrow leaves",
+          selects[1][1] < selects[0][1] && compares[1][1] < compares[0][1] &&
+              branches[1][1] > branches[0][1],
+          "KYTY_MOVREL_NARROW_LEAVES did not split the leaves: OpSelect " +
+              std::to_string(selects[0][1]) + " -> " + std::to_string(selects[1][1]) +
+              ", OpIEqual " + std::to_string(compares[0][1]) + " -> " +
+              std::to_string(compares[1][1]));
+  std::printf("[codegen] %-32s ok (shared tree: OpSelect %zu -> %zu, OpIEqual %zu -> %zu, "
+              "DontFlatten %zu -> %zu; own trees: OpIEqual %zu -> %zu)\n",
+              name, selects[0][1], selects[1][1], compares[0][1], compares[1][1], branches[0][1],
+              branches[1][1], compares[0][0], compares[1][0]);
+}
+
 // KYTY_UNIFORM_LANE_READS: V_READFIRSTLANE and V_READLANE results go through
 // OpGroupNonUniformBroadcastFirst, which must not change them (wave32: one guest lane per host
 // invocation; wave64: two per invocation on 32-lane hosts).
@@ -2219,6 +2328,7 @@ void RunAll(VulkanHarness *vulkan, std::string_view filter = {}) {
       {"MoveRelValueSet", [&] { CheckMoveRelValueSet(vulkan); }},
       {"MoveRelKnownZeros", [&] { CheckMoveRelKnownZeros(vulkan); }},
       {"MoveRelSharedTree", [&] { CheckMoveRelSharedTree(vulkan); }},
+      {"MoveRelNarrowLeaves", [&] { CheckMoveRelNarrowLeaves(vulkan); }},
       {"UniformLaneReads", [&] { CheckUniformLaneReads(vulkan); }},
       {"FloatMinMax", [&] { CheckFloatMinMax(vulkan); }},
       {"ShortF32Helpers", [&] { CheckShortF32Helpers(vulkan); }},

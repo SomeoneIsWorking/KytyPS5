@@ -27,6 +27,7 @@ CodegenOptions FromEnvironment() {
 	options.movrel_switch      = EnvFlag("KYTY_MOVREL_SWITCH", options.movrel_switch);
 	options.movrel_branch_tree = EnvFlag("KYTY_MOVREL_BRANCH_TREE", options.movrel_branch_tree);
 	options.movrel_shared_tree = EnvFlag("KYTY_MOVREL_SHARED_TREE", options.movrel_shared_tree);
+	options.movrel_narrow_leaves = EnvFlag("KYTY_MOVREL_NARROW_LEAVES", options.movrel_narrow_leaves);
 	options.uniform_lane_reads = EnvFlag("KYTY_UNIFORM_LANE_READS", options.uniform_lane_reads);
 	options.short_f32_helpers  = EnvFlag("KYTY_SHORT_F32_HELPERS", options.short_f32_helpers);
 	options.fast_float_min_max = EnvFlag("KYTY_FAST_FMINMAX", options.fast_float_min_max);
@@ -85,6 +86,7 @@ CodegenOptions FromEnvironment() {
 	options.lane_reductions   = EnvFlag("KYTY_LANE_REDUCTIONS", options.lane_reductions);
 	options.ir_linear_uses    = EnvFlag("KYTY_IR_LINEAR_USES", options.ir_linear_uses);
 	options.fold_lane_masks   = EnvFlag("KYTY_FOLD_LANE_MASKS", options.fold_lane_masks);
+	options.ngg_vertex_mask   = EnvFlag("KYTY_NGG_VERTEX_MASK", options.ngg_vertex_mask);
 	if (const auto* cap = std::getenv("KYTY_DISPATCHER_CAP"); cap != nullptr && cap[0] != '\0') {
 		options.dispatcher_cap = static_cast<uint32_t>(std::strtoul(cap, nullptr, 0));
 	}
