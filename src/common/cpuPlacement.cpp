@@ -1262,11 +1262,16 @@ void PlaceCurrentThread(ThreadRole role) {
 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
 	}
 #else
-	if (role != ThreadRole::Cp && role != ThreadRole::Recorder) {
-		return;
-	}
 	auto&           state = GetState();
 	std::lock_guard lock(state.mutex);
+	if (role != ThreadRole::Cp && role != ThreadRole::Recorder) {
+		// A new thread inherits its creator's mask: one the CP created would share its core
+		// until the monitor's next pass.
+		if (state.layout.reserved) {
+			SetTidAffinity(static_cast<pid_t>(gettid()), state.layout.general_mask);
+		}
+		return;
+	}
 	state.tids[static_cast<size_t>(role)] = static_cast<pid_t>(gettid());
 	ApplyLinuxAffinitiesLocked(state);
 #endif

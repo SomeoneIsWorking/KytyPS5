@@ -41,6 +41,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sched.h>
 #endif
 
 namespace {
@@ -1203,6 +1205,47 @@ int Bench(double seconds, uint32_t reps) {
 
 #endif
 
+#if !defined(_WIN32)
+uint64_t CurrentAffinity() {
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	Check(sched_getaffinity(0, sizeof(set), &set) == 0, "sched_getaffinity");
+	uint64_t mask = 0;
+	for (int cpu = 0; cpu < 64; cpu++) {
+		if (CPU_ISSET(cpu, &set)) {
+			mask |= uint64_t {1} << static_cast<uint32_t>(cpu);
+		}
+	}
+	return mask;
+}
+
+// A thread the CP creates starts on the CP's core; PlaceCurrentThread(Host) moves it to the general
+// processors (draw-prep workers).
+void TestLinuxInheritedPlacement() {
+	Common::InitCpuPlacement();
+	const auto layout = Common::CurrentCpuLayout();
+	if (!layout.reserved) {
+		std::printf("CpuPlacementTests: inherited placement skipped (%s)\n", layout.description.c_str());
+		return;
+	}
+	uint64_t inherited = 0;
+	uint64_t placed    = 0;
+	std::thread cp([&] {
+		Common::PlaceCurrentThread(Common::ThreadRole::Cp);
+		std::thread worker([&] {
+			inherited = CurrentAffinity();
+			Common::PlaceCurrentThread(Common::ThreadRole::Host);
+			placed = CurrentAffinity();
+		});
+		worker.join();
+	});
+	cp.join();
+	Check(inherited == layout.cp_mask, "a thread created by the CP inherits its core");
+	Check(placed == layout.general_mask, "PlaceCurrentThread(Host) moves it to the general processors");
+	std::puts("CpuPlacementTests: inherited placement ok");
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1246,6 +1289,7 @@ int main(int argc, char** argv) {
 	TestLive(mode);
 #else
 	std::puts("CpuPlacementTests: live placement skipped (Windows only)");
+	TestLinuxInheritedPlacement();
 #endif
 	std::puts("CpuPlacementTests: ok");
 	return 0;
