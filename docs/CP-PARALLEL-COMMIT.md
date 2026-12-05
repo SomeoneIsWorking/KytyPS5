@@ -88,10 +88,11 @@ order (item 8). What can run out of order: preparation (done), Vulkan replay of 
 `Ring::WaitPublished` is its headroom; parallel recording only pays once it nears zero.
 `KYTY_CP_GAP_STATS=1` splits the resolver's wall time by cause (cpGaps.h).
 
-The CP bench (`shader_recompiler_compute_tests --cp-recorder-bench`, `KYTY_CP_RECORDER_BENCH_SHAPE=game`)
-prints the heads the CP waited for and its spin per draw; `KYTY_CP_RECORDER_BENCH_BURST=N` processes
-the stream in slices of N draws. With `KYTY_CPU_RESERVE=cp` the DrawPrep workers, which the CP
-thread creates, must leave its reserved core (`PlaceCurrentThread(ThreadRole::Host)`): on Linux a
-thread starts with its creator's mask, and the bench has no placement monitor to re-pin them. On
-that shared core the bench measured 5.1-5.6 us per draw with ~10 % of it spent waiting for heads;
+The game's `DrawPrep 10s` console line ends with the heads the CP prepared itself, the heads it
+waited for (all, and deep: more than two slots in the window) with its spin on them, and the cold
+wakes (`DrawPrep::Totals`). With `KYTY_CPU_RESERVE=cp` every thread the CP thread creates
+must leave its reserved core: on Linux a thread starts with its creator's mask and the placement
+monitor re-pins only every 2 s (the CP bench has none). DrawPrep workers and the sequencer call
+`PlaceCurrentThread(ThreadRole::Host)`, cold and guest threads `PlaceCurrentThreadCold`/`Guest`. On
+that shared core the CP bench measured 5.1-5.6 us per draw with ~10 % of it spent waiting for heads;
 off it, 1.9-2.6 us and no waits (this PC, 2026-12-05).
