@@ -2518,6 +2518,11 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
     compute.lds_size_dwords = 16384;
     compute.host_subgroup_size = 32;
     compute.wave_size = 64;
+    // KYTY_CORPUS_HOST_SUBGROUP=64: the host subgroup kyty_gpu requires for compute on AMD (one guest
+    // lane per invocation); pair it with kyty_spirv_host_stats' KYTY_HOST_STATS_CS_SUBGROUP=64.
+    if (const char *size = std::getenv("KYTY_CORPUS_HOST_SUBGROUP"); size != nullptr) {
+      compute.host_subgroup_size = static_cast<u32>(std::strtoul(size, nullptr, 10));
+    }
     // KYTY_CORPUS_CS="threads_x,threads_y,threads_z,thread_ids,lds_dwords,workgroup_reg,group_id_x,
     // group_id_y,group_id_z,user_data_count": the compile-time state of a real dispatch (the words
     // of the program cache's static key), so a shader the game rejects reproduces here.
