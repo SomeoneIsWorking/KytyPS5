@@ -2478,8 +2478,17 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   return compiled;
 }
 
-// Compiles one guest shader dump from Profiling/analysis/guest-shader-diagnostic (a CS, PS or
-// VS, by file name) with null resources: every descriptor read is zero. Resource access code
+// Whether a corpus file is a dump of `stage` ("cs", "ps" or "vs"): guest-shader-diagnostic names
+// hold "_vs_", ASTROHYBRID_SHADER_DUMP names start with "vs_".
+bool CorpusFileIsStage(const std::string &path, const char *stage) {
+  const auto slash = path.find_last_of('/');
+  const auto name = slash == std::string::npos ? path : path.substr(slash + 1);
+  return name.find(std::string("_") + stage + "_") != std::string::npos ||
+         name.rfind(std::string(stage) + "_", 0) == 0;
+}
+
+// Compiles one guest shader dump from Profiling/analysis/guest-shader-diagnostic or
+// ASTROHYBRID_SHADER_DUMP (a CS, PS or VS, by file name) with null resources: every descriptor read is zero. Resource access code
 // differs from a real binding, the ALU and control-flow mix does not. A VS gets an empty vertex
 // input description (no fetch shader, no attributes). Returns "ok", "skip" (another stage) or
 // the failing step.
@@ -2500,7 +2509,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
   ShaderPixelInputInfo pixel{};
   ShaderVertexInputInfo vertex{};
   size_t corpus_user_data_count = 0;
-  if (name.find("_cs_") != std::string::npos) {
+  if (CorpusFileIsStage(name, "cs")) {
     options.stage = ShaderType::Compute;
     compute.threads_num[0] = 64;
     compute.threads_num[1] = 1;
@@ -2536,7 +2545,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
       options.dump_ir = true;
       options.early_dump = true;
     }
-  } else if (name.find("_ps_") != std::string::npos) {
+  } else if (CorpusFileIsStage(name, "ps")) {
     options.stage = ShaderType::Pixel;
     pixel.input_num = 32;
     for (u32 i = 0; i < 32; i++) {
@@ -2548,7 +2557,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
       mode = 4;
     }
     options.input_info.pixel = &pixel;
-  } else if (name.find("_vs_") != std::string::npos) {
+  } else if (CorpusFileIsStage(name, "vs")) {
     options.stage = ShaderType::Vertex;
     options.input_info.vertex = &vertex;
   } else {
@@ -2617,9 +2626,9 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
   return "ok";
 }
 
-// CPU only (--corpus-spirv-stats <file.bin> [out.spvasm]): prints one CSV line of the SPIR-V
-// instruction mix of a corpus shader (CompileCorpusShader), optionally with its disassembly and
-// IR dump. Run it once per file: a shader the recompiler rejects stops only its own process.
+// CPU only (--corpus-spirv-stats <file.bin> [out.spvasm|out.spv]): prints one CSV line of the
+// SPIR-V instruction mix of a corpus shader (CompileCorpusShader), optionally with its
+// disassembly (or, for a .spv path, the module itself) and IR dump. Run it once per file: a shader the recompiler rejects stops only its own process.
 int CorpusSpirvStats(const char *path, const char *disassembly_path = nullptr) {
   ShaderRecompiler::CompileResult result;
   const std::string status = CompileCorpusShader(path, &result);
@@ -2628,7 +2637,14 @@ int CorpusSpirvStats(const char *path, const char *disassembly_path = nullptr) {
     return status == "skip" ? 0 : 1;
   }
   const auto &spirv = result.spirv;
-  if (disassembly_path != nullptr) {
+  const bool binary_out = disassembly_path != nullptr &&
+                          std::string_view(disassembly_path).ends_with(".spv");
+  if (binary_out) {
+    if (std::FILE *out = std::fopen(disassembly_path, "wb"); out != nullptr) {
+      std::fwrite(spirv.data(), sizeof(u32), spirv.size(), out);
+      std::fclose(out);
+    }
+  } else if (disassembly_path != nullptr) {
     spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
     std::string text;
     if (tools.Disassemble(spirv, &text, SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES)) {

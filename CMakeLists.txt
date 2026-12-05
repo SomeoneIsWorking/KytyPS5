@@ -854,6 +854,16 @@ add_executable(kyty_pipeline_list EXCLUDE_FROM_ALL
 target_link_libraries(kyty_pipeline_list xxhash libzstd_static nlohmann_json::nlohmann_json)
 target_include_directories(kyty_pipeline_list PRIVATE ${inc_headers})
 
+# kyty_spirv_host_stats: compiles one SPIR-V module on the host driver for its shader statistics
+# (tools/shader-corpus). Built on request only, where a Vulkan loader is installed.
+find_library(KYTY_VULKAN_LOADER NAMES vulkan vulkan-1)
+if(KYTY_VULKAN_LOADER)
+	add_executable(kyty_spirv_host_stats EXCLUDE_FROM_ALL
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/shader-corpus/spirvHostStats.cpp"
+	)
+	target_link_libraries(kyty_spirv_host_stats Vulkan::Headers ${KYTY_VULKAN_LOADER})
+endif()
+
 add_executable(shader_code_snapshot_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ShaderCodeSnapshotTests.cpp")
 target_link_libraries(shader_code_snapshot_tests xxhash)
 target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
