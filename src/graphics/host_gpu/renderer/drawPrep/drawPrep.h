@@ -136,6 +136,15 @@ struct Totals {
 	std::atomic<uint64_t> dispatch_unused {0};
 	std::atomic<uint64_t> dispatch_verify_checks {0};
 	std::atomic<uint64_t> dispatch_verify_mismatches {0};
+	// ReadyHead: heads the command processor prepared itself, heads it waited for (a worker held
+	// them) and its spin on them in ns (steals excluded), and of those the deep ones (more than two
+	// slots in the window). Cold wakes (WorkerGate).
+	std::atomic<uint64_t> head_self {0};
+	std::atomic<uint64_t> head_waits {0};
+	std::atomic<uint64_t> head_wait_ns {0};
+	std::atomic<uint64_t> head_waits_deep {0};
+	std::atomic<uint64_t> head_wait_deep_ns {0};
+	std::atomic<uint64_t> cold_wakes {0};
 };
 [[nodiscard]] Totals& GetTotals();
 
@@ -367,6 +376,7 @@ public:
 
 private:
 	struct Workers;
+	class SummaryLine;
 
 	void Commit(Slot& slot);
 	// `patch` (P3b): applied to the head once no other thread works on it, before its commit.
@@ -385,6 +395,7 @@ private:
 	std::function<void()>    m_after_commit;
 	std::unique_ptr<Slot>    m_inline_slot;
 	std::unique_ptr<Workers> m_workers; // parallel mode: the window and its threads
+	std::unique_ptr<SummaryLine> m_summary; // the DrawPrep 10s console line
 	uint64_t                 m_draws_since_fence = 0;
 	uint8_t                  m_stop_pending      = 0; // sequencer only (NoteStop)
 	// P3c, sequencer only: the window position of the real parse's next draw; the slots from here

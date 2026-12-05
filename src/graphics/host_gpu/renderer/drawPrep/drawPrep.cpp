@@ -619,7 +619,7 @@ static ValidateResult ValidateValues(const ReadSet& reads) {
 //   with changed bytes: 0 in all five Run A scenes).
 // - value: every coalesced read range must be clean for a backing read now and hold the recorded
 //   bytes, and every digest range must hash to the recorded digest. Sound on its own (readSet.h).
-// Per-reason fallback counts for the periodic console line (PrintDrawPrepSummary).
+// Per-reason fallback counts for the periodic console line (Engine::SummaryLine).
 std::array<std::atomic<uint64_t>, static_cast<size_t>(Failure::Mismatch) + 1u> g_fallback_reasons;
 
 // KYTY_DRAW_PREP_CLEAN_SINCE (live, default 0): the "every range clean now" part of a log-mode
@@ -1174,7 +1174,7 @@ struct Engine::Workers {
 	// it parking and changes the signal it waits on.
 	void Wake() {
 		if (gate.OnPublish([this] { return window.Unclaimed(); })) {
-			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes);
+			NoteColdWake();
 		}
 	}
 
@@ -1217,7 +1217,12 @@ struct Engine::Workers {
 				    Common::SamplePlacement(Common::ThreadRole::Host);
 			    }
 		    },
-		    [] { Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes); });
+		    [] { NoteColdWake(); });
+	}
+
+	static void NoteColdWake() {
+		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes);
+		g_totals.cold_wakes.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	PipelineCache&           pipeline_cache;
@@ -1231,10 +1236,29 @@ struct Engine::Workers {
 	std::vector<std::thread> threads;
 };
 
+// The summary line's state: totals at the previous line.
+class Engine::SummaryLine {
+public:
+	void Print();
+
+private:
+	using Reasons = std::array<uint64_t, static_cast<size_t>(Failure::Mismatch) + 1u>;
+
+	uint64_t                m_last_ns        = 0;
+	uint64_t                m_last_committed = 0;
+	uint64_t                m_last_fallbacks = 0;
+	Reasons                 m_last_reasons {};
+	uint32_t                m_calls = 0; // KYTY_CP_COMMIT=draws: commits since the clock was read
+	std::array<uint64_t, 5> m_last_dispatch {};
+	Reasons                 m_last_dispatch_reasons {};
+	std::array<uint64_t, 6> m_last_heads {};
+};
+
 Engine::Engine(RenderContext& renderer, std::function<void()> service_commands,
                std::function<void()> after_commit)
     : m_renderer(renderer), m_mode(GetMode()), m_service_commands(std::move(service_commands)),
-      m_after_commit(std::move(after_commit)), m_inline_slot(std::make_unique<Slot>()) {
+      m_after_commit(std::move(after_commit)), m_inline_slot(std::make_unique<Slot>()),
+      m_summary(std::make_unique<SummaryLine>()) {
 	if (RepeatTrace::Enabled()) {
 		RepeatTrace::SetRenderContext(&m_renderer);
 	}
@@ -1504,6 +1528,7 @@ Engine::Slot& Engine::ReadyHead() {
 		PrepareSlot(m_renderer.GetPipelineCache(), slot, true);
 		HashForRepeatTrace(slot);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepSelfPrepared);
+		OwnedCounters::Add(g_totals.head_self, 1);
 		if (stats_start != 0) {
 			CommitStats::NoteHead(CommitStats::Now() - stats_start, 0);
 		}
@@ -1546,9 +1571,11 @@ Engine::Slot& Engine::ReadyHead() {
 				    m_service_commands();
 			    }
 		    },
-		    [] { Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes); });
+		    [] { Workers::NoteColdWake(); });
 		// One call per held head; its time is only the idle spin (steals are DrawPrepSteal).
 		Profiler::AddFrameWait(Profiler::FrameWait::DrawPrepCommitWait, 1, stats.spin_ns);
+		OwnedCounters::Add(g_totals.head_waits, 1);
+		OwnedCounters::Add(g_totals.head_wait_ns, stats.spin_ns);
 		// Actual idle CP wait on a shader miss, capped by the compiler call duration. Steals
 		// are accounted separately above. Whole-route flip intervals remain the hitch metric.
 		m_renderer.GetPipelineCache().NoteProgramPrefetchWait(
@@ -1574,6 +1601,8 @@ Engine::Slot& Engine::ReadyHead() {
 		} else {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepCommitWaitsDeep);
 			Profiler::AddFrameWait(Profiler::FrameWait::DrawPrepCommitWaitDeep, 1, stats.spin_ns);
+			OwnedCounters::Add(g_totals.head_waits_deep, 1);
+			OwnedCounters::Add(g_totals.head_wait_deep_ns, stats.spin_ns);
 		}
 		if (stats.stolen != 0) {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepSteals, stats.stolen);
@@ -1725,65 +1754,57 @@ void Engine::Drain() {
 // One console line every 10 s (command processor thread): draws committed from a worker's
 // preparation against draws that fell back to the serial path, and why. Fallbacks run the whole
 // program preparation on the command processor, so the ratio says how much of it is avoidable.
-namespace {
-void PrintDrawPrepSummary() {
-	static uint64_t last_ns        = 0;
-	static uint64_t last_committed = 0;
-	static uint64_t last_fallbacks = 0;
-	static std::array<uint64_t, static_cast<size_t>(Failure::Mismatch) + 1u> last_reasons {};
+void Engine::SummaryLine::Print() {
 	// KYTY_CP_COMMIT=draws: the clock is read every 256th commit (the line is due every 10 s).
-	static uint32_t calls = 0;
-	if (CpCommit::Enabled(CpCommit::Part::Draws) && last_ns != 0 && (++calls & 255u) != 0) {
+	if (CpCommit::Enabled(CpCommit::Part::Draws) && m_last_ns != 0 && (++m_calls & 255u) != 0) {
 		return;
 	}
 	const auto now = NowNs();
-	if (last_ns == 0) {
-		last_ns = now;
+	if (m_last_ns == 0) {
+		m_last_ns = now;
 		return;
 	}
-	if (now - last_ns < 10'000'000'000ull) {
+	if (now - m_last_ns < 10'000'000'000ull) {
 		return;
 	}
 	const auto committed = g_totals.committed.load(std::memory_order_relaxed);
 	const auto fallbacks = g_totals.fallbacks.load(std::memory_order_relaxed);
-	static const char* const names[] = {"none",       "ineligible", "unclean",     "backing",
+	constexpr const char* names[] = {"none",       "ineligible", "unclean",     "backing",
 	                                    "overflow",   "inconsistent", "uncertified", "notpublished",
 	                                    "shadermap",  "certunclean", "certchanged", "coherencelog",
 	                                    "mismatch"};
 	std::string reasons;
-	for (size_t i = 1; i < last_reasons.size(); i++) {
+	for (size_t i = 1; i < m_last_reasons.size(); i++) {
 		const auto value = g_fallback_reasons[i].load(std::memory_order_relaxed);
-		if (value != last_reasons[i]) {
-			reasons += " " + std::string(names[i]) + "=" + std::to_string(value - last_reasons[i]);
-			last_reasons[i] = value;
+		if (value != m_last_reasons[i]) {
+			reasons += " " + std::string(names[i]) + "=" + std::to_string(value - m_last_reasons[i]);
+			m_last_reasons[i] = value;
 		}
 	}
 	std::string dispatches;
 	if (DispatchPrepEnabled()) {
 		// KYTY_DRAW_PREP_DISPATCH: dispatch preparations taken, refused (and why), unused.
-		static uint64_t last_dispatch[5] {};
-		static std::array<uint64_t, static_cast<size_t>(Failure::Mismatch) + 1u> last_dispatch_reasons {};
 		const uint64_t values[5] = {g_totals.dispatch_committed.load(std::memory_order_relaxed),
 		                            g_totals.dispatch_fallbacks.load(std::memory_order_relaxed),
 		                            g_totals.dispatch_unused.load(std::memory_order_relaxed),
 		                            g_totals.dispatch_verify_checks.load(std::memory_order_relaxed),
 		                            g_totals.dispatch_verify_mismatches.load(std::memory_order_relaxed)};
 		std::string dispatch_reasons;
-		for (size_t i = 1; i < last_dispatch_reasons.size(); i++) {
+		for (size_t i = 1; i < m_last_dispatch_reasons.size(); i++) {
 			const auto value = g_dispatch_fallback_reasons[i].load(std::memory_order_relaxed);
-			if (value != last_dispatch_reasons[i]) {
+			if (value != m_last_dispatch_reasons[i]) {
 				dispatch_reasons += " " + std::string(names[i]) + "=" +
-				                    std::to_string(value - last_dispatch_reasons[i]);
-				last_dispatch_reasons[i] = value;
+				                    std::to_string(value - m_last_dispatch_reasons[i]);
+				m_last_dispatch_reasons[i] = value;
 			}
 		}
-		dispatches = " | dispatches: " + std::to_string(values[0] - last_dispatch[0]) +
-		             " prepared, " + std::to_string(values[1] - last_dispatch[1]) + " serial" +
+		dispatches = " | dispatches: " + std::to_string(values[0] - m_last_dispatch[0]) +
+		             " prepared, " + std::to_string(values[1] - m_last_dispatch[1]) + " serial" +
 		             (dispatch_reasons.empty() ? std::string() : " (" + dispatch_reasons.substr(1) + ")") +
-		             ", " + std::to_string(values[2] - last_dispatch[2]) + " unused; verify " +
-		             std::to_string(values[3] - last_dispatch[3]) + " checks, " +
-		             std::to_string(values[4] - last_dispatch[4]) + " mismatches";
-		std::copy(std::begin(values), std::end(values), std::begin(last_dispatch));
+		             ", " + std::to_string(values[2] - m_last_dispatch[2]) + " unused; verify " +
+		             std::to_string(values[3] - m_last_dispatch[3]) + " checks, " +
+		             std::to_string(values[4] - m_last_dispatch[4]) + " mismatches";
+		std::copy(std::begin(values), std::end(values), m_last_dispatch.begin());
 	}
 	if (g_clean_since.Get() >= 2) {
 		dispatches += " | clean-since verify: " +
@@ -1792,16 +1813,26 @@ void PrintDrawPrepSummary() {
 		              std::to_string(g_clean_since_mismatches.load(std::memory_order_relaxed)) +
 		              " mismatches (total)";
 	}
+	// Heads the command processor prepared itself or waited for, and cold workers woken.
+	const std::array<uint64_t, 6> heads = {g_totals.head_self.load(std::memory_order_relaxed),
+	                            g_totals.head_waits.load(std::memory_order_relaxed),
+	                            g_totals.head_wait_ns.load(std::memory_order_relaxed),
+	                            g_totals.head_waits_deep.load(std::memory_order_relaxed),
+	                            g_totals.head_wait_deep_ns.load(std::memory_order_relaxed),
+	                            g_totals.cold_wakes.load(std::memory_order_relaxed)};
 	std::printf("DrawPrep %.0fs: %" PRIu64 " committed from a prepared slot, %" PRIu64
-	            " fell back to the serial path;%s%s\n",
-	            static_cast<double>(now - last_ns) * 1e-9, committed - last_committed,
-	            fallbacks - last_fallbacks, reasons.empty() ? " none" : reasons.c_str(),
-	            dispatches.c_str());
-	last_ns        = now;
-	last_committed = committed;
-	last_fallbacks = fallbacks;
+	            " fell back to the serial path;%s%s | heads: %" PRIu64 " self, %" PRIu64
+	            " waited %.1f ms, %" PRIu64 " deep %.1f ms; %" PRIu64 " cold wakes\n",
+	            static_cast<double>(now - m_last_ns) * 1e-9, committed - m_last_committed,
+	            fallbacks - m_last_fallbacks, reasons.empty() ? " none" : reasons.c_str(),
+	            dispatches.c_str(), heads[0] - m_last_heads[0], heads[1] - m_last_heads[1],
+	            static_cast<double>(heads[2] - m_last_heads[2]) * 1e-6, heads[3] - m_last_heads[3],
+	            static_cast<double>(heads[4] - m_last_heads[4]) * 1e-6, heads[5] - m_last_heads[5]);
+	m_last_heads = heads;
+	m_last_ns        = now;
+	m_last_committed = committed;
+	m_last_fallbacks = fallbacks;
 }
-} // namespace
 
 void Engine::Commit(Slot& slot) {
 	Profiler::ScopedFrameWait commit_time(Profiler::FrameWait::DrawPrepCommit);
@@ -1862,7 +1893,7 @@ void Engine::Commit(Slot& slot) {
 		m_after_commit();
 	}
 	CommitStats::EndDraw();
-	PrintDrawPrepSummary();
+	m_summary->Print();
 	DrawRun::PrintSummary();
 	TexelImageLookup::PrintSummary();
 	XFrameReuse::PrintSummary();
