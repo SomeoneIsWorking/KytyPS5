@@ -182,6 +182,8 @@ void CheckFingerprint() {
                  [](CodegenOptions &o) { o.movrel_branch_tree = !o.movrel_branch_tree; });
   options_differ("movrel_shared_tree",
                  [](CodegenOptions &o) { o.movrel_shared_tree = !o.movrel_shared_tree; });
+  options_differ("movrel_narrow_leaves",
+                 [](CodegenOptions &o) { o.movrel_narrow_leaves = !o.movrel_narrow_leaves; });
   options_differ("uniform_lane_reads",
                  [](CodegenOptions &o) { o.uniform_lane_reads = !o.uniform_lane_reads; });
   options_differ("short_f32_helpers",
@@ -233,6 +235,7 @@ void CheckFingerprint() {
   options_differ("dispatcher_cap", [](CodegenOptions &o) { o.dispatcher_cap++; });
   options_differ("ir_linear_uses", [](CodegenOptions &o) { o.ir_linear_uses = !o.ir_linear_uses; });
   options_differ("fold_lane_masks", [](CodegenOptions &o) { o.fold_lane_masks = !o.fold_lane_masks; });
+  options_differ("ngg_vertex_mask", [](CodegenOptions &o) { o.ngg_vertex_mask = !o.ngg_vertex_mask; });
   options_differ("ps_helper_atomics_skip",
                  [](CodegenOptions &o) { o.ps_helper_atomics_skip = !o.ps_helper_atomics_skip; });
   options_differ("loop_guard_all", [](CodegenOptions &o) { o.loop_guard_all = !o.loop_guard_all; });

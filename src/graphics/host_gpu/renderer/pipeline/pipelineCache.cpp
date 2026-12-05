@@ -988,9 +988,9 @@ private:
 };
 
 // ASTROHYBRID_SHADER_DUMP=<hex hash>,<hex hash>,... or =all (diagnostic, default off): the guest
-// code and its RDNA2 disassembly of those shaders (of every compiled shader with "all") are written
-// to ASTROHYBRID_SHADER_DUMP_DIR (default E:/AstroHybrid-Work/shaderdump) when they are compiled
-// (run with KYTY_PROGRAM_CACHE=0 so they are).
+// code, its RDNA2 disassembly and its wave size (<stage>_<hash>.wave: "32" or "64") of those shaders
+// (of every compiled shader with "all") are written to ASTROHYBRID_SHADER_DUMP_DIR (default
+// E:/AstroHybrid-Work/shaderdump) when they are compiled (run with KYTY_PROGRAM_CACHE=0 so they are).
 struct AstroShaderDumpSelection {
 	bool                  all = false;
 	std::vector<uint64_t> hashes;
@@ -1021,7 +1021,7 @@ static bool AstroShaderDumpWanted(uint64_t shader_hash) {
 	                                  shader_hash) != selection.hashes.end();
 }
 
-static void AstroShaderDump(const char* stage_name, uint64_t shader_hash,
+static void AstroShaderDump(const char* stage_name, uint64_t shader_hash, uint32_t wave_size,
                             std::span<const uint32_t> code, const std::string& decoded_dump) {
 	if (!AstroShaderDumpWanted(shader_hash)) {
 		return;
@@ -1037,6 +1037,10 @@ static void AstroShaderDump(const char* stage_name, uint64_t shader_hash,
 	}
 	if (auto* file = std::fopen((base.string() + ".rdna2.txt").c_str(), "wb"); file != nullptr) {
 		std::fwrite(decoded_dump.data(), 1, decoded_dump.size(), file);
+		std::fclose(file);
+	}
+	if (auto* file = std::fopen((base.string() + ".wave").c_str(), "wb"); file != nullptr) {
+		std::fprintf(file, "%u\n", wave_size);
 		std::fclose(file);
 	}
 	std::printf("AstroShaderDump: %s %016llx -> %s\n", stage_name,
@@ -1928,7 +1932,8 @@ struct PipelineCache::ProgramCache {
 		DumpMatchedShaderInputs(params, options, stage_name, static_state,
 		                        push_data_start_dword, result.spirv, result.ir_dump);
 		DumpShaderOriginal(stage_name, options.shader_hash, params.code, result.decoded_dump);
-		AstroShaderDump(stage_name, options.shader_hash, params.code, result.decoded_dump);
+		AstroShaderDump(stage_name, options.shader_hash, options.wave_size, params.code,
+		                result.decoded_dump);
 		return {.spirv       = std::move(result.spirv),
 		        .spirv_plain = std::move(result.spirv_plain),
 		        .info        = std::move(result.program).TakeCompiledInfo()};

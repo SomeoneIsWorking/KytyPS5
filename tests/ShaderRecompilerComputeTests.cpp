@@ -2530,10 +2530,29 @@ bool CorpusFileIsStage(const std::string &path, const char *stage) {
          name.rfind(std::string(stage) + "_", 0) == 0;
 }
 
+// The wave size a corpus dump was compiled for: its .wave file (ASTROHYBRID_SHADER_DUMP writes
+// one beside the .bin), else KYTY_CORPUS_WAVE=32|64, else 64. Wave32 code compiled as wave64 is
+// another program: each VOPC/VOP3 compare writes an SGPR pair.
+u32 CorpusWaveSize(const std::string &path) {
+  const auto dot = path.find_last_of('.');
+  const auto wave_path = (dot == std::string::npos ? path : path.substr(0, dot)) + ".wave";
+  unsigned wave = 0;
+  if (std::FILE *file = std::fopen(wave_path.c_str(), "rb"); file != nullptr) {
+    if (std::fscanf(file, "%u", &wave) != 1) {
+      wave = 0;
+    }
+    std::fclose(file);
+  } else if (const char *value = std::getenv("KYTY_CORPUS_WAVE"); value != nullptr) {
+    wave = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
+  }
+  return wave == 32u ? 32u : 64u;
+}
+
 // Compiles one guest shader dump from Profiling/analysis/guest-shader-diagnostic or
 // ASTROHYBRID_SHADER_DUMP (a CS, PS or VS, by file name) with null resources: every descriptor read is zero. Resource access code
 // differs from a real binding, the ALU and control-flow mix does not. A VS gets an empty vertex
-// input description (no fetch shader, no attributes). Returns "ok", "skip" (another stage) or
+// input description (no fetch shader, no attributes). Returns "ok", "skip" (another stage), "skip
+// dispatch" (the translator drops the program, as it would the game's dispatches and draws) or
 // the failing step.
 const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResult *result) {
   std::FILE *file = std::fopen(path, "rb");
@@ -2552,6 +2571,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
   ShaderPixelInputInfo pixel{};
   ShaderVertexInputInfo vertex{};
   size_t corpus_user_data_count = 0;
+  const u32 wave_size = CorpusWaveSize(name);
   if (CorpusFileIsStage(name, "cs")) {
     options.stage = ShaderType::Compute;
     compute.threads_num[0] = 64;
@@ -2560,7 +2580,7 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
     compute.thread_ids_num = 3;
     compute.lds_size_dwords = 16384;
     compute.host_subgroup_size = 32;
-    compute.wave_size = 64;
+    compute.wave_size = wave_size;
     // KYTY_CORPUS_CS="threads_x,threads_y,threads_z,thread_ids,lds_dwords,workgroup_reg,group_id_x,
     // group_id_y,group_id_z,user_data_count": the compile-time state of a real dispatch (the words
     // of the program cache's static key), so a shader the game rejects reproduces here.
@@ -2581,13 +2601,6 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
       }
     }
     options.input_info.compute = &compute;
-    options.wave_size = 64;
-    // KYTY_CORPUS_DUMP_IR=1: the IR before resource tracking goes to stdout (with KYTY_DUMP_STDOUT=1),
-    // also for a shader the tracker then rejects.
-    if (const char *dump = std::getenv("KYTY_CORPUS_DUMP_IR"); dump != nullptr && *dump == '1') {
-      options.dump_ir = true;
-      options.early_dump = true;
-    }
   } else if (CorpusFileIsStage(name, "ps")) {
     options.stage = ShaderType::Pixel;
     pixel.input_num = 32;
@@ -2599,12 +2612,21 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
     for (auto &mode : pixel.target_output_mode) {
       mode = 4;
     }
+    pixel.wave_size = wave_size;
     options.input_info.pixel = &pixel;
   } else if (CorpusFileIsStage(name, "vs")) {
     options.stage = ShaderType::Vertex;
+    vertex.wave_size = wave_size;
     options.input_info.vertex = &vertex;
   } else {
     return "skip";
+  }
+  options.wave_size = wave_size;
+  // KYTY_CORPUS_DUMP_IR=1: the IR before resource tracking goes to stdout (with KYTY_DUMP_STDOUT=1),
+  // also for a shader the tracker then rejects.
+  if (const char *dump = std::getenv("KYTY_CORPUS_DUMP_IR"); dump != nullptr && *dump == '1') {
+    options.dump_ir = true;
+    options.early_dump = true;
   }
   const auto user_data = MakeNativeUserData(nullptr);
   options.user_data = corpus_user_data_count != 0
@@ -2619,6 +2641,9 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
                                                  .denorm_preserve_f64 = false});
   ShaderRecompiler::Spirv::SetHostImageFeatures({.min_lod = true});
   auto translated = ShaderRecompiler::TranslateProgram(code, options);
+  if (translated.skip_dispatch) {
+    return "skip dispatch";
+  }
   auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
   // KYTY_CORPUS_PLAN_STATS=1: "<path>,plan,<blocks>,<conditions>,<inert conditions>" for the
   // resource plan's control flow. A condition is inert when no block reachable from its
@@ -17983,6 +18008,206 @@ public:
   // while the first draw keeps its own snapshot. Additive blending shows which pixel shader each
   // draw ran. The shaders are headerless, so a commit also depends on the certified code hash.
   // KYTY_DRAW_PREP=off checks the pixels only.
+  // KYTY_NGG_VERTEX_MASK: a guest vertex shader that builds EXEC from its vertex count, as NGG
+  // vertex shaders do (s_sub_i32 s20, 0, s3; s_lshr_b64 exec, -1, s20), then computes the
+  // fullscreen triangle's position under that EXEC. Draws of one and of two instances (the
+  // vertex count of a wave changes between them) blend ONE/ONE; with the switch off and on, the
+  // target holds both draws' coverage, and with it on the module has fewer selects.
+  void CheckNggVertexMask() {
+    constexpr const char *name = "NggVertexMask";
+    constexpr uintptr_t base = 0x0000000206a00000ull;
+    constexpr uint64_t allocation_size = 0x40000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t vertex_offset = 0x1000;
+    constexpr uint64_t pixel_offset = 0x2000;
+    constexpr uint64_t user_data_offset = 0x4000;
+    constexpr uint64_t target_offset = 0x20000;
+    constexpr uint32_t extent = 32;
+    constexpr std::array<u32, 4> color{0x3e800000u, 0x3e000000u, 0x3d800000u, 0x3f000000u};
+    // One triangle from the first draw and two instances from the second.
+    constexpr std::array<u32, 4> expected{0x3f400000u, 0x3ec00000u, 0x3e400000u, 0x3fc00000u};
+
+    std::vector<u32> vertex_code;
+    vertex_code.push_back(EncodeSop2(0x03, 20, InlineU32(0), 3)); // s_sub_i32 s20, 0, s3
+    vertex_code.push_back(EncodeSop2(0x21, 126, 193, 20));        // s_lshr_b64 exec, -1, s20
+    AppendVMovLiteral(&vertex_code, 1, 0xbf800000u);
+    AppendVMovLiteral(&vertex_code, 2, 0x40400000u);
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    AppendVMovU32(&vertex_code, 0, 0);
+    AppendVMovLiteral(&vertex_code, 6, 0x3f800000u);
+    vertex_code.push_back(EncodeExp0(0x0c, 0xf));
+    vertex_code.push_back(EncodeExp1(3, 4, 0, 6));
+    for (u32 parameter = 0; parameter < 8; parameter++) {
+      vertex_code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+      vertex_code.push_back(EncodeExp1(0, 0, 0, 0));
+    }
+    AppendEnd(&vertex_code);
+    std::vector<u32> pixel_code;
+    for (u32 component = 0; component < 4; component++) {
+      AppendVMovU32(&pixel_code, component, color[component]);
+    }
+    pixel_code.push_back(EncodeExp0(0x00, 0xf));
+    pixel_code.push_back(EncodeExp1(0, 1, 2, 3));
+    AppendEnd(&pixel_code);
+
+    const auto saved_options = ShaderRecompiler::GetCodegenOptions();
+    const auto selects = [&](bool fold) {
+      auto options = saved_options;
+      options.ngg_vertex_mask = fold;
+      ShaderRecompiler::SetCodegenOptions(options);
+      std::array<u32, 16> user_data{};
+      ShaderVertexInputInfo vertex;
+      ShaderRecompiler::CompileOptions compile_options;
+      compile_options.stage = ShaderType::Vertex;
+      compile_options.user_data = user_data;
+      compile_options.input_info.vertex = &vertex;
+      auto translated = ShaderRecompiler::TranslateProgram(vertex_code, compile_options);
+      auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+      ShaderRecompiler::IR::ResourceSnapshot resources;
+      ShaderRecompiler::IR::ResourceSpecialization specialization;
+      const ShaderRecompiler::IR::SrtRuntime runtime{
+          .user_data = compile_options.user_data,
+          .shader_base = reinterpret_cast<uint64_t>(vertex_code.data()),
+      };
+      Require(name, "resource materialization",
+              ShaderRecompiler::IR::MaterializeResources(plan, runtime, resources,
+                                                         specialization),
+              "vertex resources could not be materialized");
+      auto result = ShaderRecompiler::CompileProgram(std::move(translated), compile_options,
+                                                     specialization);
+      ShaderRecompiler::SetCodegenOptions(saved_options);
+      ValidateSpirv(name, result.spirv);
+      size_t count = 0;
+      for (size_t i = 5; i < result.spirv.size() && (result.spirv[i] >> 16u) != 0u;
+           i += result.spirv[i] >> 16u) {
+        count += (result.spirv[i] & 0xffffu) == static_cast<u32>(spv::OpSelect) ? 1u : 0u;
+      }
+      return count;
+    };
+    const auto selects_off = selects(false);
+    const auto selects_on = selects(true);
+    Require(name, "folded mask", selects_on < selects_off,
+            "the vertex mask did not fold: OpSelect " + std::to_string(selects_off) + " -> " +
+                std::to_string(selects_on));
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "draw allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "draw mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memset(memory, 0, allocation_size);
+    const auto vertex_address = base + vertex_offset;
+    const auto pixel_address = base + pixel_offset;
+    auto *user_data = reinterpret_cast<ShaderUserData *>(memory + user_data_offset);
+    std::memcpy(memory + vertex_offset, vertex_code.data(), vertex_code.size() * sizeof(u32));
+    ShaderMapUserData(vertex_address,
+                      {.type = Prospero::ShaderBinaryType::kGs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+    std::memcpy(memory + pixel_offset, pixel_code.data(), pixel_code.size() * sizeof(u32));
+    ShaderMapUserData(pixel_address,
+                      {.type = Prospero::ShaderBinaryType::kPs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(pixel_code.size() * sizeof(u32))});
+
+    for (const bool fold : {false, true}) {
+      auto options = saved_options;
+      options.ngg_vertex_mask = fold;
+      ShaderRecompiler::SetCodegenOptions(options);
+      const auto context_owner = MakeRenderContext();
+      auto &context = *context_owner;
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.GetGpu().SendCommandSync([&] {
+        GraphicsInitJmpTables();
+        CommandProcessor processor(context, 0);
+        processor.Reset();
+        processor.BufferInit();
+        context.MapMemory(base, allocation_size);
+        auto &scheduler = context.GetCommandScheduler();
+        auto &executor = context.GetRenderExecutor();
+        auto &texture_cache = context.GetTextureCache();
+        auto &registers = processor.GetCtx();
+        auto &shaders = processor.GetShCtx();
+        registers.SetViewportTransformControl(0x300);
+        registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+        registers.SetViewportZMax(0, 1);
+        registers.SetScreenScissor(0, 0, extent, extent);
+        registers.SetWindowScissor(0, 0, extent, extent, false);
+        registers.SetGenericScissor(0, 0, extent, extent, false);
+        registers.SetViewportScissor(0, 0, 0, extent, extent, false);
+        registers.SetRenderTargetMask(0xf);
+        registers.SetShaderMask(0xf);
+        registers.SetPsInControl(0x8000);
+        registers.SetColorBase(0, {.addr = base + target_offset});
+        registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                                   .channel_type = Prospero::ChannelType::kFloat,
+                                   .channel_order = Prospero::ChannelOrder::kStandard});
+        registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+        registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+        registers.SetTargetOutputMode(0, 4);
+        auto blend = registers.GetBlendControl(0);
+        blend.enable = true;
+        blend.color_srcblend = blend.color_destblend = blend.alpha_srcblend =
+            blend.alpha_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+        registers.SetBlendControl(0, blend);
+        auto target_info = registers.GetRenderTarget(0).info;
+        target_info.blend_bypass = false;
+        registers.SetColorInfo(0, target_info);
+        processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+        shaders.SetEsShaderBase(vertex_address);
+        shaders.SetPsShaderBase(pixel_address);
+
+        RenderColorInfo target{};
+        RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+        Require(name, "color target", static_cast<bool>(target.image_id),
+                "the 32x32 RGBA32F target was not created");
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), target.image_id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                           {.vertex_count = 3, .instance_count = 1});
+        RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                           {.vertex_count = 3, .instance_count = 2});
+        const auto pixels = ReadCachedTexel(name, context, target.image_id, {}, {extent, extent, 1});
+        bool ok = pixels.size() == size_t{extent} * extent * 4u;
+        size_t bad = 0;
+        for (size_t i = 0; ok && i < pixels.size(); i++) {
+          ok = pixels[i] == expected[i % 4];
+          bad = i;
+        }
+        Require(name, fold ? "readback with the folded mask" : "readback with the shifted mask",
+                ok,
+                "component " + std::to_string(bad) + " is " +
+                    (pixels.empty() ? std::string("missing") : Hex(pixels[bad])) +
+                    ", expected " + Hex(expected[bad % 4]));
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      ShaderRecompiler::SetCodegenOptions(saved_options);
+    }
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "draw mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "draw allocation release failed");
+    std::printf("[gpu]     %-32s ok (OpSelect %zu -> %zu)\n", name, selects_off, selects_on);
+  }
+
   void CheckDrawPrepEngineDraw() {
     constexpr const char *name = "DrawPrepEngineDraw";
     constexpr uintptr_t base = 0x0000000206200000ull;
@@ -59309,6 +59534,11 @@ int main(int argc, char **argv) {
     vulkan.CheckDrawPrepCertifiedShaderHash();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--ngg-vertex-mask-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckNggVertexMask();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--draw-prep-engine-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDrawPrepEngineDraw();
@@ -59720,6 +59950,7 @@ int main(int argc, char **argv) {
   CheckComputeLdsLimit(vulkan);
   vulkan.CheckDrawPrepCertifiedShaderHash();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  vulkan.CheckNggVertexMask();
   vulkan.CheckDrawPrepEngineDraw();
   vulkan.CheckDrawPrepEngineTextures();
   vulkan.CheckDrawPrepDispatch();

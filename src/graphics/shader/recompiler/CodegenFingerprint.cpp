@@ -91,6 +91,7 @@ std::vector<uint8_t> CodegenFingerprint() {
 	b.U8(options.movrel_switch ? 1u : 0u);
 	b.U8(options.movrel_branch_tree ? 1u : 0u);
 	b.U8(options.movrel_shared_tree ? 1u : 0u);
+	b.U8(options.movrel_narrow_leaves ? 1u : 0u);
 	b.U8(options.uniform_lane_reads ? 1u : 0u);
 	b.U8(options.short_f32_helpers ? 1u : 0u);
 	b.U8(options.realtime_clock ? 1u : 0u);
@@ -99,6 +100,7 @@ std::vector<uint8_t> CodegenFingerprint() {
 	b.U32(options.dispatcher_cap);
 	b.U8(options.ir_linear_uses ? 1u : 0u);
 	b.U8(options.fold_lane_masks ? 1u : 0u);
+	b.U8(options.ngg_vertex_mask ? 1u : 0u);
 	b.U8(options.rt_stub ? 1u : 0u);
 	b.U8(options.rt_software ? 1u : 0u);
 	b.U32(options.rt_function);
