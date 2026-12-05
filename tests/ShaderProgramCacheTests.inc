@@ -176,6 +176,7 @@ void CheckFingerprint() {
   options_differ("movrel_range", [](CodegenOptions &o) { o.movrel_range = !o.movrel_range; });
   options_differ("movrel_known_zeros",
                  [](CodegenOptions &o) { o.movrel_known_zeros = !o.movrel_known_zeros; });
+  options_differ("movrel_retry", [](CodegenOptions &o) { o.movrel_retry = !o.movrel_retry; });
   options_differ("movrel_switch", [](CodegenOptions &o) { o.movrel_switch = !o.movrel_switch; });
   options_differ("movrel_branch_tree",
                  [](CodegenOptions &o) { o.movrel_branch_tree = !o.movrel_branch_tree; });

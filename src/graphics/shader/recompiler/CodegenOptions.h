@@ -84,6 +84,12 @@ struct CodegenOptions {
 	// extracts, selects, phis and lane reads: M0 = loop counter << 2 (Astro Bot's foliage vertex
 	// shaders) leaves every fourth register of each chain. Exact.
 	bool movrel_known_zeros = true;
+	// KYTY_MOVREL_RETRY=0: with movrel_range, decide the compares of the value sets and known zeros
+	// only during the constant-propagation sweep, not again once it is done. During the sweep a
+	// phi's back-edge operands are still unfolded, so a waterfall loop's index (its EXEC merged
+	// through Select(true, ...)) loses its known bits and its V_MOVRELS chains keep every link.
+	// Exact.
+	bool movrel_retry = true;
 	// KYTY_MOVREL_SWITCH (default on since claude/u59-gpu; =0 off): a V_MOVRELS select chain of 16 or more links is emitted as
 	// a branch on M0 / 16 into the select chains of its 16 index values. M0 is uniform, so the
 	// host runs one short chain instead of a select per register. Exact.
