@@ -160,7 +160,7 @@ public:
 		    "FSR FG: context created, display %ux%u (format %d%s), render up to %ux%u; FSR descriptor sets %u "
 		    "(largest layout %u descriptors)\n",
 		    real.width, real.height, static_cast<int>(real.format), real.hdr ? ", HDR" : "", next.max_render_width,
-		    next.max_render_height, Ffx::DeviceFunctions::SetsAllocated(), Ffx::DeviceFunctions::LargestLayout()));
+		    next.max_render_height, Ffx::DeviceFunctions::SetsLive(), Ffx::DeviceFunctions::LargestLayout()));
 		return true;
 	}
 
