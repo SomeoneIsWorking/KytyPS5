@@ -295,7 +295,8 @@ bool RenderExecutor::TryConsumeComputeImageCopy(const ShaderComputeInputInfo& in
                                                uint32_t group_y, uint32_t group_z, uint32_t mode) {
 	const auto& resources = *input.stage.resources;
 	const auto& copy      = resources.uniform_fill;
-	if (copy.kind != ShaderRecompiler::IR::UniformFillKind::Copy || !ComputeImageCopyEnabled()) {
+	if (copy.kind != ShaderRecompiler::IR::UniformFillKind::Copy || !ComputeImageCopyEnabled() ||
+	    input.async_compute) {
 		return false;
 	}
 	const auto destination =
