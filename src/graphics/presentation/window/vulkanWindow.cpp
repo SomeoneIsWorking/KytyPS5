@@ -36,6 +36,7 @@
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/xess.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/ffxDevice.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -1572,8 +1573,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		std::fflush(stdout);
 		return nullptr;
 	}
-	// ASTROHYBRID_FSRFG (renderer/fsr.h): what was enabled, while the create info is alive.
-	Fsr::OnDeviceCreated(static_cast<VkPhysicalDevice>(physical_device), reinterpret_cast<const VkDeviceCreateInfo&>(create_info));
+	// FSR (renderer/ffxDevice.h): what was enabled, while the create info is alive.
+	Ffx::Device::OnDeviceCreated(static_cast<VkPhysicalDevice>(physical_device), reinterpret_cast<const VkDeviceCreateInfo&>(create_info));
 
 	// The performance overlay's host statistics describe this adapter (hostStats.h): laptops and
 	// handhelds list more than one, and Windows names them by LUID.
@@ -2394,8 +2395,10 @@ void WindowContext::CreateVulkan() {
 		                            &graphic_ctx.transfer_queue);
 		EXIT_IF(graphic_ctx.transfer_queue == nullptr);
 	}
-	// ASTROHYBRID_FSRFG (renderer/fsr.h).
-	Fsr::OnDeviceReady(static_cast<VkPhysicalDevice>(graphic_ctx.physical_device), static_cast<VkDevice>(graphic_ctx.device));
+	// FSR (renderer/ffxDevice.h, fsr.h).
+	Ffx::Device::OnDeviceReady(static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
+	                           static_cast<VkDevice>(graphic_ctx.device));
+	Fsr::OnDeviceReady();
 	if (graphic_ctx.gpu_breadcrumbs_requested) {
 		GpuBreadcrumbs::Initialize(graphic_ctx, graphic_ctx.device_coherent_memory_enabled);
 	}
