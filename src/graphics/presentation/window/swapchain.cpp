@@ -380,6 +380,8 @@ struct Presenter::Impl {
 		return image;
 	}
 	void Present();
+	// KYTY_GPU_HIDDEN: no swapchain image; only screenshot requests record work.
+	void PresentHidden();
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -1446,8 +1448,31 @@ void Presenter::ClearLayer(int bus) {
 	}
 }
 
+void Presenter::Impl::PresentHidden() {
+	if (capture.Pending() && layers[0].frame != nullptr) {
+		std::optional<RenderLockGuard> render_lock;
+		if (!PresentUnlocked()) {
+			render_lock.emplace(renderer.GetMutex());
+		}
+		auto& command = present_scheduler.BeginCommand();
+		auto* frame   = layers[0].frame;
+		frame->Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal,
+		               vk::AccessFlagBits2::eTransferRead);
+		capture.Record(command.Handle(), frame->image,
+		               window.loop.presented_frames.load(std::memory_order_relaxed));
+		const auto tick = present_scheduler.Submit();
+		capture.Submitted(tick);
+		frame->present_tick = tick;
+	}
+	window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Presenter::Impl::Present() {
 	KYTY_PROFILER_FUNCTION();
+	if (window.hidden_for_tools) {
+		PresentHidden();
+		return;
+	}
 
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.

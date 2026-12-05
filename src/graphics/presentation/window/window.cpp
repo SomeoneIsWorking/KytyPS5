@@ -1042,6 +1042,13 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
+	if (const auto* hidden = std::getenv("KYTY_GPU_HIDDEN"); hidden != nullptr && std::strcmp(hidden, "1") == 0) {
+		context.hidden_for_tools = true;
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN);
+		window_flags &= ~static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
+		std::printf("Kyty hidden window (KYTY_GPU_HIDDEN): frames are rendered, not presented\n");
+		std::fflush(stdout);
+	}
 	if (const auto* prep = std::getenv("KYTY_PIPELINE_LIST_PREPARE");
 	    prep != nullptr && *prep != '\0' && std::strcmp(prep, "0") != 0) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN);

@@ -92,6 +92,8 @@ struct WindowContext {
 	std::unique_ptr<Presenter>     presenter;
 	WindowLoopState                loop;
 	std::atomic_bool               minimized     = false;
+	// KYTY_GPU_HIDDEN=1, for tools: the window is never shown and frames are rendered, not presented.
+	bool                           hidden_for_tools = false;
 
 	Common::Mutex mutex;
 
