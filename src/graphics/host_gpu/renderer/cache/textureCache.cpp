@@ -4962,60 +4962,69 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
 	MarkImageGpuModified(image);
 }
 
-// Two images whose guest bytes hold the same texel layout, so a byte copy of one's range into the
-// other's gives the second the first's texels.
-static bool SameGuestLayout(const ImageInfo& a, const ImageInfo& b) {
-	return a.data.size == b.data.size && a.pixel_format == b.pixel_format &&
-	       a.guest_format == b.guest_format && a.type == b.type && a.extent == b.extent &&
-	       a.resources == b.resources && a.pitch == b.pitch && a.bytes_per_block == b.bytes_per_block &&
-	       a.samples == 1 && b.samples == 1 && a.tile_mode == b.tile_mode && a.bgra16 == b.bgra16 &&
-	       a.mip_layout == b.mip_layout && !a.HasStencil() && !b.HasStencil() &&
-	       a.metadata.compression == VideoOutCompression::Uncompressed &&
-	       b.metadata.compression == VideoOutCompression::Uncompressed;
-}
-
 bool TextureCache::CopyImageBytes(CommandBuffer& command, GuestRange source,
                                   GuestRange destination) {
 	KYTY_GPU_OP_SITE("texcache.copy_bytes");
-	if (command.IsInvalid() || !source.Valid() || !destination.Valid()) {
+	if (command.IsInvalid() || !source.Valid() || !destination.Valid() ||
+	    source.size != destination.size ||
+	    (source.address < destination.End() && destination.address < source.End())) {
 		EXIT("TextureCache: invalid image byte copy\n");
 	}
-	std::scoped_lock lock {m_lock};
-	// The source's bytes are all in one image: no other image owns any of them.
-	ImageId source_id {};
-	for (const auto id: FindImagesInRegion(source.address, source.size, false)) {
-		const auto* image = m_slot_images.try_get(id);
-		if (image == nullptr || !image->IsGpuModified()) {
-			continue;
+	// BufferCache::CopyBuffer records into the scheduler's current command buffer.
+	if (&command != &m_scheduler.Current()) {
+		return false;
+	}
+	ImageId  source_id {};
+	ImageId  destination_id {};
+	uint64_t source_serial = 0;
+	{
+		std::scoped_lock lock {m_lock};
+		// The source's native texels are its guest bytes: it owns all of them, and no other
+		// GPU-written image lies over its range.
+		for (const auto id: FindImagesInRegion(source.address, source.size, false)) {
+			const auto* image = m_slot_images.try_get(id);
+			if (image == nullptr || !image->IsGpuModified()) {
+				continue;
+			}
+			if (source_id || image->info.data != source || !image->SafeToDownload() ||
+			    image->depth_id || image->backing.image == nullptr || !image->FullyResident()) {
+				return false;
+			}
+			source_id = id;
 		}
-		if (source_id || image->info.data != source || !image->SafeToDownload() || image->depth_id ||
-		    image->backing.image == nullptr || !image->FullyResident()) {
+		if (!source_id) {
 			return false;
 		}
-		source_id = id;
-	}
-	if (!source_id) {
-		return false;
-	}
-	// Images partly over the destination lose the copied bytes, as for any image write.
-	ImageId destination_id {};
-	for (const auto id: FindImagesInRegion(destination.address, destination.size, false)) {
-		const auto* image = m_slot_images.try_get(id);
-		if (image == nullptr || image->info.data != destination || image->depth_id) {
-			continue;
+		const auto& from = m_slot_images[source_id];
+		source_serial    = from.ContentSerial();
+		for (const auto id: FindImagesInRegion(destination.address, destination.size, false)) {
+			const auto* image = m_slot_images.try_get(id);
+			if (image != nullptr && image->info.data == destination && !image->depth_id &&
+			    image->backing.image != nullptr && image->backing.format == from.backing.format &&
+			    SameGuestByteLayout(image->info, from.info)) {
+				destination_id = id;
+				break;
+			}
 		}
-		if (!destination_id && image->backing.image != nullptr &&
-		    image->backing.format == m_slot_images[source_id].backing.format &&
-		    SameGuestLayout(image->info, m_slot_images[source_id].info)) {
-			destination_id = id;
+		if (!destination_id) {
+			return false;
 		}
 	}
-	if (!destination_id) {
-		return false;
+	// The guest bytes and every image over them change exactly as for the guest's copy.
+	m_buffer_cache.CopyBuffer(destination.address, source.address, source.size, false, false);
+	std::scoped_lock lock {m_lock};
+	// The destination, rebuilt from those bytes, would hold the source's texels: copy them.
+	auto* from = m_slot_images.try_get(source_id);
+	auto* to   = m_slot_images.try_get(destination_id);
+	if (from == nullptr || to == nullptr || !from->registered || !to->registered ||
+	    from->info.data != source || to->info.data != destination ||
+	    from->ContentSerial() != source_serial || from->IsBufferModified() || from->IsCpuDirty() ||
+	    !to->IsBufferModified() || to->IsGpuModified() || to->IsCpuDirty()) {
+		return true;
 	}
 	command.EndRendering();
 	(void)CopyImage(destination_id, source_id, "compute-copy");
-	CommitGpuWrite(m_slot_images[destination_id]);
+	m_slot_images[destination_id].ClearDirtySpan();
 	return true;
 }
 

@@ -80,12 +80,34 @@ void TestUnchangedFormats() {
 	      "block-compressed formats stay undecoded");
 }
 
+// KYTY_NARROW_FILL_CLEAR: a uniform fill's 32-bit word over 8- or 16-bit texels is a clear only
+// when every texel it writes is the same.
+void TestNarrowFillClear() {
+	vk::ClearColorValue clear {};
+	Check(DecodeNarrowFillClear(vk::Format::eR8G8Unorm, 0x80ff80ffu, clear), "RG8 repeated texel");
+	CheckFloat4(clear, 1.0f, 128.0f / 255.0f, 0.0f, 1.0f, "RG8 channels from the low texel");
+	Check(!DecodeNarrowFillClear(vk::Format::eR8G8Unorm, 0x80ff80feu, clear),
+	      "RG8 word of two different texels is not a clear");
+	Check(DecodeNarrowFillClear(vk::Format::eR8Unorm, 0x40404040u, clear), "R8 repeated texel");
+	CheckFloat4(clear, 64.0f / 255.0f, 0.0f, 0.0f, 1.0f, "R8 channel");
+	Check(!DecodeNarrowFillClear(vk::Format::eR8Unorm, 0x40404041u, clear),
+	      "R8 word of different texels is not a clear");
+	Check(!DecodeNarrowFillClear(vk::Format::eR16Sfloat, 0, clear), "other formats stay undecoded");
+	// Each unorm8 value survives the float clear (the clear is converted back to the same byte).
+	for (uint32_t value = 0; value < 256; ++value) {
+		Check(DecodeNarrowFillClear(vk::Format::eR8Unorm, value * 0x01010101u, clear) &&
+		          static_cast<uint32_t>(std::lround(clear.float32[0] * 255.0f)) == value,
+		      "R8 value round trip");
+	}
+}
+
 } // namespace
 
 int main() {
 	TestRgba16FloatUsesBothWords();
 	TestNarrowFormats();
 	TestUnchangedFormats();
+	TestNarrowFillClear();
 	std::printf("ClearRegisterDecodeTests: all passed\n");
 	return 0;
 }

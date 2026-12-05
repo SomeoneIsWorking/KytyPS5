@@ -11251,6 +11251,24 @@ public:
     std::memmove(&heap.shadow[destination - heap.base], &heap.shadow[source - heap.base], size);
   }
 
+  // The guest's buffer copy kernel from `source`'s bytes into `destination`'s when it runs as
+  // TextureCache::CopyImageBytes (KYTY_COMPUTE_IMAGE_COPY). False: not consumed, nothing written.
+  bool AliasImageCopy(AliasHeap &heap, const AliasSurface &destination,
+                      const AliasSurface &source) {
+    auto &context = *heap.owner;
+    bool consumed = false;
+    OnGpuThread(context, [&] {
+      consumed = context.GetTextureCache().CopyImageBytes(
+          context.GetCommandScheduler().Current(), {source.address, source.size},
+          {destination.address, destination.size});
+    });
+    if (consumed) {
+      std::memmove(&heap.shadow[destination.address - heap.base],
+                   &heap.shadow[source.address - heap.base], source.size);
+    }
+    return consumed;
+  }
+
   // The native texels of `surface` after a sampled lookup (FindImage + FindTexture).
   std::vector<u32> AliasSample(AliasHeap &heap, const AliasSurface &surface) {
     auto &context = *heap.owner;
@@ -11404,7 +11422,7 @@ public:
         failed.emplace_back(check);
       }
     };
-    constexpr uint64_t base = 0x0000000270000000ull;
+    constexpr uint64_t base = 0x0000001270000000ull;
     constexpr uint64_t heap_size = 0x800000;
     constexpr uint32_t sentinel = 0x7f7f7f7fu;
     constexpr uint32_t written = 0x3c003800u;
@@ -11508,7 +11526,7 @@ public:
     //    history input H is sampled over bytes the idle layout-A source wrote last (it is freed
     //    as overlap-stale by that lookup).
     {
-      constexpr uint64_t heap_base = 0x0000000272000000ull;
+      constexpr uint64_t heap_base = 0x0000001272000000ull;
       auto heap = OpenAliasHeap(heap_base, 0x4000000, sentinel);
       const std::array<AliasSurface, 2> xs{
           MakeAliasSurface("XA", heap_base + 0x0000000, 1920, 1080),
@@ -11550,12 +11568,81 @@ public:
       CloseAliasHeap(*heap);
     }
 
+    // 6. The guest's buffer copy kernel between two same-layout targets run as
+    //    TextureCache::CopyImageBytes (KYTY_COMPUTE_IMAGE_COPY): X into Y, with a clean image Z
+    //    inside Y and a GPU-written image W straddling Y's end, as in Astro Bot's transient heap.
+    //    Every image and every byte of Y, padding included, reads as after the guest's copy, and
+    //    Y takes X's texels without a rebuild from the copied bytes.
+    {
+      constexpr uint64_t heap_base = 0x0000001272000000ull;
+      constexpr uint32_t padding = 0x11223344u;
+      auto heap = OpenAliasHeap(heap_base, 0x4000000, sentinel);
+      auto &context = *heap->owner;
+      auto &textures = context.GetTextureCache();
+      const auto x = MakeAliasSurface("X", heap_base, 1920, 1080);
+      const auto y = MakeAliasSurface("Y", heap_base + 0x1000000, 1920, 1080);
+      const auto z = MakeAliasSurface("Z", y.address + 0x200000, 960, 540);
+      const auto w = MakeAliasSurface("W", y.address + y.size - 0x80000, 480, 270);
+      const auto x_info = AliasDesc(x, TextureCache::BindingType::Texture).info;
+      auto y_info = AliasDesc(y, TextureCache::BindingType::Texture).info;
+      Require(name, "same guest byte layout", SameGuestByteLayout(x_info, y_info),
+              "two 1080p RGBA16F targets of one layout do not compare equal");
+      auto other = y_info;
+      other.metadata.kind = ImageMetadataKind::Dcc;
+      Require(name, "metadata layout", !SameGuestByteLayout(x_info, other),
+              "a byte copy into an image with DCC metadata was taken as a texel copy");
+      other = y_info;
+      other.stencil = {y.address + y.size, 0x10000};
+      Require(name, "stencil layout", !SameGuestByteLayout(x_info, other),
+              "a byte copy into an image with a stencil plane was taken as a texel copy");
+      other = y_info;
+      other.pitch += 128;
+      Require(name, "pitch layout", !SameGuestByteLayout(x_info, other),
+              "images of different pitch compared equal");
+      AliasDraw(*heap, y, MakeAliasColour(60), {{0, 0}, {y.width, y.height}});
+      AliasTally before;
+      AliasCompareTexels(*heap, z, AliasSample(*heap, z), "before", before);
+      AliasDraw(*heap, w, MakeAliasColour(61), {{0, 0}, {w.width, w.height}});
+      // X's padding (rows 1080..1087) holds bytes Y's does not.
+      AliasFill(*heap, x.address, x.size, padding);
+      AliasDraw(*heap, x, MakeAliasColour(62), {{0, 0}, {x.width, x.height}});
+      Require(name, "copy consumed", AliasImageCopy(*heap, y, x),
+              "CopyImageBytes did not take a copy between two GPU-written 1080p targets");
+      const auto *copied = TextureCacheTestAccess::Owner(
+          textures, TextureCacheTestAccess::FindSameBacking(textures, y_info));
+      Require(name, "destination not rebuilt",
+              copied != nullptr && !copied->IsBufferModified() && !copied->IsCpuDirty(),
+              "the copy's destination is left to be rebuilt from the copied bytes");
+      AliasTally bytes;
+      const auto y_bytes = AliasReadBytes(*heap, y.address, y.size);
+      for (uint64_t offset = 0; offset < y.size; offset += sizeof(uint32_t)) {
+        ++bytes.total;
+        if (std::memcmp(&y_bytes[offset], &heap->shadow[y.address - heap->base + offset],
+                        sizeof(uint32_t)) != 0 &&
+            bytes.wrong++ < 3) {
+          char line[32];
+          std::snprintf(line, sizeof(line), " Y+0x%" PRIx64 ";", offset);
+          bytes.detail += line;
+        }
+      }
+      report("6a image copy: guest bytes of Y", bytes);
+      AliasTally texels;
+      AliasCompareTexels(*heap, y, AliasSample(*heap, y), "after", texels);
+      AliasCompareTexels(*heap, x, AliasSample(*heap, x), "after", texels);
+      report("6b image copy: source X and destination Y", texels);
+      AliasTally overlapped;
+      AliasCompareTexels(*heap, z, AliasSample(*heap, z), "after", overlapped);
+      AliasCompareTexels(*heap, w, AliasSample(*heap, w), "after", overlapped);
+      report("6c image copy: images partly over Y", overlapped);
+      CloseAliasHeap(*heap);
+    }
+
     // 5. Per-draw cost of the render-target claim (FindRenderTarget, as AcquireRenderTargets calls
     //    it for every draw) and of the scissor union, on the CPU: a target that owns all of its
     //    bytes (the common case), and a dynamic-resolution target whose draws stay inside the
     //    rectangle it already claimed.
     {
-      constexpr uint64_t heap_base = 0x0000000272000000ull;
+      constexpr uint64_t heap_base = 0x0000001272000000ull;
       auto heap = OpenAliasHeap(heap_base, 0x4000000, sentinel);
       auto &context = *heap->owner;
       const auto full = MakeAliasSurface("F", heap_base, 1920, 1080);

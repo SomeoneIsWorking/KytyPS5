@@ -167,6 +167,21 @@ struct ImageInfo {
 	}
 };
 
+// Two images whose guest bytes hold their texels the same way, with nothing outside their range
+// (metadata, stencil plane) that gives the bytes meaning: a byte copy of one's range into the
+// other's gives the second the first's texels.
+[[nodiscard]] inline bool SameGuestByteLayout(const ImageInfo& a, const ImageInfo& b) noexcept {
+	const auto standalone = [](const ImageInfo& info) {
+		return info.samples == 1 && !info.HasStencil() && !info.HasMetadata() &&
+		       info.metadata.compression == VideoOutCompression::Uncompressed;
+	};
+	return standalone(a) && standalone(b) && a.data.size == b.data.size &&
+	       a.pixel_format == b.pixel_format && a.guest_format == b.guest_format &&
+	       a.type == b.type && a.extent == b.extent && a.resources == b.resources &&
+	       a.pitch == b.pitch && a.bytes_per_block == b.bytes_per_block &&
+	       a.tile_mode == b.tile_mode && a.bgra16 == b.bgra16 && a.mip_layout == b.mip_layout;
+}
+
 struct ImageViewInfo {
 	vk::Format           format      = vk::Format::eUndefined;
 	vk::ImageViewType    type        = vk::ImageViewType::e2D;

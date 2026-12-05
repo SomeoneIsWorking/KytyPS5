@@ -1220,7 +1220,8 @@ private:
 	                                              CommandBuffer& command, uint32_t group_x,
 	                                              uint32_t group_y, uint32_t group_z, uint32_t mode);
 	// KYTY_COMPUTE_IMAGE_COPY: the guest's buffer copy kernel from one image's bytes into another
-	// image's bytes of the same layout runs as an image copy (TextureCache::CopyImageBytes).
+	// image's bytes of the same layout runs as a buffer copy whose destination image takes the
+	// source's texels by an image copy (TextureCache::CopyImageBytes).
 	[[nodiscard]] bool TryConsumeComputeImageCopy(const ShaderComputeInputInfo& input,
 	                                             CommandBuffer& command, uint32_t group_x,
 	                                             uint32_t group_y, uint32_t group_z, uint32_t mode);
