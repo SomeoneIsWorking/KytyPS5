@@ -21,6 +21,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/guest_gpu/capture/cpCapture.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
@@ -1729,7 +1730,7 @@ KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* at
 	attribute->option |= option;
 }
 
-KYTY_SYSV_ABI int VideoOutOpen(int user_id, int bus_type, int index, const void* param) {
+static int UntrackedOpen(int user_id, int bus_type, int index, const void* param) {
 	PRINT_NAME();
 
 	EXIT_NOT_IMPLEMENTED(user_id != 255 && user_id != 0);
@@ -1738,7 +1739,7 @@ KYTY_SYSV_ABI int VideoOutOpen(int user_id, int bus_type, int index, const void*
 	return DriverState().Open(bus_type, index);
 }
 
-KYTY_SYSV_ABI int VideoOutClose(int handle) {
+static int UntrackedClose(int handle) {
 	PRINT_NAME();
 
 	return DriverState().Close(handle) ? OK : VIDEO_OUT_ERROR_INVALID_HANDLE;
@@ -1776,7 +1777,7 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
 	attribute->dcc_control                 = dcc_control;
 }
 
-KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
+static int UntrackedSetFlipRate(int handle, int rate) {
 	PRINT_NAME();
 
 	LOGF("\trate = %d\n", rate);
@@ -1834,7 +1835,7 @@ KYTY_SYSV_ABI int VideoOutAddOutputModeEvent(LibKernel::EventQueue::KernelEqueue
 	return RegisterVideoOutEvent(handle, eq, VideoOutEventKind::OutputMode, udata);
 }
 
-KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer_index_start,
+static int UntrackedRegisterBuffers2(int handle, int set_index, int buffer_index_start,
                                            const VideoOutBuffers* buffers, int buffer_num,
                                            const VideoOutBufferAttribute2* attribute, int category,
                                            void* option) {
@@ -1959,7 +1960,7 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 	return OK;
 }
 
-KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index,
+static int UntrackedSubmitChangeBufferAttribute2(int handle, int set_index,
                                                        const VideoOutBufferAttribute2* attribute,
                                                        void*                           option) {
 	PRINT_NAME();
@@ -2001,7 +2002,7 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 	return OK;
 }
 
-KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
+static int UntrackedUnregisterBuffers(int handle, int set_index) {
 	PRINT_NAME();
 
 	auto* ctx = DriverState().Get(handle);
@@ -2063,6 +2064,7 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 }
 
 void VideoOutDriver::SubmitFlipPreparation(uint64_t request_id) {
+	Graphics::CpCapture::BeforeFlipPreparation();
 	m_impl->Renderer().GetGpu().SubmitFlipPreparation(request_id);
 }
 
@@ -2447,7 +2449,7 @@ KYTY_SYSV_ABI int VideoOutColorSettingsSetGamma(VideoOutColorSettings* settings,
 	return OK;
 }
 
-KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings) {
+static int UntrackedAdjustColor(int handle, const VideoOutColorSettings* settings) {
 	PRINT_NAME();
 
 	if (settings == nullptr) {
@@ -2467,6 +2469,87 @@ KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* s
 	ctx->mutex.Unlock();
 
 	return OK;
+}
+
+
+// KYTY_CP_CAPTURE (graphics/guest_gpu/capture/cpCapture.h): the setup calls a replay repeats.
+KYTY_SYSV_ABI int VideoOutOpen(int user_id, int bus_type, int index, const void* param) {
+	const int result = UntrackedOpen(user_id, bus_type, index, param);
+	if (result > 0 && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 3> args {user_id, bus_type, index};
+		Graphics::CpCapture::NoteVideoOutCall(Graphics::CpCapture::VideoOutCall::Open, result, args,
+		                                      nullptr, 0, nullptr, 0);
+	}
+	return result;
+}
+
+KYTY_SYSV_ABI int VideoOutClose(int handle) {
+	const int result = UntrackedClose(handle);
+	if (result == OK && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 1> args {handle};
+		Graphics::CpCapture::NoteVideoOutCall(Graphics::CpCapture::VideoOutCall::Close, result, args,
+		                                      nullptr, 0, nullptr, 0);
+	}
+	return result;
+}
+
+KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
+	const int result = UntrackedSetFlipRate(handle, rate);
+	if (result == OK && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 2> args {handle, rate};
+		Graphics::CpCapture::NoteVideoOutCall(Graphics::CpCapture::VideoOutCall::SetFlipRate, result,
+		                                      args, nullptr, 0, nullptr, 0);
+	}
+	return result;
+}
+
+KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer_index_start,
+                                           const VideoOutBuffers* buffers, int buffer_num,
+                                           const VideoOutBufferAttribute2* attribute, int category,
+                                           void* option) {
+	const int result = UntrackedRegisterBuffers2(handle, set_index, buffer_index_start, buffers,
+	                                             buffer_num, attribute, category, option);
+	if (result == OK && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 5> args {handle, set_index, buffer_index_start, buffer_num, category};
+		Graphics::CpCapture::NoteVideoOutCall(
+		    Graphics::CpCapture::VideoOutCall::RegisterBuffers2, result, args, buffers,
+		    static_cast<uint32_t>(sizeof(VideoOutBuffers) * static_cast<size_t>(buffer_num)), attribute,
+		    sizeof(VideoOutBufferAttribute2));
+	}
+	return result;
+}
+
+KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index,
+                                                       const VideoOutBufferAttribute2* attribute,
+                                                       void*                           option) {
+	const int result = UntrackedSubmitChangeBufferAttribute2(handle, set_index, attribute, option);
+	if (result == OK && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 2> args {handle, set_index};
+		Graphics::CpCapture::NoteVideoOutCall(
+		    Graphics::CpCapture::VideoOutCall::SubmitChangeBufferAttribute2, result, args, attribute,
+		    sizeof(VideoOutBufferAttribute2), nullptr, 0);
+	}
+	return result;
+}
+
+KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
+	const int result = UntrackedUnregisterBuffers(handle, set_index);
+	if (result == OK && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 2> args {handle, set_index};
+		Graphics::CpCapture::NoteVideoOutCall(Graphics::CpCapture::VideoOutCall::UnregisterBuffers,
+		                                      result, args, nullptr, 0, nullptr, 0);
+	}
+	return result;
+}
+
+KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings) {
+	const int result = UntrackedAdjustColor(handle, settings);
+	if (result == OK && Graphics::CpCapture::Configured()) {
+		const std::array<int64_t, 1> args {handle};
+		Graphics::CpCapture::NoteVideoOutCall(Graphics::CpCapture::VideoOutCall::AdjustColor, result,
+		                                      args, settings, sizeof(VideoOutColorSettings), nullptr, 0);
+	}
+	return result;
 }
 
 } // namespace Libs::VideoOut

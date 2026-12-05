@@ -5289,6 +5289,38 @@ std::vector<VirtualRangeEntry> VirtualRangeTable() {
 	return table;
 }
 
+std::vector<BackingView> BackingViews() {
+	std::vector<BackingView> views;
+	if (g_guest_address_space == nullptr) {
+		return views;
+	}
+	for (const auto& entry: g_guest_address_space->Backing().Views()) {
+		views.push_back({entry.vaddr, entry.size, entry.backing_offset});
+	}
+	return views;
+}
+
+bool VisitBackingData(const BackingView& view, BackingDataVisitor visit, void* context) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->Backing().VisitData(
+	           view.backing_offset, view.size,
+	           [&](uint64_t offset, const uint8_t* bytes, uint64_t size) {
+		           visit(context, view.vaddr + (offset - view.backing_offset), bytes, size);
+	           });
+}
+
+std::vector<DirectAllocation> DirectAllocations() {
+	std::vector<DirectAllocation> allocations;
+	if (g_physical_memory == nullptr) {
+		return allocations;
+	}
+	Common::LockGuard lock(g_physical_memory->GetMutex());
+	for (const auto& [start, block]: g_physical_memory->GetPhysicalBlocks()) {
+		allocations.push_back({block.start_addr, block.size, block.memory_type});
+	}
+	return allocations;
+}
+
 DebugStats GetDebugStats() {
 	DebugStats stats;
 	stats.direct_total       = PhysicalMemory::Size();

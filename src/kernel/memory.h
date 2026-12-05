@@ -54,6 +54,25 @@ struct VirtualRangeEntry {
 // The whole table, sorted by address; takes only the table's bookkeeping lock.
 [[nodiscard]] std::vector<VirtualRangeEntry> VirtualRangeTable();
 
+// Frame capture (graphics/guest_gpu/capture). Every guest view of the backing (direct and flexible
+// memory), with its offset in the backing.
+struct BackingView {
+	uint64_t vaddr          = 0;
+	uint64_t size           = 0;
+	uint64_t backing_offset = 0;
+};
+[[nodiscard]] std::vector<BackingView> BackingViews();
+// The bytes of `view` that hold data, through the backing alias (no tracking faults), as
+// visit(context, vaddr, bytes, size); never-written holes are skipped untouched.
+using BackingDataVisitor = void (*)(void* context, uint64_t vaddr, const uint8_t* bytes, uint64_t size);
+bool VisitBackingData(const BackingView& view, BackingDataVisitor visit, void* context);
+struct DirectAllocation {
+	uint64_t start       = 0;
+	uint64_t size        = 0;
+	int      memory_type = 0;
+};
+[[nodiscard]] std::vector<DirectAllocation> DirectAllocations();
+
 struct Lifecycle {
 	static constexpr const char* name       = "Memory";
 	static constexpr auto        initialize = Libs::LibKernel::Memory::Initialize;

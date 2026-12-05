@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/capture/cpCapture.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/assert.h"
@@ -699,6 +700,76 @@ void GuestGpu::Done() {
 	}
 }
 
+std::vector<std::pair<uint32_t, std::vector<uint8_t>>> GuestGpu::SaveComputeRegisters() {
+	std::vector<std::pair<uint32_t, std::vector<uint8_t>>> saved;
+	SendCommandSync([this, &saved] {
+		for (uint32_t i = 0; i < ComputeQueueCount; i++) {
+			if (m_compute_cp[i] != nullptr) {
+				saved.emplace_back(ComputeQueueBase + i, m_compute_cp[i]->SaveRegisters());
+			}
+		}
+	});
+	return saved;
+}
+
+void CommandProcessor::FoldOpDigestOn(CpSeq::OpKind kind, const void* payload, const void* data,
+                                      uint32_t data_size, const CpSeq::RegisterState* registers) noexcept {
+	if (CpSeq::IsTransport(kind)) {
+		return;
+	}
+	auto hash = XXH3_64bits_withSeed(&kind, sizeof(kind), m_op_digest);
+	hash      = XXH3_64bits_withSeed(payload, CpSeq::PayloadSize(kind), hash);
+	if (data_size != 0) {
+		hash = XXH3_64bits_withSeed(data, data_size, hash);
+	}
+	if (registers != nullptr) {
+		hash = XXH3_64bits_withSeed(registers, sizeof(*registers), hash);
+	}
+	m_op_digest = hash;
+	m_op_digest_ops++;
+}
+
+GuestGpu::OpDigestTotals GuestGpu::OpDigest() {
+	OpDigestTotals totals;
+	SendCommandSync([this, &totals] {
+		const auto add = [&](const CommandProcessor& cp) {
+			// Each queue's ops are ordered; the queues interleave by timing, so their folds add.
+			totals.sum += cp.OpDigest();
+			totals.ops += cp.OpDigestOps();
+		};
+		if (m_gfx_cp != nullptr) {
+			add(*m_gfx_cp);
+		}
+		for (const auto& cp: m_compute_cp) {
+			if (cp != nullptr) {
+				add(*cp);
+			}
+		}
+	});
+	return totals;
+}
+
+std::vector<uint64_t> GuestGpu::GuestWaits() const {
+	std::vector<uint64_t> waits;
+	for (const auto& wait: m_guest_waits) {
+		if (const auto address = wait.load(std::memory_order_acquire); address != 0) {
+			waits.push_back(address);
+		}
+	}
+	return waits;
+}
+
+bool GuestGpu::LoadComputeRegisters(uint32_t queue, std::span<const uint8_t> bytes) {
+	if (queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount) {
+		return false;
+	}
+	bool loaded = false;
+	SendCommandSync([this, queue, bytes, &loaded] {
+		loaded = GetProcessor(1 + queue - ComputeQueueBase).LoadRegisters(bytes);
+	});
+	return loaded;
+}
+
 int GuestGpu::GetFrameNum() const {
 	return m_done_num;
 }
@@ -1183,6 +1254,9 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 		LogCpAddress("wait-suspend", op.addr, static_cast<uint64_t>(value), sizeof(T), queue);
 	}
 	blocked.Observed(static_cast<uint64_t>(value));
+	if (g_gpu_state != nullptr) {
+		g_gpu_state->NoteGuestWait(queue, passed ? 0 : op.addr);
+	}
 	if (passed)
 		HangWatchdog::ClearQueueWait(queue);
 	else
@@ -1770,6 +1844,7 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 			}
 			gpu->m_in_flight.erase(submission.sequence);
+			gpu->m_completed_submissions.fetch_add(1, std::memory_order_release);
 			if (gpu->m_done_waiters != 0) {
 				gpu->m_done_progress.SignalAll();
 			}
@@ -3451,6 +3526,7 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 			    }
 			    // Emulator write outside a fence position (draw-prep log certificate only).
 			    Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
+			    CpCapture::NoteEmulatorWrite(address, size);
 			    gpu.RemoveDeferredLabel(address, tick);
 			    if (interrupt) {
 				    renderer->TriggerInterrupt(event_id, interrupt_context_id);
@@ -3627,6 +3703,7 @@ bool CommandProcessor::TryDeferGdsRead(uint32_t* dst, uint32_t dw_offset, uint32
 				    (void)LibKernel::Memory::TryWriteBacking(address, bytes.data(), bytes.size());
 			    }
 			    Coherence::NoteContentWrite(address, bytes.size(), Coherence::Source::CpWrite);
+			    CpCapture::NoteEmulatorWrite(address, bytes.size());
 			    gpu.RemoveDeferredLabel(address, tick);
 			    if (interrupt) {
 				    renderer->TriggerInterrupt(event_id, interrupt_context_id);
@@ -4453,7 +4530,13 @@ CpSeq::Result CommandProcessor::Submit(CpSeq::OpKind kind, const void* payload,
                                        uint32_t payload_size, const void* data,
                                        uint32_t data_size) {
 	switch (m_front_mode) {
-		case FrontMode::Direct: return ExecuteOp(kind, payload, data);
+		case FrontMode::Direct: {
+			const auto result = ExecuteOp(kind, payload, data);
+			if (!result.suspended) {
+				FoldOpDigest(kind, payload, data, data_size, nullptr);
+			}
+			return result;
+		}
 		case FrontMode::Inline: return SubmitInline(kind, payload, payload_size, data, data_size);
 		case FrontMode::Reference: {
 			EXIT_IF(m_capture == nullptr || g_current_execution == nullptr);
@@ -4492,6 +4575,9 @@ CpSeq::Result CommandProcessor::SubmitInline(CpSeq::OpKind kind, const void* pay
 	m_executing       = true;
 	const auto result = ExecuteOp(view.Kind(), view.payload, view.data);
 	m_executing       = false;
+	if (!result.suspended) {
+		FoldOpDigest(view.Kind(), view.payload, view.data, view.DataSize(), nullptr);
+	}
 	if (verify) {
 		m_verifier->After(view, result);
 	}
@@ -4841,12 +4927,48 @@ void CommandProcessor::CopyFrontState(const CommandProcessor& from) {
 	m_predicate_skip = from.m_predicate_skip;
 }
 
+namespace {
+// What SaveRegisters writes; the capture's replay must run the same build.
+struct SavedRegisters {
+	HW::Context    ctx;
+	HW::UserConfig ucfg;
+	HW::Shader     sh_ctx;
+	uint64_t       dispatch_indirect_args_base_addr = 0;
+};
+static_assert(std::is_trivially_copyable_v<SavedRegisters>);
+} // namespace
+
+std::vector<uint8_t> CommandProcessor::SaveRegisters() const {
+	SavedRegisters saved;
+	saved.ctx                              = m_ctx;
+	saved.ucfg                             = m_ucfg;
+	saved.sh_ctx                           = m_sh_ctx;
+	saved.dispatch_indirect_args_base_addr = m_dispatch_indirect_args_base_addr;
+	std::vector<uint8_t> bytes(sizeof(saved));
+	std::memcpy(bytes.data(), &saved, sizeof(saved));
+	return bytes;
+}
+
+bool CommandProcessor::LoadRegisters(std::span<const uint8_t> bytes) {
+	if (bytes.size() != sizeof(SavedRegisters)) {
+		return false;
+	}
+	SavedRegisters saved;
+	std::memcpy(&saved, bytes.data(), sizeof(saved));
+	m_ctx                              = saved.ctx;
+	m_ucfg                             = saved.ucfg;
+	m_sh_ctx                           = saved.sh_ctx;
+	m_dispatch_indirect_args_base_addr = saved.dispatch_indirect_args_base_addr;
+	return true;
+}
+
 // ---- P3b: the sequencer thread (KYTY_CP_SEQ=1, cpSequencer.h) --------------------------------
 
 // Every CPU write of guest memory by the command processor is logged while the sequencer runs:
 // draw preparations then span the packets between ordering points, and a preparation that read
 // the written bytes must fail its certificate at commit (drawPrep.h, P3-SEQUENCER.md 2.6).
 void NoteCpWrite(uint64_t address, uint64_t size) {
+	CpCapture::NoteEmulatorWrite(address, size);
 	if (CpSeq::ConfiguredMode() == CpSeq::Mode::Thread && address != 0 && size != 0) {
 		Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
 	}
@@ -5929,6 +6051,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			return Pm4ProcessResult::Blocked;
 		}
 		m_retry_op = 0;
+		FoldOpDigest(kind, view.payload, view.data, view.DataSize(), snapshot);
 		if (following && m_verifier->Follows(submission)) {
 			m_verifier->After(view, result);
 		}

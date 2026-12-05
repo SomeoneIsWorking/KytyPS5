@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -219,12 +220,73 @@ void AttachThread() {
 	std::fflush(stdout);
 }
 
+namespace {
+
+std::atomic<FrameObserver> g_frame_observer {nullptr};
+
+void ObserveFrame(ThreadState& state, FrameObserver observer, uint64_t now_tsc) {
+	auto& ledger = state.ledger;
+	ledger.Flush(now_tsc);
+	const auto ticks = [&](Cat cat) {
+		const auto i = static_cast<size_t>(cat);
+		return ledger.Ticks(cat) - state.frame_ticks[i];
+	};
+	const auto calls = [&](Cat cat) {
+		const auto i = static_cast<size_t>(cat);
+		return ledger.Calls(cat) - state.frame_calls[i];
+	};
+	uint64_t commit = ticks(Cat::Commit);
+	for (size_t i = 0; i < CatCount; i++) {
+		if (static_cast<Cat>(i) != Cat::Commit) {
+			commit += ledger.InCommit(static_cast<Cat>(i)) - state.frame_in_commit[i];
+		}
+	}
+	const auto ns = [&](uint64_t value) {
+		return static_cast<uint64_t>(static_cast<double>(value) / state.ticks_per_ns);
+	};
+	FrameSample sample;
+	sample.wall_ns     = ns(now_tsc - state.frame_tsc);
+	sample.commit_ns   = ns(commit);
+	sample.commits     = calls(Cat::Commit);
+	sample.headwait_ns = ns(ticks(Cat::HeadWait) + ticks(Cat::HeadWaitStart) +
+	                        ticks(Cat::HeadWaitShallow) + ticks(Cat::HeadWaitDeep));
+	sample.headwaits   = calls(Cat::HeadWait) + calls(Cat::HeadWaitStart) +
+	                   calls(Cat::HeadWaitShallow) + calls(Cat::HeadWaitDeep);
+	sample.headself_ns = ns(ticks(Cat::HeadSelf));
+	sample.idle_ns     = ns(ticks(Cat::Idle) + ticks(Cat::Blocked));
+	sample.starved_ns  = ns(ticks(Cat::Starved));
+	observer(sample);
+}
+
+void RememberFrame(ThreadState& state, uint64_t now_tsc) {
+	for (size_t i = 0; i < CatCount; i++) {
+		state.frame_ticks[i]     = state.ledger.Ticks(static_cast<Cat>(i));
+		state.frame_in_commit[i] = state.ledger.InCommit(static_cast<Cat>(i));
+		state.frame_calls[i]     = state.ledger.Calls(static_cast<Cat>(i));
+	}
+	state.frame_tsc = now_tsc;
+}
+
+} // namespace
+
+void SetFrameObserver(FrameObserver observer) noexcept {
+	g_frame_observer.store(observer, std::memory_order_release);
+}
+
 void NoteFrame() {
 	auto* state = t_state;
 	if (state == nullptr) {
 		return;
 	}
-	auto& report = GetReport();
+	auto&      report   = GetReport();
+	const auto observer = g_frame_observer.load(std::memory_order_acquire);
+	if (observer != nullptr) {
+		const auto now_tsc = Tsc();
+		if (state->frame_tsc != 0) {
+			ObserveFrame(*state, observer, now_tsc);
+		}
+		RememberFrame(*state, now_tsc);
+	}
 	report.frames++;
 	const auto now_ns = SteadyNs();
 	// KYTY_CP_GAP_STATS_INTERVAL_MS (default 10000): the line's period (shorter for live A/B slots).
@@ -235,6 +297,10 @@ void NoteFrame() {
 	}();
 	if (now_ns - report.start_ns >= interval_ns) {
 		Print(*state, report, now_ns, Tsc());
+		// The totals start again from zero.
+		state->frame_ticks     = {};
+		state->frame_in_commit = {};
+		state->frame_calls     = {};
 	}
 }
 

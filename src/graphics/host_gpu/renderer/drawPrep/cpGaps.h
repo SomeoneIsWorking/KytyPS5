@@ -320,6 +320,11 @@ struct ThreadState {
 	DrawPassSample* draw_pass_sample = nullptr;
 	// Last entry is the overflow bucket.
 	std::array<DrawPassTotals, 33> draw_pass_totals {};
+	// The ledger's totals at the previous frame boundary (FrameObserver).
+	std::array<uint64_t, CatCount> frame_ticks {};
+	std::array<uint64_t, CatCount> frame_in_commit {};
+	std::array<uint64_t, CatCount> frame_calls {};
+	uint64_t                       frame_tsc = 0;
 };
 inline constinit thread_local ThreadState* t_state = nullptr;
 
@@ -401,6 +406,22 @@ inline void NestedNs(Cat cat, uint64_t ns) noexcept {
 		}
 	}
 }
+
+// One guest frame of the GPU thread's ledger (frame boundary to frame boundary), in ns.
+struct FrameSample {
+	uint64_t wall_ns     = 0;
+	uint64_t commit_ns   = 0; // commits with what is nested in them
+	uint64_t commits     = 0;
+	uint64_t headwait_ns = 0; // the four headwait categories
+	uint64_t headwaits   = 0;
+	uint64_t headself_ns = 0;
+	uint64_t idle_ns     = 0; // idle and blocked
+	uint64_t starved_ns  = 0;
+};
+// Called on the GPU thread at every frame boundary while the accounting is on (command-processor
+// capture and replay, graphics/guest_gpu/capture). Set before the GPU thread starts.
+using FrameObserver = void (*)(const FrameSample& sample);
+void SetFrameObserver(FrameObserver observer) noexcept;
 
 // GPU thread: starts the accounting on the calling thread (when enabled).
 void AttachThread();

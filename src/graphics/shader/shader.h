@@ -415,6 +415,9 @@ struct ShaderMappedData {
 void ShaderInit();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 void ShaderUnmapCode(uint64_t addr, uint64_t size);
+// Frame capture: visit(context, code address, data) for every registered shader, under the map lock.
+using ShaderMapVisitor = void (*)(void* context, uint64_t addr, const ShaderMappedData& data);
+void ShaderForEachMapped(ShaderMapVisitor visit, void* context);
 // Changes after every shader map update (draw-prep certificates compare it).
 [[nodiscard]] uint64_t ShaderMapGeneration();
 

@@ -16,6 +16,8 @@
 #include <set>
 #include <span>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -43,6 +45,32 @@ public:
 	void              SubmitFlipPreparation(uint64_t request_id);
 	void              Done();
 	[[nodiscard]] int GetFrameNum() const;
+
+	// Command-processor capture and replay (graphics/guest_gpu/capture); not on the GPU thread.
+	void WaitUntilIdle() { WaitForIdle(); }
+	[[nodiscard]] uint64_t CompletedSubmissions() const noexcept {
+		return m_completed_submissions.load(std::memory_order_acquire);
+	}
+	// The register state each compute queue that ran carries into its next submission
+	// (AGC queue number, CommandProcessor::SaveRegisters), at idle.
+	[[nodiscard]] std::vector<std::pair<uint32_t, std::vector<uint8_t>>> SaveComputeRegisters();
+	[[nodiscard]] bool LoadComputeRegisters(uint32_t queue, std::span<const uint8_t> bytes);
+	// The guest addresses queues are suspended on (a WAIT_REG_MEM that has not passed), once
+	// TrackGuestWaits was called: a paced replay writes the guest bytes such a wait needs. Any thread.
+	void TrackGuestWaits() noexcept { m_track_guest_waits.store(true, std::memory_order_relaxed); }
+	[[nodiscard]] std::vector<uint64_t> GuestWaits() const;
+	// The command processors' op digests (CommandProcessor::OpDigest) summed over queues, at idle.
+	struct OpDigestTotals {
+		uint64_t sum = 0;
+		uint64_t ops = 0;
+	};
+	[[nodiscard]] OpDigestTotals OpDigest();
+	// A queue's WAIT_REG_MEM failed on `address` (0: it passed), while tracked. GPU thread.
+	void NoteGuestWait(uint32_t queue, uint64_t address) noexcept {
+		if (m_track_guest_waits.load(std::memory_order_relaxed) && queue < m_guest_waits.size()) {
+			m_guest_waits[queue].store(address, std::memory_order_release);
+		}
+	}
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
@@ -162,6 +190,9 @@ private:
 	// completed, the last sequence admitted before the latest Done, and its waiters.
 	std::set<uint64_t>                             m_in_flight;
 	uint64_t                                       m_next_submission_sequence = 1;
+	std::atomic_uint64_t                           m_completed_submissions {0};
+	std::array<std::atomic_uint64_t, QueueCount>     m_guest_waits {};
+	std::atomic_bool                                 m_track_guest_waits {false};
 	uint64_t                                       m_done_boundary            = 0;
 	uint32_t                                       m_done_waiters             = 0;
 	Common::CondVar                                m_done_progress;

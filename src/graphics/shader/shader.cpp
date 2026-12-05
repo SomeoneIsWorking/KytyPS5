@@ -140,6 +140,14 @@ void ShaderUnmapCode(uint64_t addr, uint64_t size) {
 	if (removed != 0) g_shader_map_generation.fetch_add(1, std::memory_order_release);
 }
 
+void ShaderForEachMapped(ShaderMapVisitor visit, void* context) {
+	EXIT_IF(g_shader_map == nullptr);
+	std::scoped_lock lock(g_shader_map_mutex);
+	for (const auto& [addr, entry]: *g_shader_map) {
+		visit(context, addr, entry);
+	}
+}
+
 uint64_t ShaderMapGeneration() {
 	return g_shader_map_generation.load(std::memory_order_acquire);
 }

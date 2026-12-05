@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -134,6 +135,16 @@ public:
 	KYTY_CLASS_NO_COPY(CommandProcessor);
 
 	void Reset();
+	// Command-processor capture (graphics/guest_gpu/capture): the registers a compute queue keeps
+	// between submissions, as bytes of this build.
+	[[nodiscard]] std::vector<uint8_t> SaveRegisters() const;
+	[[nodiscard]] bool                 LoadRegisters(std::span<const uint8_t> bytes);
+	// Capture replay (graphics/guest_gpu/capture): a running hash of every op the resolver
+	// executed, in order (kind, payload, inline data, the draw's register snapshot), and the op
+	// count. Transport ops and the failed evaluations of a wait are left out. Off by default.
+	static void EnableOpDigest() noexcept { s_op_digest.store(true, std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t OpDigest() const noexcept { return m_op_digest; }
+	[[nodiscard]] uint64_t OpDigestOps() const noexcept { return m_op_digest_ops; }
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
 	void            BufferInit();
@@ -579,6 +590,17 @@ private:
 	uint64_t       m_retry_op         = 0;
 	// Process(): the draw-prep packet hook runs for this slice's packets (decided per slice).
 	bool m_packet_hook = false;
+	void FoldOpDigest(CpSeq::OpKind kind, const void* payload, const void* data, uint32_t data_size,
+	                  const CpSeq::RegisterState* registers) noexcept {
+		if (s_op_digest.load(std::memory_order_relaxed)) {
+			FoldOpDigestOn(kind, payload, data, data_size, registers);
+		}
+	}
+	void FoldOpDigestOn(CpSeq::OpKind kind, const void* payload, const void* data, uint32_t data_size,
+	                    const CpSeq::RegisterState* registers) noexcept;
+	inline static std::atomic_bool s_op_digest {false};
+	uint64_t                       m_op_digest     = 0;
+	uint64_t                       m_op_digest_ops = 0;
 };
 
 } // namespace Libs::Graphics
