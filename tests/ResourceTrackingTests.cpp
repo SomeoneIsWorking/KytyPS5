@@ -1367,6 +1367,93 @@ void TestComputeBufferFill() {
   Run({.clean = true, .branch = true});
 }
 
+void TestComputeBufferCopy() {
+  struct Options {
+    bool shifted = false;
+    bool wider_load = false;
+    bool composite = false;
+  };
+  const auto Run = [](Options options) {
+    Fixture fixture;
+    fixture.program.block_info[0].terminator.kind =
+        Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+    const auto source =
+        fixture.Buffer({fixture.UserData(0), fixture.UserData(1),
+                        fixture.UserData(2), fixture.UserData(3)}, 4);
+    const auto destination =
+        fixture.Buffer({fixture.UserData(4), fixture.UserData(5),
+                        fixture.UserData(6), fixture.UserData(7)}, 8);
+    const auto local = fixture.Emit(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)});
+    const auto group = fixture.Emit(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)), Value(0u)});
+    const auto index =
+        fixture.Emit(ValueOpcode::IAdd32,
+                     {local, fixture.Emit(ValueOpcode::ShiftLeftLogical32,
+                                          {group, Value(6u)})});
+    const auto load_index =
+        options.shifted ? fixture.Emit(ValueOpcode::IAdd32, {index, Value(1u)})
+                        : index;
+    MemoryInfo load;
+    load.kind = ResourceKind::Buffer;
+    load.formatted = true;
+    load.idxen = true;
+    const uint32_t dwords = options.composite ? 4u : 1u;
+    load.data_dwords = options.wider_load ? 2u : dwords;
+    auto value = fixture.Emit(
+        options.composite    ? ValueOpcode::LoadBufferU32x4
+        : options.wider_load ? ValueOpcode::LoadBufferU32x2
+                             : ValueOpcode::LoadBufferU32,
+        {source, load_index, Value(0u), Value(0u), Value(true)},
+        fixture.AddMemory(load, 12));
+    if (options.composite) {
+      // The translator's form: the loaded vector rebuilt from its components.
+      std::array<Value, 4> parts;
+      for (uint32_t i = 0; i < 4; ++i)
+        parts[i] = fixture.Emit(ValueOpcode::CompositeExtractU32x4, {value, Value(i)});
+      value = fixture.Emit(ValueOpcode::CompositeConstructU32x4,
+                           {parts[0], parts[1], parts[2], parts[3]});
+    }
+    MemoryInfo store;
+    store.kind = ResourceKind::Buffer;
+    store.formatted = true;
+    store.idxen = true;
+    store.data_dwords = dwords;
+    fixture.Emit(options.composite ? ValueOpcode::StoreBufferU32x4
+                                   : ValueOpcode::StoreBufferU32,
+                 {destination, index, Value(0u), Value(0u), value, Value(true)},
+                 fixture.AddMemory(store, 16));
+    fixture.PlanAndTrack();
+    const auto plan = ExtractResourcePlan(fixture.program);
+    std::array<uint32_t, 8> userdata{0x200000u, 4u << 16, 0x4000u, 0x14204u,
+                                     0x300000u, 4u << 16, 0x4000u, 0x14204u};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, {.user_data = userdata}, snapshot,
+                               specialization),
+          "copy fixture did not materialize");
+    const auto &copy = snapshot.uniform_fill;
+    const bool expected = !options.shifted && !options.wider_load;
+    Check((copy.kind == UniformFillKind::Copy) == expected,
+          "copy proof accepted a shifted or mixed-width copy, or missed the "
+          "guest copy kernel");
+    if (expected) {
+      Check(copy.words == dwords && copy.group_stride[0] == 64 &&
+                copy.resource != copy.source &&
+                fixture.program.info.buffers[copy.resource].written &&
+                fixture.program.info.buffers[copy.source].read,
+            "copy proof lost its buffers or coverage");
+    }
+  };
+  Run({});
+  Run({.shifted = true});
+  Run({.wider_load = true});
+  Run({.composite = true});
+}
+
 void TestDenseBufferTracking() {
   Fixture fixture;
   std::array<Value, 8> userdata;
@@ -3351,6 +3438,7 @@ int main() {
     };
     Run("dense buffers", TestDenseBufferTracking);
     Run("compute buffer fill", TestComputeBufferFill);
+    Run("compute buffer copy", TestComputeBufferCopy);
     Run("scalar/vector alias", TestScalarAndVectorBufferAlias);
     Run("runtime unsigned min", TestRuntimeUnsignedMinDescriptor);
     Run("images and samplers", TestImagesSamplersAndAliases);
