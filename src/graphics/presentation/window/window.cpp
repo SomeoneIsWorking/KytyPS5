@@ -525,7 +525,11 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			LOGF("Mouse left window %" PRIu32 "\n", window_event.windowID);
 			HostInputSetTouchPadMode(false);
 			break;
+		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+			Log::WriteToConsoleAndLog("Window: fullscreen\n");
+			break;
 		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+			Log::WriteToConsoleAndLog("Window: left fullscreen\n");
 			RefitAfterFullscreen(window);
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
