@@ -6,6 +6,8 @@ stage comes from the name) or directories of them. Each shader is compiled by
 shader_recompiler_compute_tests --corpus-spirv-stats (one process per shader and setting, with
 null resources) and the SPIR-V is compiled on the host GPU by kyty_spirv_host_stats under
 RADV_DEBUG=shaderstats. Outputs: the table on stdout, <out>/stats.csv, and the .spv modules.
+Compute shaders compile for a 32-wide host by default; KYTY_CORPUS_HOST_SUBGROUP=64 with
+KYTY_HOST_STATS_CS_SUBGROUP=64 in the environment compiles them as kyty_gpu does on AMD (wave64).
 """
 
 import argparse

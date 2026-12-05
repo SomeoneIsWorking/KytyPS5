@@ -292,6 +292,13 @@ void Compile(Device& device, Stage stage, const std::vector<uint32_t>& code, boo
 	shader.pName  = "main";
 	if (stage == Stage::Compute) {
 		shader.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		// KYTY_HOST_STATS_CS_SUBGROUP=<n>: require that subgroup size, as kyty_gpu does on AMD (64).
+		VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup {
+		    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+		if (const char* size = std::getenv("KYTY_HOST_STATS_CS_SUBGROUP"); size != nullptr) {
+			subgroup.requiredSubgroupSize = static_cast<uint32_t>(std::strtoul(size, nullptr, 10));
+			shader.pNext                  = &subgroup;
+		}
 		VkComputePipelineCreateInfo info {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
 		info.stage              = shader;
 		info.layout             = layout;
