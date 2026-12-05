@@ -1219,6 +1219,11 @@ private:
 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
 	                                              CommandBuffer& command, uint32_t group_x,
 	                                              uint32_t group_y, uint32_t group_z, uint32_t mode);
+	// KYTY_COMPUTE_IMAGE_COPY: the guest's buffer copy kernel from one image's bytes into another
+	// image's bytes of the same layout runs as an image copy (TextureCache::CopyImageBytes).
+	[[nodiscard]] bool TryConsumeComputeImageCopy(const ShaderComputeInputInfo& input,
+	                                             CommandBuffer& command, uint32_t group_x,
+	                                             uint32_t group_y, uint32_t group_z, uint32_t mode);
 
 	// KYTY_LDS_DEVICE_BUFFER: binds the LDS regions of a compute program whose LDS lives in a device
 	// buffer (a SharedMemory binding): one region per workgroup of `groups` (null: an indirect

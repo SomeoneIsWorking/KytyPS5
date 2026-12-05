@@ -178,6 +178,11 @@ public:
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
+	// A guest byte copy of exactly one GPU-owned image's range into exactly another image's range
+	// of the same layout, recorded as an image copy. False (nothing changed) when the ranges do
+	// not hold such a pair: the caller then runs the guest copy.
+	[[nodiscard]] bool CopyImageBytes(CommandBuffer& command, GuestRange source,
+	                                  GuestRange destination);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// KYTY_IMAGE_EXACT_RANGE_INVALIDATE (default off; =1 on, =count dry run): when a GPU buffer
