@@ -103,8 +103,13 @@ struct CodegenOptions {
 	// own tree. With it, the later chains of a block on the same M0 run their selects in the leaves
 	// of the first one's tree when their sources are all written before it (Astro Bot's foliage
 	// vertex shaders read three or four registers per M0), so the host branches once per M0 and
-	// compares each index constant once. Exact.
+	// each leaf compares each index constant once for all its chains. Exact.
 	bool movrel_shared_tree = true;
+	// KYTY_MOVREL_NARROW_LEAVES=0: with movrel_branch_tree, end the tree at buckets of 16 index
+	// values, each leaf a select chain over its bucket. With it, the tree splits down to single
+	// index constants: a leaf selects one value per chain on one compare, and needs no compare
+	// when its range of the index holds that constant alone. Exact.
+	bool movrel_narrow_leaves = true;
 	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
 	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
 	// which returns it unchanged but lets the host compiler treat it and everything derived from
