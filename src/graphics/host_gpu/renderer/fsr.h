@@ -7,15 +7,14 @@
 #include <vulkan/vulkan_core.h>
 
 // AMD FSR 3.1 frame generation (frame interpolation and optical flow), built from source with the
-// renderer (3rdparty/FidelityFX-SDK, our fork; KYTY_FFX_FRAMEGEN) and called directly: no runtime
-// library is loaded and AMD's frame-interpolation swapchain is not used.
+// renderer (3rdparty/FidelityFX-SDK, our fork; KYTY_FFX_FRAMEGEN) and called directly: no runtime library is
+// loaded and AMD's frame-interpolation swapchain is not used.
 //
-// ASTROHYBRID_FSRFG=1 (default 0; off with ASTROHYBRID_DLSSG=1): one generated frame per rendered
-// frame, on Kyty's own swapchain.
+// Config::FsrOptions::frame_generation (ASTROHYBRID_FSRFG=1; off with ASTROHYBRID_DLSSG=1): one
+// generated frame per rendered frame, on Kyty's own swapchain.
 //  - The frame hooks are DLSS-G's (frameGen.h forwards them here): the camera from the game's
-//    per-view constants, and at the game's temporal upscale pass the depth and motion vectors,
-//    copied into a small ring of images owned by this module (the depth copy is R32F, so any D32
-//    format works). The copies keep the largest render size seen; FSR is told the part in use.
+//    per-view constants (ffxCamera.h), and at the game's temporal upscale pass the depth and motion
+//    vectors, copied into a small ring of images (fsrInputs.h).
 //  - The presenter (swapchain.cpp) calls Generate with each new game frame it is about to show.
 //    On the present thread, in the presenter's command buffer, FSR prepares that frame's depth and
 //    motion vectors and interpolates between the previous presented frame and this one into an
@@ -27,19 +26,14 @@
 //  - The whole composited frame is interpolated, HUD included: no HUD-less input, so world-anchored
 //    UI moves with the world in generated frames instead of being held from the real frame.
 //  - A frame without inputs (loading screens, menus drawn without the upscale pass) is shown alone.
-//  Options: ASTROHYBRID_FSRFG_DEBUG=1 draws FSR's debug view; ASTROHYBRID_FSR_DEPTH_INVERTED=1|0 (default:
-//  ASTROHYBRID_DLSS_DEPTH_INVERTED, else 0) and ASTROHYBRID_DLSS_JITTER_SIGN as for DLSS.
-//  One "[quote removed]" console line every 10 s: presents, rendered and generated frames, the
-//  intervals between presents and the video memory in use.
+//  Statistics: fsrStats.h.
 
 namespace Libs::Graphics::Fsr {
 
 [[nodiscard]] bool FrameGenRequested();
 
-// Device creation, right after vkCreateDevice: what was enabled (FSR's backend picks its shader
-// variants from it).
-void OnDeviceCreated(VkPhysicalDevice physical_device, const VkDeviceCreateInfo& info);
-void OnDeviceReady(VkPhysicalDevice physical_device, VkDevice device);
+// After Ffx::Device::OnDeviceReady.
+void OnDeviceReady();
 
 // Frame generation (frameGen.h forwards these when FrameGenRequested()).
 [[nodiscard]] bool     FrameGenActive();
@@ -48,8 +42,6 @@ void                   RenderSubmitted(uint64_t frame);
 // After every present of the window (generated or not).
 void                   PresentEnd();
 [[nodiscard]] double   ShownPerGameFrame();
-[[nodiscard]] bool     CameraWanted();
-void                   SetCamera(const float* constants);
 bool TagFrame(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, const FrameGen::ImageInput& motion,
               const float jitter_uv[2], uint32_t width, uint32_t height);
 

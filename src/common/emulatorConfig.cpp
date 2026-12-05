@@ -127,6 +127,10 @@ PresentMode GetPresentMode() {
 	return g_config->present_mode;
 }
 
+const FsrOptions& GetFsrOptions() {
+	return g_config->fsr;
+}
+
 int32_t GetGpuIndex() {
 	return g_config->gpu_index;
 }

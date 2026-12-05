@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/frameGen.h"
 
+#include "graphics/host_gpu/renderer/ffxCamera.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 
 #include <algorithm>
@@ -76,13 +77,13 @@ uint64_t CurrentFrame() {
 	return Fsr::CurrentFrame();
 }
 bool CameraWanted() {
-	return Fsr::CameraWanted();
+	return Ffx::Camera::Wanted();
 }
 double ShownPerGameFrame() {
 	return Fsr::ShownPerGameFrame();
 }
 void SetCamera(const float* constants) {
-	Fsr::SetCamera(constants);
+	Ffx::Camera::Set(constants);
 }
 bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& motion, const float* jitter_uv,
               uint32_t width, uint32_t height) {
@@ -544,7 +545,7 @@ double ShownPerGameFrame() {
 }
 
 bool CameraWanted() {
-	if (Fsr::CameraWanted()) {
+	if (Ffx::Camera::Wanted()) {
 		return true;
 	}
 	auto& s = Get();
@@ -552,7 +553,7 @@ bool CameraWanted() {
 }
 
 void SetCamera(const float* c) {
-	Fsr::SetCamera(c);
+	Ffx::Camera::Set(c);
 	auto& s = Get();
 	if (!s.active.load(std::memory_order_acquire)) {
 		return;

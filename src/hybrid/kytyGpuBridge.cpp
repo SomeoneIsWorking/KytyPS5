@@ -625,6 +625,27 @@ Config::PresentMode PresentModeFromEnvironment() {
 	return Config::PresentMode::Immediate;
 }
 
+bool EnvironmentIs(const char* name, const char* expected) {
+	const char* value = std::getenv(name);
+	return value != nullptr && std::strcmp(value, expected) == 0;
+}
+
+Config::FsrOptions FsrFromEnvironment() {
+	Config::FsrOptions fsr;
+	// DLSS Frame Generation owns the swapchain through Streamline when it is asked for.
+	fsr.frame_generation       = EnvironmentIs("ASTROHYBRID_FSRFG", "1") && !EnvironmentIs("ASTROHYBRID_DLSSG", "1");
+	fsr.frame_generation_debug = EnvironmentIs("ASTROHYBRID_FSRFG_DEBUG", "1");
+	const char* inverted       = std::getenv("ASTROHYBRID_FSR_DEPTH_INVERTED");
+	if (inverted == nullptr) {
+		inverted = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED");
+	}
+	fsr.depth_inverted = inverted != nullptr && std::strcmp(inverted, "0") != 0;
+	if (const char* sign = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN"); sign != nullptr) {
+		fsr.jitter_sign = std::strtof(sign, nullptr) < 0 ? -1.0f : 1.0f;
+	}
+	return fsr;
+}
+
 Config::ShaderOptimizationType ShaderOptimizationFromEnvironment() {
 	const char* text = std::getenv("KYTY_GPU_SHADER_OPTIMIZATION");
 	if (text != nullptr && std::strcmp(text, "None") == 0) {
@@ -651,6 +672,7 @@ void RendererThread() {
 		options.window_width  = EnvironmentSize("KYTY_GPU_WINDOW_WIDTH", options.window_width);
 		options.window_height = EnvironmentSize("KYTY_GPU_WINDOW_HEIGHT", options.window_height);
 		options.present_mode  = PresentModeFromEnvironment();
+		options.fsr           = FsrFromEnvironment();
 		options.shader_optimization_type = ShaderOptimizationFromEnvironment();
 		options.vblank_frequency         = EnvironmentSize("KYTY_GPU_VBLANK_HZ", 60);
 		// KYTY_GPU_INDEX=<n>: use the n-th Vulkan physical device, which is what the launcher's
