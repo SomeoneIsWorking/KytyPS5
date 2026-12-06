@@ -196,6 +196,8 @@ void CheckFingerprint() {
   options_differ("lod_stats_gate", [](CodegenOptions &o) { o.lod_stats_gate = !o.lod_stats_gate; });
   options_differ("robust_buffer_loads",
                  [](CodegenOptions &o) { o.robust_buffer_loads = !o.robust_buffer_loads; });
+  options_differ("buffer_bounds_select",
+                 [](CodegenOptions &o) { o.buffer_bounds_select = !o.buffer_bounds_select; });
   options_differ("readonly_buffers",
                  [](CodegenOptions &o) { o.readonly_buffers = !o.readonly_buffers; });
   options_differ("readonly_buffers",
@@ -272,8 +274,14 @@ void CheckFingerprint() {
     Spirv::SetHostFloatControls(changed);
   });
   host_differs("storage_dword_loads_return_zero", [&] {
-    Spirv::SetHostBufferRobustness(
-        {.storage_dword_loads_return_zero = !robustness.storage_dword_loads_return_zero});
+    auto changed = robustness;
+    changed.storage_dword_loads_return_zero = !changed.storage_dword_loads_return_zero;
+    Spirv::SetHostBufferRobustness(changed);
+  });
+  host_differs("storage_loads_never_fault", [&] {
+    auto changed = robustness;
+    changed.storage_loads_never_fault = !changed.storage_loads_never_fault;
+    Spirv::SetHostBufferRobustness(changed);
   });
   host_differs("min_lod", [&] {
     auto changed = image_features;

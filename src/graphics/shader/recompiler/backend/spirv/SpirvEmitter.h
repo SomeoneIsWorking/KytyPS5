@@ -24,9 +24,12 @@ HostFloatControls GetHostFloatControls();
 // Storage-buffer robustness the device guarantees. With robustBufferAccess2 enabled and
 // robustStorageBufferAccessSizeAlignment == 1, a 32-bit load from a storage-buffer descriptor
 // returns 0 exactly when some byte of it lies outside the descriptor range, which is the
-// shader's own "dword index < OpArrayLength" check. The device layer sets this once.
+// shader's own "dword index < OpArrayLength" check. With robustBufferAccess2 at any alignment a
+// storage-buffer load never faults, so the shader can load first and select 0 out of range instead
+// of branching around the load. The device layer sets this once.
 struct HostBufferRobustness {
 	bool storage_dword_loads_return_zero = false;
+	bool storage_loads_never_fault       = false;
 	// robustBufferAccess2 with robustUniformBufferAccessSizeAlignment <= 16 and
 	// uniformBufferStandardLayout: a dword uniform load past the range rounded up to that alignment
 	// returns 0,

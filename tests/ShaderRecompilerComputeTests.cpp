@@ -33263,7 +33263,8 @@ private:
               ? robustness2_properties.robustStorageBufferAccessSizeAlignment
               : 0u;
       ShaderRecompiler::Spirv::SetHostBufferRobustness(
-          {.storage_dword_loads_return_zero = m_robust_storage_alignment == 1u});
+          {.storage_dword_loads_return_zero = m_robust_storage_alignment == 1u,
+           .storage_loads_never_fault = robustness2_supported});
       ShaderRecompiler::Spirv::SetHostImageFeatures(
           {.min_lod = available_features.shaderResourceMinLod == VK_TRUE});
       namespace Spirv = ShaderRecompiler::Spirv;

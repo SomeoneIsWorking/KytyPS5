@@ -1077,6 +1077,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		robustness.storage_dword_loads_return_zero =
 		    robustness2_ext_enabled && supported_robustness2.robustBufferAccess2 == VK_TRUE &&
 		    robustness2_properties.robustStorageBufferAccessSizeAlignment == 1u;
+		robustness.storage_loads_never_fault =
+		    robustness2_ext_enabled && supported_robustness2.robustBufferAccess2 == VK_TRUE;
 		// KYTY_UNIFORM_BUFFERS: uniform ranges are bound in whole dwords. The device checks bounds
 		// in units of this alignment (16 on NVIDIA): a constant read in the last partial unit past
 		// a V#'s end may return the buffer's bytes instead of 0; reads beyond it return 0. The

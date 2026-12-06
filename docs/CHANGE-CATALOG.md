@@ -1,7 +1,7 @@
 # Complete fork change catalog
 
 This catalog lists every commit beyond the shared upstream base for U59, then the
-RT and Demon's Souls branch additions. The description identifies the change; the
+RT, Demon's Souls and Astro Bot Linux branch additions. The description identifies the change; the
 mechanism explains the relevant cost/correctness boundary. It is not a set of
 independent benchmark claims. See [CHANGES-U59.md](CHANGES-U59.md) for measured
 results, defaults, caveats and the decomposition of the early combined checkpoint.
@@ -11607,6 +11607,36 @@ Commit: [`62cec08a`](https://github.com/Jetsku/KytyPS5-experimental/commit/62cec
 Covers the named behavior or wires its regression target. It provides validation infrastructure, not a direct runtime performance gain. This remains on the separate game branch; no new timing result was produced for publication.
 
 Changed files: `tests/ResourceTrackingTests.cpp`.
+
+## Astro Bot Linux additions
+
+Commits on the `astrobot` branch (Linux, RADV on an RX 6700 XT) are entered here as they land.
+
+### 1. shader: load storage-buffer dwords unconditionally and select 0 out of range
+
+Commit: `perf(shader): load bounds-checked storage dwords without a branch on RADV` · **Shader translation and ISA behavior**
+
+RADV reports `robustStorageBufferAccessSizeAlignment` 4, so `DeviceChecksDwordLoad` is false there
+and `LoadWordPrepared`, `LoadSubwordPrepared` and the scalar `EmitReadConstBuffer` wrapped every
+storage-buffer dword load in `if (index < OpArrayLength)`. ACO cannot hoist a load out of that
+branch, so each vertex fetch waited for the previous one (`s_waitcnt vmcnt(0)` per load). With
+robustBufferAccess2 at any alignment no storage-buffer load faults, so the load now runs in every
+lane and an `OpSelect` returns 0 past `OpArrayLength`: the same check, the same results
+(`HostBufferRobustness::storage_loads_never_fault`, `KYTY_BUFFER_BOUNDS_SELECT=0` restores the
+branches). Devices with a 1-byte alignment keep the device check; devices without robustBufferAccess2
+keep the branches. Both the option and the host field are in `CodegenFingerprint`.
+
+RADV statistics of the game's own SPIR-V (VGPRs / instructions / inverse throughput):
+`vs:a93d2973` (foliage G-buffer) 168 / 6608 / 35471 -> 168 / 6551 / 35434 alone, its 192 branches 167;
+`vs:70c651c0` (shadow) 18 branches -> 6 and its 12 buffer loads issued back to back.
+Game, Aerial Garden measure spot, `--preset performance --gpu-time ops`, two interleaved runs per arm
+(batch `foliage-sel`): GPU busy p50 23.83 / 23.54 -> 21.01 / 21.44 ms; per million vertices
+`vs:a93d2973` 0.646 / 0.643 -> 0.620 / 0.612 ms, `vs:8e4a1466` (skinned wildlife) 0.347 / 0.347 ->
+0.256 / 0.239 ms, `vs:7c5921c7` (prepass) 0.315 / 0.314 -> 0.312 / 0.308 ms.
+
+Tests: `CodegenRobustBufferLoads` checks the select arm on any robustBufferAccess2 device (results
+equal to the branching arm, fewer `OpBranchConditional`); the program-cache tests cover the new
+option and host field.
 
 ## Complete U59 file delta from shared base
 

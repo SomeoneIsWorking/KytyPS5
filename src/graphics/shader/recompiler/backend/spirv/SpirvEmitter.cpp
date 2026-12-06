@@ -30,6 +30,7 @@ enum HostFloatControlBits : uint32_t {
 
 std::atomic_uint32_t g_host_float_controls {0};
 std::atomic_bool     g_storage_dword_loads_return_zero {false};
+std::atomic_bool     g_storage_loads_never_fault {false};
 std::atomic_bool     g_uniform_dword_loads_return_zero {false};
 std::atomic_bool     g_image_min_lod {false};
 std::atomic_uint8_t  g_compute_derivatives {static_cast<uint8_t>(HostComputeDerivatives::Khr)};
@@ -518,6 +519,8 @@ HostFloatControls GetHostFloatControls() {
 void SetHostBufferRobustness(const HostBufferRobustness& robustness) {
 	g_storage_dword_loads_return_zero.store(robustness.storage_dword_loads_return_zero,
 	                                        std::memory_order_relaxed);
+	g_storage_loads_never_fault.store(robustness.storage_loads_never_fault,
+	                                  std::memory_order_relaxed);
 	g_uniform_dword_loads_return_zero.store(robustness.uniform_dword_loads_return_zero,
 	                                        std::memory_order_relaxed);
 	SetHostUniformBufferRobust(robustness.uniform_dword_loads_return_zero);
@@ -526,6 +529,7 @@ void SetHostBufferRobustness(const HostBufferRobustness& robustness) {
 HostBufferRobustness GetHostBufferRobustness() {
 	return {.storage_dword_loads_return_zero =
 	            g_storage_dword_loads_return_zero.load(std::memory_order_relaxed),
+	        .storage_loads_never_fault = g_storage_loads_never_fault.load(std::memory_order_relaxed),
 	        .uniform_dword_loads_return_zero =
 	            g_uniform_dword_loads_return_zero.load(std::memory_order_relaxed)};
 }

@@ -157,6 +157,11 @@ struct CodegenOptions {
 	// KYTY_ROBUST_BUFFER_LOADS=0: bounds-check every plain dword storage-buffer load in the shader
 	// even when the device's robustBufferAccess2 already returns zero for out-of-range dwords.
 	bool robust_buffer_loads = true;
+	// KYTY_BUFFER_BOUNDS_SELECT=0: on a device whose storage-buffer loads never fault but whose
+	// robustness alignment is coarser than a byte (RADV: 4), branch around each dword load that the
+	// shader bounds-checks instead of loading unconditionally and selecting 0 past the range. The
+	// branches serialized every load of Astro Bot's vertex shaders (one memory wait each). Exact.
+	bool buffer_bounds_select = true;
 	// KYTY_BRANCHLESS_LOADS=1 (default off; YOTEI 434138316 / 01714a120 / 76a51a908, bruno 6ddeb3388):
 	// a raw dword or subword load of a storage buffer that the device bounds-checks (robust_buffer_loads
 	// on a robustBufferAccess2 device, DeviceChecksDwordLoad) runs in every lane and selects zero where

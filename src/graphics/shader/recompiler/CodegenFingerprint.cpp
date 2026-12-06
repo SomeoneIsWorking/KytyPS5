@@ -92,6 +92,7 @@ std::vector<uint8_t> CodegenFingerprint() {
 	b.U8(options.movrel_branch_tree ? 1u : 0u);
 	b.U8(options.movrel_shared_tree ? 1u : 0u);
 	b.U8(options.movrel_narrow_leaves ? 1u : 0u);
+	b.U8(options.buffer_bounds_select ? 1u : 0u);
 	b.U8(options.uniform_lane_reads ? 1u : 0u);
 	b.U8(options.short_f32_helpers ? 1u : 0u);
 	b.U8(options.realtime_clock ? 1u : 0u);
@@ -154,6 +155,7 @@ std::vector<uint8_t> CodegenFingerprint() {
 	b.U8(float_controls.denorm_preserve_f16 ? 1u : 0u);
 	b.U8(float_controls.denorm_preserve_f64 ? 1u : 0u);
 	b.U8(Spirv::GetHostBufferRobustness().storage_dword_loads_return_zero ? 1u : 0u);
+	b.U8(Spirv::GetHostBufferRobustness().storage_loads_never_fault ? 1u : 0u);
 	const auto image_features = Spirv::GetHostImageFeatures();
 	b.U8(image_features.min_lod ? 1u : 0u);
 	b.U8(static_cast<uint8_t>(image_features.compute_derivatives));

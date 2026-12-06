@@ -320,11 +320,29 @@ bool DeviceChecksDwordLoad(const MemoryResourceAccess& resource) {
 	       GetHostBufferRobustness().storage_dword_loads_return_zero;
 }
 
+uint32_t ZeroUnless(EmitterState& state, uint32_t condition, uint32_t value) {
+	return Select(state, TypeU32(state), condition, value, ConstantU32(state, 0));
+}
+
+// KYTY_BUFFER_BOUNDS_SELECT: where the device's check is coarser than a dword (RADV's 4-byte
+// robustness alignment) but no storage-buffer load can fault, a dword load runs unconditionally and
+// selects 0 past OpArrayLength: the shader's check, without a branch that serializes the loads.
+bool DeviceLoadsAnyIndex(const MemoryResourceAccess& resource) {
+	return (resource.kind == IR::ResourceKind::Buffer ||
+	        resource.kind == IR::ResourceKind::ScalarBuffer) &&
+	       GetCodegenOptions().buffer_bounds_select &&
+	       GetHostBufferRobustness().storage_loads_never_fault;
+}
+
 uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                           const MemoryResourceAccess& resource) {
 	const auto index = DwordIndex(ctx, inst, mem);
 	if (DeviceChecksDwordLoad(resource)) {
 		return LoadWordInBounds(ctx, resource, index);
+	}
+	if (DeviceLoadsAnyIndex(resource)) {
+		return ZeroUnless(ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index),
+		                  LoadWordInBounds(ctx, resource, index));
 	}
 	return EmitValueOrZeroIfCondition(
 	    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index),
@@ -369,10 +387,6 @@ uint32_t SafeElementIndex(EmitterState& state, const MemoryResourceAccess& resou
 	return Select(state, TypeU32(state), usable, index, ConstantU32(state, 0));
 }
 
-uint32_t ZeroUnless(EmitterState& state, uint32_t condition, uint32_t value) {
-	return Select(state, TypeU32(state), condition, value, ConstantU32(state, 0));
-}
-
 // A raw dword load of mem without branches, or 0 when it keeps them.
 uint32_t LoadWordBranchless(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                             uint32_t active) {
@@ -411,6 +425,10 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 	    ConstantU32(ctx.state, std::countr_zero(resource.element_bits / 8u)));
 	if (DeviceChecksDwordLoad(resource)) {
 		return LoadSubwordInBounds(ctx, resource, address, index, bits, sign_extend);
+	}
+	if (DeviceLoadsAnyIndex(resource)) {
+		return ZeroUnless(ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index),
+		                  LoadSubwordInBounds(ctx, resource, address, index, bits, sign_extend));
 	}
 	return EmitValueOrZeroIfCondition(
 	    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
@@ -2000,6 +2018,12 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return;
 	}
 	const auto condition = EmitMemoryElementInBounds(state, access, element);
+	if (DeviceLoadsAnyIndex(access)) {
+		ctx.Define(inst, ZeroUnless(state, condition,
+		                            EmitNative<spv::OpLoad, IR::Type::U32>(
+		                                state, EmitMemoryElementPointer(state, access, element))));
+		return;
+	}
 	ctx.Define(inst, EmitValueOrZeroIfCondition(state, condition, [&]() {
 		           return EmitNative<spv::OpLoad, IR::Type::U32>(
 		               state, EmitMemoryElementPointer(state, access, element));
