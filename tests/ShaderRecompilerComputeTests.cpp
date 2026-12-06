@@ -4728,6 +4728,15 @@ public:
       HW::UserConfig user_config{};
       HW::Shader shaders{};
       scheduler.Begin(registers, user_config, shaders);
+      // KYTY_GPU_OP_PROFILE_GATE (set by --gpu-op-profile-only): no capture while its file is absent.
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      GpuOpProfiler::OnGuestFlip();
+      scheduler.Flush();
+      record_work(scheduler);
+      GpuOpProfiler::OnGuestFlip();
+      scheduler.FlushAndWait();
+      scheduler.FlushAndWait();
+      std::ofstream(dir / "gate").put('\n');
       for (int capture = 0; capture < 2; capture++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5)); // the capture period
         GpuOpProfiler::OnGuestFlip();
@@ -4763,7 +4772,7 @@ public:
       return std::stoull(a.filename().string().substr(7)) <
              std::stoull(b.filename().string().substr(7));
     });
-    Require(name, "captures", files.size() == 2,
+    Require(name, "captures", files.size() == 2, // none while the gate was closed
             "expected two gpuops-<flip>.csv captures in " + dir.string() + ", found " +
                 std::to_string(files.size()));
     struct Row {
@@ -59230,9 +59239,11 @@ int main(int argc, char **argv) {
                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(dir);
     SetEnvironment("KYTY_GPU_OP_PROFILE", "0.001");
-    SetEnvironment("KYTY_GPU_OP_PROFILE_MAX", "2");
+    // Three allowed: a capture while the gate is closed would be a third file.
+    SetEnvironment("KYTY_GPU_OP_PROFILE_MAX", "3");
     SetEnvironment("KYTY_GPU_OP_PROFILE_STAMPS", "alternate");
     SetEnvironment("KYTY_GPU_OP_PROFILE_DIR", dir.string().c_str());
+    SetEnvironment("KYTY_GPU_OP_PROFILE_GATE", (dir / "gate").string().c_str());
     VulkanHarness vulkan;
     vulkan.CheckGpuOpProfilerStamps(dir);
     if (kept == nullptr || kept[0] == '\0') {

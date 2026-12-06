@@ -81,6 +81,8 @@ struct Config {
 	uint64_t  max_captures = 0;
 	uint32_t  queries      = 262144;
 	StampMode stamps       = StampMode::Ops;
+	// KYTY_GPU_OP_PROFILE_GATE: captures start only while this file exists (empty: always).
+	std::string gate;
 };
 
 bool EnvSet(const char* name) {
@@ -114,6 +116,9 @@ const Config& GetConfig() {
 			} else if (std::strcmp(value, "alternate") == 0) {
 				c.stamps = StampMode::Alternate;
 			}
+		}
+		if (const auto* value = std::getenv("KYTY_GPU_OP_PROFILE_GATE"); value != nullptr) {
+			c.gate = value;
 		}
 		if (EnvSet("KYTY_GPU_OP_COUNTERS")) {
 			c.counters = std::strcmp(std::getenv("KYTY_GPU_OP_COUNTERS"), "0") != 0;
@@ -617,6 +622,7 @@ timestamp is written at the start of every guest command buffer and directly aft
 recorded operation (draw, dispatch, copy/blit/clear/fill/resolve, pipeline barrier, dynamic
 rendering begin/end, query op). Operations are hooked at the Vulkan dispatcher, so every
 recording site is covered; the presenter's command buffers are not captured.
+With KYTY_GPU_OP_PROFILE_GATE=<file>, a capture starts only while that file exists.
 
 ATTRIBUTION CAVEAT
   delta_ns = (this op's completion stamp) - (previous stamp in the same command buffer).
@@ -1773,6 +1779,16 @@ bool EnsurePool(GraphicContext& graphics) {
 	return true;
 }
 
+// One stat per frame boundary while a capture is due.
+bool GateOpen() {
+	const auto& gate = GetConfig().gate;
+	if (gate.empty()) {
+		return true;
+	}
+	std::error_code error;
+	return std::filesystem::exists(gate, error);
+}
+
 // Caller holds g_state.mutex.
 void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
 	auto& s          = g_state;
@@ -1816,6 +1832,8 @@ void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
 	// ordered after the reset by the query-reset execution dependency.
 	g_real.vkCmdResetQueryPool(cb, static_cast<VkQueryPool>(s.pool), 0, s.capacity);
 	BeginCapturedBuffer(cb, tick);
+	// Each started capture is later "written" (Writer::Write): a reader waits for that line.
+	std::printf("GPU op profiler: capture %" PRIu64 " (flip %" PRIu64 ") started\n", s.captures, flip);
 }
 
 // Stops stamping; the capture waits for its last tick.
@@ -1999,7 +2017,7 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
 			}
 			s.seen_flip = flip;
 			const auto max = GetConfig().max_captures;
-			if (NowNs() < s.next_ns || (max != 0 && s.captures >= max) ||
+			if (NowNs() < s.next_ns || (max != 0 && s.captures >= max) || !GateOpen() ||
 			    !EnsurePool(graphics)) {
 				return;
 			}
