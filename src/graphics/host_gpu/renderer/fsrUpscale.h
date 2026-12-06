@@ -17,7 +17,7 @@
 // copy) and motion vectors, and writes the pass's output target; the game's pass is not drawn. The
 // output stays the pass's (2432x1368); the final output pass scales it to the screen and composites
 // the HUD. Composes with frame generation (fsr.h), which interpolates the presented frames.
-//  - Jitter: the pass constants' current jitter (UV) in input pixels, times Config jitter_sign.
+//  - Jitter: the pass constants' current jitter (UV) in input pixels, times Config jitter_sign (1).
 //  - Motion vectors: UV, previous to current, jitter included, scaled by minus the input size, with
 //    FSR's jitter cancellation.
 //  - Camera: the game's per-view constants (ffxCamera.h). Exposure: FSR's auto exposure. Reactive and

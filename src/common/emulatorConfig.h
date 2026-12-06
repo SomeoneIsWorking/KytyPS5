@@ -35,7 +35,8 @@ struct FsrOptions {
 	bool  frame_generation       = false; // ASTROHYBRID_FSRFG=1, unless ASTROHYBRID_DLSSG=1
 	bool  frame_generation_debug = false; // ASTROHYBRID_FSRFG_DEBUG=1: FSR's debug view and checks
 	bool  depth_inverted         = false; // ASTROHYBRID_FSR_DEPTH_INVERTED, else ASTROHYBRID_DLSS_DEPTH_INVERTED
-	float jitter_sign            = 1.0f;  // ASTROHYBRID_DLSS_JITTER_SIGN
+	// FSR's jitter is the upscale pass's jitter times the render size; ASTROHYBRID_FSR_JITTER_SIGN=-1 flips it.
+	float jitter_sign            = 1.0f;
 };
 
 using Keymap = std::vector<std::string>;

@@ -645,7 +645,7 @@ Config::FsrOptions FsrFromEnvironment() {
 		inverted = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED");
 	}
 	fsr.depth_inverted = inverted != nullptr && std::strcmp(inverted, "0") != 0;
-	if (const char* sign = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN"); sign != nullptr) {
+	if (const char* sign = std::getenv("ASTROHYBRID_FSR_JITTER_SIGN"); sign != nullptr) {
 		fsr.jitter_sign = std::strtof(sign, nullptr) < 0 ? -1.0f : 1.0f;
 	}
 	return fsr;
