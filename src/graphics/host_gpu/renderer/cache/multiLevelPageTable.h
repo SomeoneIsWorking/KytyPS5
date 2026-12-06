@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -41,34 +42,57 @@ public:
 		size_t last_exclusive = 0;
 	};
 
-	MultiLevelPageTable(): m_first_level(kFirstLevelEntries) {}
+	MultiLevelPageTable(): m_first_level(std::make_unique<std::atomic<Bucket*>[]>(kFirstLevelEntries)) {}
 
 	[[nodiscard]] Entry* Find(size_t page) {
 		if (!IsValidPage(page)) {
 			return nullptr;
 		}
-		auto& bucket = m_first_level[FirstLevelIndex(page)];
-		return bucket == nullptr ? nullptr : &(*bucket)[SecondLevelIndex(page)];
+		auto* bucket = m_first_level[FirstLevelIndex(page)].load(std::memory_order_relaxed);
+		return bucket == nullptr ? nullptr : &bucket->entries[SecondLevelIndex(page)];
 	}
 
 	[[nodiscard]] const Entry* Find(size_t page) const {
 		if (!IsValidPage(page)) {
 			return nullptr;
 		}
-		const auto& bucket = m_first_level[FirstLevelIndex(page)];
-		return bucket == nullptr ? nullptr : &(*bucket)[SecondLevelIndex(page)];
+		const auto* bucket = m_first_level[FirstLevelIndex(page)].load(std::memory_order_relaxed);
+		return bucket == nullptr ? nullptr : &bucket->entries[SecondLevelIndex(page)];
 	}
 
 	[[nodiscard]] Entry& GetOrCreate(size_t page) {
 		if (!IsValidPage(page)) {
 			EXIT("MultiLevelPageTable page is outside the guest address space");
 		}
-		auto& bucket = m_first_level[FirstLevelIndex(page)];
+		auto& slot   = m_first_level[FirstLevelIndex(page)];
+		auto* bucket = slot.load(std::memory_order_relaxed);
 		if (bucket == nullptr) {
-			bucket = std::make_unique<Bucket>();
+			bucket = m_buckets.emplace_back(std::make_unique<Bucket>()).get();
+			slot.store(bucket, std::memory_order_release);
 			++m_allocated_buckets;
 		}
-		return (*bucket)[SecondLevelIndex(page)];
+		return bucket->entries[SecondLevelIndex(page)];
+	}
+
+	// Readers on other threads while one writer thread changes entries only through StoreShared
+	// (docs/DRAW-RESOLVE.md): the entry of a page, default when none. Word-sized entries only.
+	[[nodiscard]] Entry LoadShared(size_t page) const noexcept {
+		static_assert(std::is_trivially_copyable_v<Entry> && sizeof(Entry) <= 8);
+		if (!IsValidPage(page)) {
+			return {};
+		}
+		auto* bucket = m_first_level[FirstLevelIndex(page)].load(std::memory_order_acquire);
+		if (bucket == nullptr) {
+			return {};
+		}
+		return std::atomic_ref<Entry>(bucket->entries[SecondLevelIndex(page)])
+		    .load(std::memory_order_acquire);
+	}
+
+	// The writer's store of an entry LoadShared may read concurrently.
+	void StoreShared(size_t page, Entry entry) noexcept {
+		static_assert(std::is_trivially_copyable_v<Entry> && sizeof(Entry) <= 8);
+		std::atomic_ref<Entry>(GetOrCreate(page)).store(entry, std::memory_order_release);
 	}
 
 	[[nodiscard]] Entry& operator[](size_t page) { return GetOrCreate(page); }
@@ -91,7 +115,10 @@ public:
 	[[nodiscard]] size_t AllocatedBucketCount() const { return m_allocated_buckets; }
 
 private:
-	using Bucket = std::array<Entry, kBucketEntries>;
+	// Aligned so a word-sized entry is aligned for std::atomic_ref (LoadShared).
+	struct alignas(sizeof(Entry) <= 8 ? 8 : alignof(Entry)) Bucket {
+		std::array<Entry, kBucketEntries> entries {};
+	};
 
 	[[nodiscard]] static constexpr size_t FirstLevelIndex(size_t page) {
 		return page >> kSecondLevelBits;
@@ -100,8 +127,9 @@ private:
 		return page & (kBucketEntries - 1);
 	}
 
-	std::vector<std::unique_ptr<Bucket>> m_first_level;
-	size_t                               m_allocated_buckets = 0;
+	std::unique_ptr<std::atomic<Bucket*>[]> m_first_level;
+	std::vector<std::unique_ptr<Bucket>>    m_buckets;
+	size_t                                  m_allocated_buckets = 0;
 };
 
 // Inline owner storage for page-table entries. Texture pages normally have only a

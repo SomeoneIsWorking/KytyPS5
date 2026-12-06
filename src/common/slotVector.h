@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/abi.h"
+#include "common/readerEpochs.h"
 
 #include <atomic>
 #include <compare>
@@ -17,7 +18,8 @@
 
 namespace Common {
 
-struct SlotId {
+// 8-aligned so page tables can read and store ids atomically (MultiLevelPageTable::LoadShared).
+struct alignas(8) SlotId {
 	static constexpr uint32_t INVALID_INDEX = std::numeric_limits<uint32_t>::max();
 
 	constexpr SlotId() noexcept = default;
@@ -51,7 +53,7 @@ public:
 	[[nodiscard]] T& operator[](SlotId id) noexcept {
 		if (g_slot_vector_dense.load(std::memory_order_relaxed)) {
 			EXIT_IF(!dense_allocated(id));
-			return *dense_record(id.index).value;
+			return *dense_record(id.index).value.load(std::memory_order_relaxed);
 		}
 		EXIT_IF(!is_allocated(id));
 		return *m_values[id.index].value;
@@ -60,7 +62,7 @@ public:
 	[[nodiscard]] const T& operator[](SlotId id) const noexcept {
 		if (g_slot_vector_dense.load(std::memory_order_relaxed)) {
 			EXIT_IF(!dense_allocated(id));
-			return *dense_record(id.index).value;
+			return *dense_record(id.index).value.load(std::memory_order_relaxed);
 		}
 		EXIT_IF(!is_allocated(id));
 		return *m_values[id.index].value;
@@ -68,29 +70,69 @@ public:
 
 	[[nodiscard]] T* try_get(SlotId id) noexcept {
 		if (g_slot_vector_dense.load(std::memory_order_relaxed)) {
-			return dense_allocated(id) ? dense_record(id.index).value : nullptr;
+			return dense_allocated(id) ? dense_record(id.index).value.load(std::memory_order_relaxed) : nullptr;
 		}
 		return is_allocated(id) ? &*m_values[id.index].value : nullptr;
 	}
 
 	[[nodiscard]] const T* try_get(SlotId id) const noexcept {
 		if (g_slot_vector_dense.load(std::memory_order_relaxed)) {
-			return dense_allocated(id) ? dense_record(id.index).value : nullptr;
+			return dense_allocated(id) ? dense_record(id.index).value.load(std::memory_order_relaxed) : nullptr;
 		}
 		return is_allocated(id) ? &*m_values[id.index].value : nullptr;
 	}
+
+	// Readers on other threads (docs/DRAW-RESOLVE.md), inside a scope of the epochs attached with
+	// attach_readers: the value, or nullptr when the id is not live. A value erased while the
+	// reader is inside its scope stays valid until the scope ends.
+	[[nodiscard]] const T* try_get_shared(SlotId id) const noexcept {
+		if (id.index >= m_dense_published.load(std::memory_order_acquire)) {
+			return nullptr;
+		}
+		const auto& record = dense_record(id.index);
+		if (record.state.load(std::memory_order_acquire) != LiveState(id.generation)) {
+			return nullptr;
+		}
+		return record.value.load(std::memory_order_acquire);
+	}
+
+	// Erased values are kept until no reader of `epochs` can still hold them (reclaim). Writer
+	// thread, before any reader registers.
+	void attach_readers(ReaderEpochs* epochs) noexcept { m_epochs = epochs; }
+
+	// Destroys the erased values no reader can hold any more and frees their slots.
+	void reclaim() noexcept {
+		size_t kept = 0;
+		for (const auto& retired: m_retired) {
+			if (!m_epochs->Reclaimable(retired.stamp)) {
+				m_retired[kept++] = retired;
+				continue;
+			}
+			auto& slot = m_values[retired.index];
+			slot.value.reset();
+			slot.retired = false;
+			m_free_list.push_back(retired.index);
+		}
+		m_retired.resize(kept);
+	}
+
+	[[nodiscard]] size_t retired() const noexcept { return m_retired.size(); }
 
 	[[nodiscard]] bool is_allocated(SlotId id) const noexcept {
 		if (g_slot_vector_dense.load(std::memory_order_relaxed)) {
 			return dense_allocated(id);
 		}
 		return id && id.index < m_values.size() &&
-		       m_values[id.index].generation == id.generation && m_values[id.index].value.has_value();
+		       m_values[id.index].generation == id.generation && m_values[id.index].value.has_value() &&
+		       !m_values[id.index].retired;
 	}
 
 	template <typename... Args>
 	[[nodiscard]] SlotId insert(Args&&... args) {
 		uint32_t index = 0;
+		if (m_free_list.empty() && !m_retired.empty()) {
+			reclaim();
+		}
 		if (m_free_list.empty()) {
 			index = static_cast<uint32_t>(m_values.size());
 			// The record first: a throw below leaves it describing an unallocated slot.
@@ -103,8 +145,8 @@ public:
 			EXIT_IF(m_values[index].value.has_value());
 			m_values[index].value.emplace(std::forward<Args>(args)...);
 		}
-		auto& slot          = m_values[index];
-		dense_record(index) = {LiveState(slot.generation), &*slot.value};
+		auto& slot = m_values[index];
+		set_live(index, LiveState(slot.generation), &*slot.value);
 		++m_size;
 		return SlotId {index, slot.generation};
 	}
@@ -112,14 +154,19 @@ public:
 	void erase(SlotId id) noexcept {
 		EXIT_IF(!is_allocated(id));
 		auto& slot = m_values[id.index];
-		// Same order as the slot itself: while the value is destroyed, both lookups still find it.
-		slot.value.reset();
 		if (++slot.generation == 0) {
 			slot.generation = 1;
 		}
-		dense_record(id.index) = {DeadState(slot.generation), nullptr};
-		m_free_list.push_back(id.index);
+		// Unpublished first, so a reader that registers after this cannot find the value.
+		set_dead(id.index, DeadState(slot.generation));
 		--m_size;
+		if (m_epochs != nullptr && m_epochs->Readers()) {
+			slot.retired = true;
+			m_retired.push_back({id.index, m_epochs->Retire()});
+			return;
+		}
+		slot.value.reset();
+		m_free_list.push_back(id.index);
 	}
 
 	[[nodiscard]] size_t size() const noexcept { return m_size; }
@@ -128,7 +175,7 @@ public:
 	template <typename F>
 	void ForEach(F&& fn) {
 		for (uint32_t index = 0; index < m_values.size(); ++index) {
-			if (m_values[index].value) {
+			if (m_values[index].value && !m_values[index].retired) {
 				fn(SlotId {index, m_values[index].generation}, *m_values[index].value);
 			}
 		}
@@ -137,7 +184,7 @@ public:
 	template <typename F>
 	void ForEach(F&& fn) const {
 		for (uint32_t index = 0; index < m_values.size(); ++index) {
-			if (m_values[index].value) {
+			if (m_values[index].value && !m_values[index].retired) {
 				fn(SlotId {index, m_values[index].generation}, *m_values[index].value);
 			}
 		}
@@ -147,12 +194,28 @@ private:
 	struct Slot {
 		std::optional<T> value;
 		uint32_t         generation = 1;
+		bool             retired    = false; // erased, kept for readers (reclaim)
 	};
 	// Per slot: the generation with bit 32 set while a value lives there, and the value's address.
+	// Atomic for try_get_shared; the writer thread reads them relaxed.
 	struct DenseRecord {
-		uint64_t state = 0;
-		T*       value = nullptr;
+		std::atomic<uint64_t> state {0};
+		std::atomic<T*>       value {nullptr};
 	};
+	struct Retired {
+		uint32_t index = 0;
+		uint64_t stamp = 0;
+	};
+	void set_live(uint32_t index, uint64_t state, T* value) noexcept {
+		auto& record = dense_record(index);
+		record.value.store(value, std::memory_order_relaxed);
+		record.state.store(state, std::memory_order_release);
+	}
+	void set_dead(uint32_t index, uint64_t state) noexcept {
+		auto& record = dense_record(index);
+		record.state.store(state, std::memory_order_release);
+		record.value.store(nullptr, std::memory_order_relaxed);
+	}
 	[[nodiscard]] static constexpr uint64_t LiveState(uint32_t generation) noexcept {
 		return (uint64_t {1} << 32u) | generation;
 	}
@@ -170,7 +233,8 @@ private:
 	}
 	// An invalid id's index (INVALID_INDEX) is never below the size.
 	[[nodiscard]] bool dense_allocated(SlotId id) const noexcept {
-		return id.index < m_dense_size && dense_record(id.index).state == LiveState(id.generation);
+		return id.index < m_dense_size &&
+		       dense_record(id.index).state.load(std::memory_order_relaxed) == LiveState(id.generation);
 	}
 	void dense_push_dead(uint32_t index) {
 		EXIT_IF(index != m_dense_size);
@@ -182,13 +246,17 @@ private:
 		if (m_dense_chunks[chunk] == nullptr) {
 			m_dense_chunks[chunk] = std::make_unique<DenseRecord[]>(DenseChunkSize);
 		}
-		dense_record(index) = {DeadState(1), nullptr};
-		m_dense_size        = index + 1u;
+		set_dead(index, DeadState(1));
+		m_dense_size = index + 1u;
+		m_dense_published.store(m_dense_size, std::memory_order_release);
 	}
 
 	std::deque<Slot>                                 m_values;
 	std::unique_ptr<std::unique_ptr<DenseRecord[]>[]> m_dense_chunks;
 	uint32_t                                         m_dense_size = 0;
+	std::atomic<uint32_t>                            m_dense_published {0};
+	ReaderEpochs*                                    m_epochs = nullptr;
+	std::vector<Retired>                             m_retired;
 	std::vector<uint32_t>                            m_free_list;
 	size_t                                           m_size = 0;
 };

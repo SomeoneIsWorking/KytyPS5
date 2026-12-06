@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -1161,10 +1162,6 @@ void BufferCache::Register(BufferId id) {
 
 void BufferCache::Unregister(BufferId id) {
 	m_unregister_epoch++;
-	if (DrawPrep::ResolveCensus::Enabled()) [[unlikely]] {
-		const auto& buffer = m_slot_buffers[id];
-		DrawPrep::ResolveCensus::NoteStructure(buffer.CpuAddress(), buffer.Size());
-	}
 	ChangeRegister<false>(id);
 }
 
@@ -1194,12 +1191,12 @@ void BufferCache::ChangeRegister(BufferId id) {
 	auto& buffer = m_slot_buffers[id];
 	PageTable::PageRange pages {};
 	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
+	// Logged before the page table changes (DrawPrep resolutions check the structure log).
+	Coherence::g_structure_log.Append(Coherence::MakeRange(buffer.CpuAddress(), buffer.Size()),
+	                                  insert ? Coherence::Source::BufferRegister
+	                                         : Coherence::Source::BufferUnregister);
 	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
-		if constexpr (insert) {
-			m_page_table[page] = id;
-		} else {
-			m_page_table[page] = {};
-		}
+		m_page_table.StoreShared(page, insert ? id : BufferId {});
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
 	if constexpr (insert) {
@@ -3102,7 +3099,6 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
 	DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::CreateBuffer);
-	DrawPrep::ResolveCensus::NoteStructure(vaddr, size);
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
 	const auto id = m_slot_buffers.insert(
@@ -3715,14 +3711,30 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
 	}
-	if (!is_written && !is_texel_buffer && m_binding_memo != nullptr && size < BindingMemoMaxSize &&
-	    GuestGpu::IsGpuThread()) {
-		return ObtainReadBinding(vaddr, size, id);
+	const auto obtained = [&] {
+		if (!is_written && !is_texel_buffer && m_binding_memo != nullptr &&
+		    size < BindingMemoMaxSize && GuestGpu::IsGpuThread()) {
+			return ObtainReadBinding(vaddr, size, id);
+		}
+		if (is_written && !is_texel_buffer && m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
+			return ObtainWrittenEpoch(vaddr, size, {}, false, id);
+		}
+		return ObtainBufferNow(vaddr, size, is_written, is_texel_buffer, id, nullptr);
+	}();
+	if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
+		FoldResolved(vaddr, size, obtained);
 	}
-	if (is_written && !is_texel_buffer && m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
-		return ObtainWrittenEpoch(vaddr, size, {}, false, id);
-	}
-	return ObtainBufferNow(vaddr, size, is_written, is_texel_buffer, id, nullptr);
+	return obtained;
+}
+
+void BufferCache::FoldResolved(uint64_t vaddr, uint64_t size,
+                               const std::pair<Buffer*, uint64_t>& obtained) const {
+	// A copy into a utility ring holds the range itself, at a ring offset of no guest meaning.
+	const Buffer* buffer  = obtained.first;
+	const bool    utility = buffer == &m_staging_buffer || buffer == &m_stream_buffer ||
+	                     buffer == &m_download_buffer || buffer == &m_device_buffer;
+	DrawPrep::ResolveDigest::FoldBuffer(vaddr, size,
+	                                    utility ? vaddr : buffer->CpuAddress() + obtained.second);
 }
 
 namespace {
@@ -4638,10 +4650,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, ui
 			     range.address, range.size, vaddr, size);
 		}
 	}
-	if (m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
-		return ObtainWrittenEpoch(vaddr, size, written, true, id);
+	const auto obtained = m_written_epoch != nullptr && GuestGpu::IsGpuThread()
+	                          ? ObtainWrittenEpoch(vaddr, size, written, true, id)
+	                          : ObtainWrittenBufferNow(vaddr, size, written, id, nullptr);
+	if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
+		FoldResolved(vaddr, size, obtained);
 	}
-	return ObtainWrittenBufferNow(vaddr, size, written, id, nullptr);
+	return obtained;
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr, uint64_t size,

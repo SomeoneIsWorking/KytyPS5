@@ -6,6 +6,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/shader.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 #include "kernel/memory.h"
 #include "libs/agc.h"
 
@@ -32,7 +33,17 @@ namespace Memory = LibKernel::Memory;
 
 constexpr int GuestMapFixed = 0x10;
 // A capture feed with no completion and no wait its next delta answers for this long is stuck.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define KYTY_CP_REPLAY_SANITIZED 1
+#endif
+#endif
+#if defined(KYTY_CP_REPLAY_SANITIZED)
+// ThreadSanitizer runs the GPU thread many times slower; a pipeline build alone can take 10 s.
+constexpr uint64_t StallNs = 600'000'000'000;
+#else
 constexpr uint64_t StallNs = 10'000'000'000;
+#endif
 // events.zst frames decoded ahead of the feed, and the threads decoding them.
 constexpr uint32_t FramesAhead   = 16;
 // How many later intervals' command-processor writes a delta's data must not overwrite.
@@ -198,6 +209,7 @@ public:
 		m_result.digest     = digest.sum;
 		m_result.digest_ops = digest.ops;
 		DrawPrep::ResolveCensus::Report();
+		DrawPrep::ResolveDigest::Report();
 		if (meter != nullptr) {
 			const char* const names[1] = {"replay"};
 			m_result.instructions      = meter->CountsInstructions();

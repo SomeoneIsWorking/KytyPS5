@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 
@@ -3121,7 +3122,7 @@ bool RenderExecutor::DrawRunAcquireCandidate(const CommandBuffer&               
 		    std::min<size_t>(run.attachments_begin, run.images.size()));
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
-				const auto* image = cache.m_slot_images.try_get(binding.image_id);
+				const auto* image = cache.TryGetImage(binding.image_id);
 				if (image == nullptr) {
 					return false;
 				}
@@ -3882,6 +3883,39 @@ static void AuditGraphicsPushBudget(CpGaps::DrawPassSample& sample,
 	                              static_cast<int64_t>(proposed_bytes);
 }
 
+// KYTY_DRAW_RESOLVE_DIGEST: the draw's bound textures and per-stage data.
+static void FoldResolvedBindings(TextureCache& cache, std::span<PreparedBindings* const> stages) {
+	using DrawPrep::ResolveDigest::Kind;
+	for (const auto* stage: stages) {
+		for (const auto& binding: stage->images) {
+			const auto* image = cache.TryGetImage(binding.image_id);
+			const auto& view  = binding.desc.view_info;
+			const std::array<uint64_t, 10> fields {
+			    image != nullptr ? image->info.data.address : 0,
+			    image != nullptr ? image->info.data.size : 0,
+			    image != nullptr ? static_cast<uint64_t>(image->info.pixel_format) : 0,
+			    static_cast<uint64_t>(view.format),
+			    static_cast<uint64_t>(view.type),
+			    (uint64_t {view.base_level} << 32u) | view.level_count,
+			    (uint64_t {view.base_layer} << 32u) | view.layer_count,
+			    view.min_lod,
+			    (static_cast<uint64_t>(view.mapping.r) << 48u) | (static_cast<uint64_t>(view.mapping.g) << 32u) |
+			        (static_cast<uint64_t>(view.mapping.b) << 16u) | static_cast<uint64_t>(view.mapping.a),
+			    static_cast<uint64_t>(static_cast<uint32_t>(view.usage)),
+			};
+			DrawPrep::ResolveDigest::FoldImage(fields);
+		}
+		// The packed buffer-offset adjustments that follow depend on ring positions for stream
+		// copies; the buffer lookups carry what they resolve to.
+		const auto user_dwords = std::min<size_t>(stage->runtime->program->bindings.memory_offset_dword,
+		                                          stage->shader_data.size());
+		DrawPrep::ResolveDigest::FoldBytes(Kind::ShaderData, stage->shader_data.data(),
+		                                   user_dwords * sizeof(uint32_t));
+		const auto& srt = stage->runtime->resources->flattened_srt;
+		DrawPrep::ResolveDigest::FoldBytes(Kind::FlattenedSrt, srt.data(), srt.size() * sizeof(uint32_t));
+	}
+}
+
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -4186,6 +4220,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		DrawRunRecallFallback();
 	}
 	CommitStats::StepMark(CommitStats::Step::LateCheck);
+	if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
+		FoldResolvedBindings(m_context.GetTextureCache(), stages);
+	}
 
 	// ASTROHYBRID_DLSS (dlss.h), ASTROHYBRID_FSR (fsrUpscale.h) and ASTROHYBRID_XESS (xess.h): depth
 	// attachments by colour target, and the game's temporal upscale replaced by DLSS, FSR or XeSS
