@@ -42,6 +42,8 @@
 //   KYTY_GPU_OP_PROFILE_MAX=<n>        stop after n captures (default 0 = unlimited)
 //   KYTY_GPU_OP_PROFILE_QUERIES=<n>    timestamp query capacity per capture (default 262144)
 //   KYTY_GPU_OP_PROFILE_DIR=<dir>      output directory when the hang trace is off
+//   KYTY_GPU_OP_PROFILE_GATE=<file>    captures start only while this file exists, so a
+//                                      measurement window can open and close them
 //   KYTY_GPU_OP_PROFILE_STAMPS=ops|passes|alternate
 //                                      ops (default): a stamp after every op (serializes the
 //                                      GPU: a Sky Garden frame inflates about 5x). passes: stamps
