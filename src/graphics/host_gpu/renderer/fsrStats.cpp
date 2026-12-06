@@ -18,7 +18,7 @@ namespace Libs::Graphics::Fsr {
 namespace {
 
 inline constexpr std::array<const char*, static_cast<size_t>(Skip::Count)> SKIP_NAMES {
-    "no-inputs", "format", "no-context", "prepare", "dispatch"};
+    "no-inputs", "no-camera", "format", "no-context", "prepare", "dispatch"};
 inline constexpr int64_t SUMMARY_NS      = 10'000'000'000;
 inline constexpr double  DEGREES_PER_RAD = 57.29577951308232;
 

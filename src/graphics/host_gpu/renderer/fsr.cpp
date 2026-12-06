@@ -235,16 +235,30 @@ bool TagFrame(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, const Fram
 	return FrameInputs::Tag(cmd, CurrentFrame(), depth, motion, jitter_uv, width, height);
 }
 
+namespace {
+
+// Why a frame with these inputs and this format cannot be generated (Skip::Count: it can).
+Skip InputSkip(const std::optional<FrameInput>& input, VkFormat format) {
+	if (!input.has_value()) {
+		return Skip::NoInputs;
+	}
+	if (!input->camera.game) {
+		// FSR needs the frame's camera; the title and logo have none (450 ms per generate there).
+		return Skip::NoCamera;
+	}
+	if (ffxApiGetSurfaceFormatVK(format) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
+		return Skip::Format;
+	}
+	return Skip::Count;
+}
+
+} // namespace
+
 bool CanGenerate(uint64_t frame, VkFormat format) {
 	if (!FrameGenActive()) {
 		return false;
 	}
-	Skip skip = Skip::Count;
-	if (!FrameInputs::Find(frame).has_value()) {
-		skip = Skip::NoInputs;
-	} else if (ffxApiGetSurfaceFormatVK(format) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
-		skip = Skip::Format;
-	}
+	const Skip skip = InputSkip(FrameInputs::Find(frame), format);
 	if (skip == Skip::Count) {
 		return true;
 	}
@@ -267,12 +281,8 @@ bool Generate(VkCommandBuffer cmd, uint64_t frame, const PresentImage& real, VkI
 		return false;
 	}
 	const auto input = FrameInputs::Find(frame);
-	Skip       skip  = Skip::Count;
-	if (!input.has_value()) {
-		skip = Skip::NoInputs;
-	} else if (ffxApiGetSurfaceFormatVK(real.format) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
-		skip = Skip::Format;
-	} else if (!G::Ensure(real, input->width, input->height)) {
+	Skip       skip  = InputSkip(input, real.format);
+	if (skip == Skip::Count && !G::Ensure(real, input->width, input->height)) {
 		skip = Skip::NoContext;
 	}
 	if (skip == Skip::Count) {
