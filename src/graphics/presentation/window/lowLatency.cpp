@@ -1,5 +1,6 @@
 #include "graphics/presentation/window/lowLatency.h"
 
+#include "graphics/host_gpu/renderer/ffxCamera.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -350,6 +351,7 @@ void EndCpuFlip(uint64_t frame) {
 }
 
 uint64_t OnGpuFlipReserved() {
+	Ffx::Camera::NewFrame();
 	if (!Counting()) {
 		return 0;
 	}

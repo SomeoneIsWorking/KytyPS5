@@ -3,7 +3,8 @@
 
 // The game camera FSR is told about, from the game's per-view constants (frameGen.cpp finds them:
 // the projection, then the view matrix, row-major with row vectors). One camera per rendered frame:
-// after a frame's inputs take it, the next frame's first view is wanted.
+// the frame's first view, wanted again at each reserved guest flip (the game draws views of the same
+// frame after its temporal upscale pass).
 namespace Libs::Graphics::Ffx {
 
 struct CameraView {
@@ -19,7 +20,9 @@ public:
 	// Render thread, per draw with view constants: whether to pass them to Set.
 	[[nodiscard]] static bool Wanted();
 	static void               Set(const float* constants);
-	// The last camera set (defaults before any); the next frame's is wanted from now.
+	// A guest flip was reserved: the next view set is the next frame's.
+	static void NewFrame();
+	// The frame's camera (defaults before any).
 	[[nodiscard]] static CameraView Take();
 };
 

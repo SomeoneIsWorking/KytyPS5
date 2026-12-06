@@ -45,6 +45,10 @@ void Camera::Set(const float* constants) {
 	CameraRecord::wanted.store(false, std::memory_order_release);
 }
 
+void Camera::NewFrame() {
+	CameraRecord::wanted.store(true, std::memory_order_release);
+}
+
 CameraView Camera::Take() {
 	CameraView camera;
 	std::scoped_lock lock(CameraRecord::mutex);
@@ -72,7 +76,6 @@ CameraView Camera::Take() {
 		camera.jitter_ndc[0] = p[8];
 		camera.jitter_ndc[1] = p[9];
 	}
-	CameraRecord::wanted.store(true, std::memory_order_release);
 	return camera;
 }
 
