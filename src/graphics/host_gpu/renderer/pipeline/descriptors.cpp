@@ -2251,6 +2251,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	CommitStats::StepMark(CommitStats::Step::RbHead);
 	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
 	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
+	// The uniform-view indices are sorted (BindingLayout): walked once beside the bindings.
+	const std::span<const uint32_t> uniform_indices =
+	    uniform_binding != nullptr ? std::span<const uint32_t>(uniform_binding->resources)
+	                               : std::span<const uint32_t>();
+	size_t next_uniform = 0;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		uint32_t buffer_offset = 0;
 		const std::vector<GuestRange>* written = nullptr;
@@ -2264,8 +2269,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				                           BufferLookupStats::Now() - ranges_start);
 			}
 		}
-		const bool uniform_view = uniform_binding != nullptr &&
-		                          std::ranges::binary_search(uniform_binding->resources, i);
+		const bool uniform_view =
+		    next_uniform < uniform_indices.size() && uniform_indices[next_uniform] == i;
+		next_uniform += uniform_view ? 1u : 0u;
 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
 		                                               program.info.buffers[i], program.stage, i,
 		                                               buffer_offset, written, uniform_view));
