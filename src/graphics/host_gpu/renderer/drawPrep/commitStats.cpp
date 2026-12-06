@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 
+#include "common/threadInstructionCounter.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -34,7 +36,12 @@ bool ReadIndirectOnly() {
 }
 bool ReadSteps() {
 	const auto* value = std::getenv("KYTY_CP_COMMIT_STATS");
-	return value != nullptr && std::strcmp(value, "steps") == 0;
+	return value != nullptr &&
+	       (std::strcmp(value, "steps") == 0 || std::strcmp(value, "steps-instr") == 0);
+}
+bool ReadStepInstructions() {
+	const auto* value = std::getenv("KYTY_CP_COMMIT_STATS");
+	return value != nullptr && std::strcmp(value, "steps-instr") == 0;
 }
 } // namespace Detail
 
@@ -198,6 +205,9 @@ struct State {
 	std::array<uint64_t, StepCount> steps {};
 	std::array<uint64_t, StepCount> gap_steps {};
 	std::array<uint64_t, StepCount> pending_gap_steps {};
+	// KYTY_CP_COMMIT_STATS=steps-instr: the steps' clock, opened by the GPU thread's first step.
+	bool                                              step_instructions = Detail::ReadStepInstructions();
+	std::unique_ptr<Common::ThreadInstructionCounter> step_counter;
 	// Interval.
 	uint64_t interval_ns  = 0;
 	uint64_t interval_tsc = 0;
@@ -245,18 +255,21 @@ const char* const kStepNames[StepCount] = {
     "indexcommit",  "dynamicstate",  "begin",        "bindpipeline",  "drawcmd",       "occlusion",
     "runrecord",    "resetbindings", "committail",   "calib"};
 
+// Steps in microseconds per draw, or with steps-instr in instructions per draw.
 void PrintSteps(State& s, double seconds, double ns_per_tick) {
 	const double frames = static_cast<double>(std::max<uint64_t>(1, s.frames));
 	std::string  line;
 	char         text[256];
-	std::snprintf(text, sizeof(text), "Steps %.0fs: frames %" PRIu64, seconds, s.frames);
+	std::snprintf(text, sizeof(text), "%s %.0fs: frames %" PRIu64,
+	              s.step_instructions ? "StepsInstr" : "Steps", seconds, s.frames);
 	line += text;
 	for (uint32_t r = 0; r < ReasonCount; r++) {
 		const auto& a = s.reasons[r];
 		if (a.draws == 0) {
 			continue;
 		}
-		const double scale  = ns_per_tick * 1e-3 / static_cast<double>(a.draws);
+		const double unit   = s.step_instructions ? 1.0 : ns_per_tick * 1e-3;
+		const double scale  = unit / static_cast<double>(a.draws);
 		uint64_t     commit = 0;
 		uint64_t     gap    = 0;
 		for (size_t p = 0; p < StepCount; p++) {
@@ -387,13 +400,14 @@ void EndRun(State& s) {
 	s.run_length = 0;
 }
 
-void Print(State& s, uint64_t now_ns, uint64_t now_tsc) {
+// The lines of the interval so far: every 10 s, or at once with `now`.
+void Print(State& s, uint64_t now_ns, uint64_t now_tsc, bool now = false) {
 	if (s.interval_ns == 0) {
 		s.interval_ns  = now_ns;
 		s.interval_tsc = now_tsc;
 		return;
 	}
-	if (now_ns - s.interval_ns < 10'000'000'000ull) {
+	if (!now && now_ns - s.interval_ns < 10'000'000'000ull) {
 		return;
 	}
 	const double ns_per_tick = static_cast<double>(now_ns - s.interval_ns) /
@@ -523,6 +537,20 @@ void Print(State& s, uint64_t now_ns, uint64_t now_tsc) {
 	s.interval_tsc = now_tsc;
 }
 
+// The steps' clock: the TSC, or with steps-instr the thread's instructions.
+uint64_t StepClock(State& s) {
+	if (!s.step_instructions) {
+		return Tsc();
+	}
+	if (s.step_counter == nullptr) {
+		s.step_counter = std::make_unique<Common::ThreadInstructionCounter>();
+		if (!s.step_counter->Valid()) {
+			std::fprintf(stderr, "KYTY_CP_COMMIT_STATS=steps-instr: no instruction counter\n");
+		}
+	}
+	return s.step_counter->Read();
+}
+
 } // namespace
 
 void BeginDraw() {
@@ -544,13 +572,14 @@ void BeginDraw() {
 	s.sub          = {};
 	s.items        = {};
 	if (StepsEnabled()) {
+		const auto step_now = StepClock(s);
 		if (s.step_last != 0) {
-			s.pending_gap_steps[static_cast<size_t>(Step::GapCommitIn)] += now - s.step_last;
+			s.pending_gap_steps[static_cast<size_t>(Step::GapCommitIn)] += step_now - s.step_last;
 		}
 		s.gap_steps         = s.pending_gap_steps;
 		s.pending_gap_steps = {};
 		s.steps             = {};
-		s.step_last         = now;
+		s.step_last         = step_now;
 	}
 	s.gap_delta_valid = false;
 	if (s.gap_snapshot_valid && s.previous_end != 0) {
@@ -587,8 +616,10 @@ void Skip() {
 	}
 	auto& s = GetState();
 	if (s.active) {
-		s.last      = Tsc();
-		s.step_last = s.last;
+		s.last = Tsc();
+		if (StepsEnabled()) {
+			s.step_last = StepClock(s);
+		}
 	}
 }
 
@@ -615,7 +646,7 @@ void EndDraw() {
 	const auto now = Tsc();
 	s.cycles[static_cast<size_t>(Phase::Post)] += now - s.last;
 	if (StepsEnabled()) {
-		s.steps[static_cast<size_t>(Step::CommitTail)] += now - s.step_last;
+		s.steps[static_cast<size_t>(Step::CommitTail)] += StepClock(s) - s.step_last;
 	}
 	s.active         = false;
 	s.previous_end   = now;
@@ -758,12 +789,14 @@ void EndDraw() {
 	Print(s, NowNs(), now);
 	// The next gap starts after this diagnostic's own work (the classification and sets above).
 	s.previous_end = Tsc();
-	s.step_last    = s.previous_end;
+	if (StepsEnabled()) {
+		s.step_last = StepClock(s);
+	}
 }
 
 void Detail::StepAt(Step step) {
 	auto&      s   = GetState();
-	const auto now = Tsc();
+	const auto now = StepClock(s);
 	if (s.step_last != 0) {
 		const auto index = static_cast<size_t>(step);
 		if (s.active && step >= Step::BindRegs) {
@@ -794,6 +827,14 @@ void AddItems(Item item, uint64_t count) {
 
 uint64_t Now() {
 	return Enabled() ? Tsc() : 0;
+}
+
+void Report() {
+	if (!Enabled()) {
+		return;
+	}
+	Print(GetState(), NowNs(), Tsc(), true);
+	std::fflush(stdout);
 }
 
 void NoteHead(uint64_t self_cycles, uint64_t wait_cycles) {
