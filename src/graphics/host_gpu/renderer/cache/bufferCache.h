@@ -553,6 +553,8 @@ private:
 	                                                                 BufferId id);
 	// KYTY_CP_COMMIT_STATS=steps: the last ObtainReadBindingMemo call was a memo hit.
 	bool m_last_read_hit = false;
+	// KYTY_DRAW_RESOLVE_DIGEST: a lookup's result (ResolveDigest::FoldBuffer).
+	void FoldResolved(uint64_t vaddr, uint64_t size, const std::pair<Buffer*, uint64_t>& obtained) const;
 	// The binding without the memo; *obtained receives the cache buffer's id (unchanged for a
 	// stream copy).
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNow(uint64_t vaddr, uint64_t size,

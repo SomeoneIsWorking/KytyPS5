@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 
@@ -330,6 +331,7 @@ void Prepare(PipelineCache& pipeline_cache, const RegisterSnapshot& registers, b
 	Profiler::ScopedFrameWait wait(Profiler::FrameWait::DrawPrepPrepare);
 	// Loaded before any read: every coherence transition after this point is newer.
 	prepared.coherence_generation  = Coherence::Generation();
+	prepared.structure_generation  = Coherence::g_structure_log.Generation();
 	prepared.shader_map_generation = ShaderMapGeneration();
 
 	const auto& ctx    = registers.context;
@@ -503,6 +505,7 @@ void PrepareDispatch(PipelineCache& pipeline_cache, const RegisterSnapshot& regi
 	Profiler::ScopedFrameWait wait(Profiler::FrameWait::DrawPrepPrepare);
 	// Loaded before any read: every coherence transition after this point is newer.
 	prepared.coherence_generation  = Coherence::Generation();
+	prepared.structure_generation  = Coherence::g_structure_log.Generation();
 	prepared.shader_map_generation = ShaderMapGeneration();
 	const auto& cs = registers.shaders.GetCs();
 	MakeComputeInputInfo(cs, args, prepared.compute_info);
@@ -1720,7 +1723,8 @@ void Engine::ExecuteIndirect(uint64_t position, const std::function<void()>& dra
 		const CpGaps::DrawCommitScope gap;
 		const ResolveCensus::DrawScope census(
 		    slot.prepared.ok ? slot.prepared.coherence_generation : 0,
-		    m_renderer.GetBufferCache().Tracker());
+		    slot.prepared.structure_generation, m_renderer.GetBufferCache().Tracker());
+		const ResolveDigest::DrawScope digest;
 		CommitStats::BeginDraw();
 		draw();
 		CommitStats::EndDraw();
@@ -1846,7 +1850,8 @@ void Engine::Commit(Slot& slot) {
 	const CpGaps::DrawCommitScope gap;
 	const ResolveCensus::DrawScope census(
 	    slot.prepared.ok ? slot.prepared.coherence_generation : 0,
-	    m_renderer.GetBufferCache().Tracker());
+	    slot.prepared.structure_generation, m_renderer.GetBufferCache().Tracker());
+	const ResolveDigest::DrawScope digest;
 	if (!CommitStats::IndirectOnly()) {
 		CommitStats::BeginDraw();
 	}

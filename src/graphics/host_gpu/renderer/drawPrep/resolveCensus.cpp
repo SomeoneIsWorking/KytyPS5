@@ -20,13 +20,13 @@ constexpr auto     SourceCount   = static_cast<size_t>(Coherence::Source::Count)
 constexpr auto     SerialCount   = static_cast<size_t>(Serial::Count);
 constexpr auto     ActionCount   = static_cast<size_t>(Action::Count);
 constexpr uint64_t ScanLimit     = 4096;
-constexpr size_t   StructureRing = 4096;
 constexpr uint64_t IntervalNs    = 10'000'000'000ull;
 
 constexpr std::array<const char*, SourceCount> SourceNames {
     "universe",  "bufdirty+",  "bufdirty-",  "pubbegin",  "pubend",   "revisions", "imgreg",
     "imgunreg",  "imggpu",     "imgclear",   "trkgpu+",   "trkgpu-",  "trkdown",   "trkreadback",
-    "map",       "unmap",      "occlusion",  "lodstats",  "cpwrite",  "test",
+    "map",       "unmap",      "occlusion",  "lodstats",  "cpwrite",  "test",      "bufreg",
+    "bufunreg",
 };
 constexpr std::array<const char*, SerialCount> SerialNames {
     "noplan", "createbuf", "newimage", "newview", "written", "bda", "rejoin", "indirect", "mesh",
@@ -58,11 +58,6 @@ struct Totals {
 	std::array<uint64_t, SourceCount> entry_sources {};
 };
 
-struct StructureEvent {
-	uint64_t        generation = 0;
-	Coherence::Range range;
-};
-
 } // namespace
 
 class Census {
@@ -72,10 +67,12 @@ public:
 		Gate::s_on        = value != nullptr && std::strcmp(value, "1") == 0;
 	}
 
-	void Begin(uint64_t prep_generation, uint64_t fault_generation) {
+	void Begin(uint64_t prep_generation, uint64_t prep_structure, uint64_t fault_generation) {
 		m_open             = true;
 		m_prep_generation  = prep_generation;
 		m_start_generation = Coherence::Generation();
+		m_prep_structure   = prep_structure;
+		m_start_structure  = Coherence::g_structure_log.Generation();
 		m_fault_since      = prep_generation != 0 && fault_generation >= prep_generation;
 		m_serial           = 0;
 		m_buffer_ranges.clear();
@@ -113,14 +110,10 @@ public:
 				image_hit[s]  = image_hit[s] || Coherence::Log::IntersectsAny(range, m_image_ranges);
 			}
 		}
-		bool structure = false;
-		for (const auto& event: m_structure) {
-			if (event.generation > m_prep_generation && event.generation <= m_start_generation &&
-			    Coherence::Log::IntersectsAny(event.range, m_buffer_ranges)) {
-				structure = true;
-				break;
-			}
-		}
+		const bool structure =
+		    m_prep_generation != 0 &&
+		    Coherence::g_structure_log.Check(m_prep_structure, m_start_structure, m_buffer_ranges).result !=
+		        Coherence::CheckResult::Clean;
 		bool buffer_conflict = false;
 		bool image_conflict  = false;
 		bool other_conflict  = false; // any conflict but image GPU ownership
@@ -165,11 +158,6 @@ public:
 	}
 	void SerialReason(Serial reason) { m_serial |= Bit(reason); }
 	void Act(Action action) { m_totals.actions[static_cast<size_t>(action)]++; }
-
-	void Structure(uint64_t address, uint64_t size) {
-		m_structure[m_structure_next++ % StructureRing] = {Coherence::Generation(),
-		                                                   Coherence::MakeRange(address, size)};
-	}
 
 	void PrintSummary() {
 		const auto now = PaceLog::NowNs();
@@ -258,8 +246,8 @@ private:
 	uint64_t                      m_start_generation = 0;
 	std::vector<Coherence::Range> m_buffer_ranges;
 	std::vector<Coherence::Range> m_image_ranges;
-	std::array<StructureEvent, StructureRing> m_structure {};
-	uint64_t                      m_structure_next = 0;
+	uint64_t                      m_prep_structure   = 0;
+	uint64_t                      m_start_structure  = 0;
 	Totals                        m_totals;
 	Totals                        m_last;
 	uint64_t                      m_last_ns = 0;
@@ -271,8 +259,8 @@ Census g_census;
 
 namespace Detail {
 
-void Begin(uint64_t prep_generation, const MemoryTracker& tracker) {
-	g_census.Begin(prep_generation, tracker.CpuMutationGeneration());
+void Begin(uint64_t prep_generation, uint64_t prep_structure, const MemoryTracker& tracker) {
+	g_census.Begin(prep_generation, prep_structure, tracker.CpuMutationGeneration());
 }
 void End() {
 	g_census.End();
@@ -296,9 +284,6 @@ void Act(Action action) {
 	if (g_census.Open()) {
 		g_census.Act(action);
 	}
-}
-void Structure(uint64_t address, uint64_t size) {
-	g_census.Structure(address, size);
 }
 void PrintSummary() {
 	g_census.PrintSummary();

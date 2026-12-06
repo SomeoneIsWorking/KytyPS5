@@ -11,8 +11,8 @@
 //    accepted preparation);
 //  - invalidated: a coherence-log entry logged between the preparation's generation and the start
 //    of the commit meets a guest range the commit read (buffer lookups, bound textures), by
-//    source; a buffer created or retired over such a range since then; a CPU write fault since
-//    then (conservative: by generation, not range);
+//    source; a structure-log entry (buffer registered or unregistered) meets a buffer range read;
+//    a CPU write fault since then (conservative: by generation, not range);
 //  - adoptable: neither.
 // GPU thread only. One line every 10 s ("DrawResolve 10s: ...") and Report() at idle (the replay).
 namespace Libs::Graphics {
@@ -51,13 +51,12 @@ private:
 };
 
 namespace Detail {
-void Begin(uint64_t prep_generation, const MemoryTracker& tracker);
+void Begin(uint64_t prep_generation, uint64_t prep_structure, const MemoryTracker& tracker);
 void End();
 void BufferRead(uint64_t address, uint64_t size);
 void ImageRead(uint64_t address, uint64_t size);
 void SerialReason(Serial reason);
 void Act(Action action);
-void Structure(uint64_t address, uint64_t size);
 void PrintSummary();
 void Report();
 } // namespace Detail
@@ -66,13 +65,14 @@ void Report();
 	return Gate::On();
 }
 
-// One committed draw. `prep_generation`: the preparation's coherence generation (0: none).
+// One committed draw. `prep_generation`, `prep_structure`: the preparation's coherence and
+// structure-log generations (prep_generation 0: no preparation).
 class DrawScope {
 public:
-	DrawScope(uint64_t prep_generation, const MemoryTracker& tracker) {
+	DrawScope(uint64_t prep_generation, uint64_t prep_structure, const MemoryTracker& tracker) {
 		if (Gate::On()) [[unlikely]] {
 			m_active = true;
-			Detail::Begin(prep_generation, tracker);
+			Detail::Begin(prep_generation, prep_structure, tracker);
 		}
 	}
 	~DrawScope() {
@@ -105,12 +105,6 @@ inline void NoteSerial(Serial reason) {
 inline void NoteAction(Action action) {
 	if (Gate::On()) [[unlikely]] {
 		Detail::Act(action);
-	}
-}
-// A buffer created or retired (outside draws too).
-inline void NoteStructure(uint64_t address, uint64_t size) {
-	if (Gate::On()) [[unlikely]] {
-		Detail::Structure(address, size);
 	}
 }
 // Every 10 s, from the commit path.

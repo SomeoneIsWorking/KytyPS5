@@ -1,6 +1,7 @@
 # Draw resolution on the DrawPrep workers
 
-Status: stage 0 (census) built; the resolution itself is not. Read `CP-PARALLEL-COMMIT.md`
+Status: stages 0 (census) and 1 (concurrent-read groundwork, resolution digest) built; the
+resolution itself is not. Read `CP-PARALLEL-COMMIT.md`
 first. This extends its last design, "speculative decisions on the DrawPrep workers, certified at
 commit", from programs and binding plans to a draw's binding resolution.
 
@@ -59,7 +60,8 @@ and `ExecuteIndirect`):
   of the commit.
   - A coherence-log entry in that interval meets a range the commit read: buffer lookups
     (`ObtainBuffer`, `FindBuffer`) or bound textures (`RebindImages`). Reported per source.
-  - A buffer was created or retired over such a range.
+  - A buffer was registered or unregistered over a buffer range read
+    (`Coherence::g_structure_log`, between the preparation's `structure_generation` and the commit).
   - A CPU write fault happened since the preparation (`MemoryTracker::CpuMutationGeneration`;
     by generation, not range, so it over-counts).
   - The interval was longer than 4096 entries (overflow) or unreadable (unknown).
@@ -69,3 +71,46 @@ and `ExecuteIndirect`):
 
 Output: `DrawResolve 10s: ...` every 10 s from the commit path, and `DrawResolve total: ...` at
 idle in the CP replay (`kyty_cp_replay`).
+
+## Concurrent reads (stage 1)
+
+Every structure below has one writer, the GPU thread. Worker reads go through the shared accessors
+only, inside a `Common::ReaderEpochs::Scope`.
+
+- `Common::ReaderEpochs` (common/readerEpochs.h): epoch-based reclamation. A reader registers once
+  per thread and brackets each resolution with a scope. The writer removes a value from every
+  place a reader can find it, stamps it with `Retire()`, and destroys it once `Reclaimable(stamp)`.
+- `Common::SlotVector` (common/slotVector.h): dense records are atomic. `try_get_shared` reads
+  them. With epochs attached (`attach_readers`) and a reader registered, `erase` unpublishes the
+  value at once (new generation, dead record) and keeps it until `reclaim`. Without readers it
+  destroys the value at once, as before. `insert` reclaims before taking a new slot, and
+  `ForEach` skips retired values.
+- `MultiLevelPageTable` (r/cache/multiLevelPageTable.h): bucket pointers are published with
+  release. `LoadShared`/`StoreShared` read and write word-sized entries atomically (`SlotId` is
+  8-aligned for this). `BufferCache::ChangeRegister` writes the buffer page table only through
+  `StoreShared`.
+- `Coherence::g_structure_log` (coherenceLog.h): a second instance of the coherence `Log`, with
+  `BufferRegister`/`BufferUnregister` entries appended by `ChangeRegister` before the page table
+  changes. It has its own generations, so these entries never move `g_log`'s generation, which the
+  clean-verdict cache is tagged with. `PreparedDraw::structure_generation` is read with
+  `coherence_generation`.
+
+Focused test: `draw_resolve_concurrency_tests` (tests/DrawResolveConcurrencyTests.cpp). Run it in a
+ThreadSanitizer build too (`tools/kyty_build.py --source <worktree> --sanitize thread` in
+astrobot-linux).
+
+## Resolution digest
+
+`KYTY_DRAW_RESOLVE_DIGEST=1` (drawPrep/resolveDigest.h) hashes what the resolver decided for
+each draw committed from a slot, and sums the hashes over draws, because queues interleave by
+timing (as they do for the op digest):
+
+- the set of buffer lookups: each guest range and the guest address it resolved to. A set, because
+  a late fallback (`DrawRun`) resolves the bindings again, depending on timing. A copy into a
+  utility ring counts as the range itself, because copy-or-bind and the ring offset depend on GPU
+  progress;
+- every bound texture's image range, format and view;
+- each stage's shader-data user dwords and flattened SRT.
+
+`DrawResolve digest: ...` is printed at idle in the CP replay, with one digest per part. It is equal
+across runs of one build. Stages 2-6 must keep it equal between `KYTY_DRAW_RESOLVE=0` and `1`.

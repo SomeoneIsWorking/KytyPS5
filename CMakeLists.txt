@@ -1052,6 +1052,12 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
 
+add_executable(draw_resolve_concurrency_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/DrawResolveConcurrencyTests.cpp"
+)
+target_link_libraries(draw_resolve_concurrency_tests common fmt::fmt Threads::Threads)
+target_include_directories(draw_resolve_concurrency_tests PRIVATE ${inc_headers})
+
 add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
 )

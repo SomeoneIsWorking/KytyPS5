@@ -52,6 +52,8 @@ enum class Source : uint8_t {
 	LodStatsWrite,
 	CpWrite,
 	Test,
+	BufferRegister,   // g_structure_log only
+	BufferUnregister, // g_structure_log only
 	Count,
 };
 
@@ -223,6 +225,12 @@ private:
 
 // The process-wide log (one per coherence domain: the guest GPU).
 inline Log g_log;
+
+// Buffer-cache structure: a buffer registered or unregistered over a guest range, logged before
+// the page table changes (BufferCache::ChangeRegister). DrawPrep resolutions certify their buffer
+// lookups against it (docs/DRAW-RESOLVE.md). Its own generations, so these entries never move
+// g_log's generation, which the clean-verdict cache is tagged with.
+inline Log g_structure_log;
 
 // Transitions always record their entries. The log-mode draw-prep certificate reads them (the
 // default, with draw prep on by default), and so does the value certificate's audit. A log that
