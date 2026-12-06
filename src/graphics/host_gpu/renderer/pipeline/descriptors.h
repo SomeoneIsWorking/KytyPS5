@@ -88,11 +88,15 @@ struct PreparedBindings {
 	// (user dwords and mip-statistics fields filled in, memory offsets zero).
 	DrawPrep::StagePlan*                  plan             = nullptr;
 	bool                                  plan_shader_data = false;
+	// KYTY_DRAW_RESOLVE: bit i, FindBuffers took binding i's buffer from the plan's resolution.
+	uint64_t                              resolved_buffers = 0;
 };
 
 // NoteBufferOutOfBoundsMode's combination of a V# (OOB_SELECT, stride, swizzle, ADD_TID): the bit
 // index it logs once per run.
 [[nodiscard]] uint32_t BufferOutOfBoundsCombination(const ShaderBufferResource& descriptor);
+// The size FindBuffers binds at most for a read through an unbounded V# (NUM_RECORDS = ~0).
+[[nodiscard]] uint64_t UnboundedReadLimit(const GraphicContext& graphics);
 // KYTY_BUFFER_RANGE_FIXES (descriptors.cpp).
 [[nodiscard]] bool BufferRangeFixesEnabled();
 // The final sampler dwords of a program's sampler binding (depth-compare bits cleared unless the

@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BINDINGPLAN_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BINDINGPLAN_H_
 
+#include "common/slotVector.h"
+#include "graphics/host_gpu/coherenceLog.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -27,7 +29,8 @@
 //  - sampler handles: permanent (the sampler cache never evicts);
 //  - shader-data user dwords and mip-statistics fields, texture memo hashes, program flags, the
 //    target export mapping: pure.
-// A preparing thread never calls into the buffer or texture cache, the tracker, the scheduler or
+// A preparing thread never calls into the buffer or texture cache (except KYTY_DRAW_RESOLVE's
+// BufferCache::FindBufferShared, drawResolve.h), the tracker, the scheduler or
 // Vulkan objects, never writes a shared memo and never exits or logs: where the serial code would,
 // it leaves the item to the command processor, which runs today's code in order. Every side effect
 // (FindBuffer, ObtainBuffer and its memo touches, texture resolution, uploads, pipeline creation)
@@ -41,6 +44,7 @@
 // computed the serial way and compared; the serial value is used (DrawPrepBindingVerify*).
 namespace Libs::Graphics {
 
+class BufferCache;
 struct DrawIndexArgs;
 struct GraphicContext;
 class SamplerCache;
@@ -129,8 +133,15 @@ struct StagePlan {
 	// P4b-2: the memo entry tag found for every image binding's key (0: none).
 	bool                  texture_tags_valid = false;
 	std::vector<uint64_t> texture_tags;
+	// KYTY_DRAW_RESOLVE (drawResolve.h): per range, the buffer covering it (no id: left to the
+	// command processor) and MemoryTracker::CleanSignature of the range (0: not seen clean).
+	// Valid with BindingPlan::buffers.
+	std::vector<Common::SlotId> buffer_ids;
+	std::vector<uint64_t>       buffer_clean;
 
 	void Reset() {
+		buffer_ids.clear();
+		buffer_clean.clear();
 		ranges_valid         = false;
 		shader_data_valid    = false;
 		mip_stats_active     = false;
@@ -167,6 +178,24 @@ struct DynamicViewportPlan {
 	std::array<ScissorRect, MaxViewports>   scissors {};
 };
 
+// KYTY_DRAW_RESOLVE: the journal of the stages' buffer lookups (drawResolve.h).
+struct BufferResolution {
+	// Preparing thread: Coherence::g_structure_log's generation before the first lookup, and the
+	// ranges of every binding it found a buffer for (sorted, merged).
+	bool                          valid                = false;
+	uint64_t                      structure_generation = 0;
+	std::vector<Coherence::Range> ranges;
+	// Command processor, during the commit: the log is clean over all `ranges` up to `certified`
+	// while `ranges_clean`.
+	uint64_t certified    = 0;
+	bool     ranges_clean = true;
+
+	void Reset() {
+		valid = false;
+		ranges.clear();
+	}
+};
+
 struct BindingPlan {
 	// Computed from its slot's snapshot and preparation; reset after every commit.
 	bool      valid = false;
@@ -198,8 +227,10 @@ struct BindingPlan {
 	// P4b-1b hwcheck: uc_check and hw_check would neither stop the emulator nor log (hw_checks_quiet).
 	bool                hw_checks_quiet = false;
 	DynamicViewportPlan viewports;
+	BufferResolution    buffers;
 
 	void Reset() {
+		buffers.Reset();
 		valid         = false;
 		parts         = 0;
 		vm_generation = 0;
@@ -223,6 +254,7 @@ struct BindingPlanContext {
 	SamplerCache*             samplers     = nullptr;
 	const GraphicContext*     graphics     = nullptr;
 	const TextureBindingMemo* texture_memo = nullptr; // FindHint only
+	const BufferCache*        buffers      = nullptr; // KYTY_DRAW_RESOLVE: FindBufferShared only
 };
 
 // The plan of a draw whose preparation succeeded (prepared.ok), on the preparing thread, from the

@@ -68,6 +68,9 @@ public:
 		}
 	}
 
+	// Not held when read (acquire: a holder's writes before its unlock are visible).
+	[[nodiscard]] bool Free() const noexcept { return m_state.load(std::memory_order_acquire) == 0; }
+
 	void unlock() noexcept {
 		if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
 			m_state.notify_one();

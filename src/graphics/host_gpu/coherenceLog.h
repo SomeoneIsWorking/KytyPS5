@@ -226,8 +226,8 @@ private:
 // The process-wide log (one per coherence domain: the guest GPU).
 inline Log g_log;
 
-// Buffer-cache structure: a buffer registered or unregistered over a guest range, logged before
-// the page table changes (BufferCache::ChangeRegister). DrawPrep resolutions certify their buffer
+// Buffer-cache structure: a buffer registered or unregistered over a guest range, logged after
+// the page table changed (BufferCache::ChangeRegister). DrawPrep resolutions certify their buffer
 // lookups against it (docs/DRAW-RESOLVE.md). Its own generations, so these entries never move
 // g_log's generation, which the clean-verdict cache is tagged with.
 inline Log g_structure_log;

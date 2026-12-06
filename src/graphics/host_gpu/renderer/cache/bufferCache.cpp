@@ -1191,13 +1191,14 @@ void BufferCache::ChangeRegister(BufferId id) {
 	auto& buffer = m_slot_buffers[id];
 	PageTable::PageRange pages {};
 	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
-	// Logged before the page table changes (DrawPrep resolutions check the structure log).
-	Coherence::g_structure_log.Append(Coherence::MakeRange(buffer.CpuAddress(), buffer.Size()),
-	                                  insert ? Coherence::Source::BufferRegister
-	                                         : Coherence::Source::BufferUnregister);
 	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
 		m_page_table.StoreShared(page, insert ? id : BufferId {});
 	}
+	// Logged after the page table changed: a DrawPrep reader that read the log's generation past
+	// this entry also reads the new entries (docs/DRAW-RESOLVE.md).
+	Coherence::g_structure_log.Append(Coherence::MakeRange(buffer.CpuAddress(), buffer.Size()),
+	                                  insert ? Coherence::Source::BufferRegister
+	                                         : Coherence::Source::BufferUnregister);
 	const auto size_pages = pages.last_exclusive - pages.first;
 	if constexpr (insert) {
 		const auto [it, inserted] = m_buffers.emplace(buffer.CpuAddress(), id);
@@ -1268,10 +1269,15 @@ void BufferCache::DeleteBuffer(BufferId id) {
 		CompleteSideReadbacks(buffer.CpuAddress(), buffer.Size());
 	}
 	Unregister(id);
+	// Erased buffers a DrawPrep reader may still hold are kept until it leaves (reclaim).
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
+		m_scheduler.DeferOperation([this, id] {
+			m_slot_buffers.erase(id);
+			m_slot_buffers.reclaim();
+		});
 	} else {
 		m_slot_buffers.erase(id);
+		m_slot_buffers.reclaim();
 	}
 }
 
@@ -1519,6 +1525,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
 	m_range_memo_verify = m_range_memo != nullptr ? RangeMemoVerifyMode() : 0;
+	m_slot_buffers.attach_readers(&m_reader_epochs);
 	if (m_upload_dma != nullptr) {
 		g_write_drain_dma = m_upload_dma.get(); // KYTY_UPLOAD_DMA_WRITE_DRAIN
 	}
@@ -3030,6 +3037,35 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	return CreateBuffer(vaddr, size);
+}
+
+BufferId BufferCache::FindBufferShared(uint64_t vaddr, uint64_t size) const noexcept {
+	if (vaddr == 0 || !GuestRange {vaddr, size}.Valid()) {
+		return {};
+	}
+	const auto id = m_page_table.LoadShared(vaddr >> PageTable::kPageBits);
+	if (!id) {
+		return {};
+	}
+	const auto* buffer = m_slot_buffers.try_get_shared(id);
+	return buffer != nullptr && buffer->IsInBounds(vaddr, size) ? id : BufferId {};
+}
+
+bool BufferCache::ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
+                                     uint64_t clean_signature, bool apply,
+                                     std::pair<Buffer*, uint64_t>& result) {
+	if (clean_signature == 0 || m_memory_tracker.RangeSignature(vaddr, size) != clean_signature) {
+		return false;
+	}
+	auto& buffer = m_slot_buffers[id];
+	result       = {&buffer, buffer.Offset(vaddr)};
+	if (apply) {
+		TouchBuffer(buffer);
+		if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
+			FoldResolved(vaddr, size, result);
+		}
+	}
+	return true;
 }
 
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {

@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
+#include "common/readerEpochs.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/eagerReadbackPages.h"
 #include "graphics/host_gpu/memoryTracker.h"
@@ -160,6 +161,22 @@ public:
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] const MemoryTracker& Tracker() const noexcept { return m_memory_tracker; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// DrawPrep resolution (docs/DRAW-RESOLVE.md). Readers of the buffer structure on other threads
+	// register here once and bracket their lookups with a Common::ReaderEpochs::Scope.
+	[[nodiscard]] Common::ReaderEpochs& Readers() const noexcept { return m_reader_epochs; }
+	// FindBuffer's hit without its miss: the registered buffer covering the range, or no id. Any
+	// thread, inside a Readers() scope; the caller certifies the answer against
+	// Coherence::g_structure_log from a generation read before the call.
+	[[nodiscard]] BufferId FindBufferShared(uint64_t vaddr, uint64_t size) const noexcept;
+	// GPU thread: ObtainBuffer(vaddr, size, false, false) for a range whose buffer `id` the caller
+	// certified as still registered over it, and that was seen without CPU-dirty pages at
+	// `clean_signature` (MemoryTracker::CleanSignature). While the range's signature is still that,
+	// no page of it is CPU-dirty: the normal path would bind `id` at the range's offset with nothing
+	// to upload or stream (TryLeanReadMiss's argument), and this does, touching the buffer when
+	// `apply`. False otherwise: the normal path decides.
+	[[nodiscard]] bool ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
+	                                      uint64_t clean_signature, bool apply,
+	                                      std::pair<Buffer*, uint64_t>& result);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
@@ -737,6 +754,8 @@ private:
 	Buffer                                            m_gds_buffer;
 	Buffer                                            m_bda_pagetable_buffer;
 	bool                                              m_bda_pagetable_initialized = false;
+	// Before m_slot_buffers, which keeps erased buffers for its readers until they leave.
+	mutable Common::ReaderEpochs                      m_reader_epochs;
 	Common::SlotVector<Buffer>                        m_slot_buffers;
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;

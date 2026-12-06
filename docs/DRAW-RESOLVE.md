@@ -1,7 +1,7 @@
 # Draw resolution on the DrawPrep workers
 
-Status: stages 0 (census) and 1 (concurrent-read groundwork, resolution digest) built; the
-resolution itself is not. Read `CP-PARALLEL-COMMIT.md`
+Status: stages 0 (census), 1 (concurrent-read groundwork, resolution digest) and 2 (buffer
+lookups on the workers, `KYTY_DRAW_RESOLVE=1`, default off) built. Read `CP-PARALLEL-COMMIT.md`
 first. This extends its last design, "speculative decisions on the DrawPrep workers, certified at
 commit", from programs and binding plans to a draw's binding resolution.
 
@@ -90,14 +90,67 @@ only, inside a `Common::ReaderEpochs::Scope`.
   8-aligned for this). `BufferCache::ChangeRegister` writes the buffer page table only through
   `StoreShared`.
 - `Coherence::g_structure_log` (coherenceLog.h): a second instance of the coherence `Log`, with
-  `BufferRegister`/`BufferUnregister` entries appended by `ChangeRegister` before the page table
-  changes. It has its own generations, so these entries never move `g_log`'s generation, which the
+  `BufferRegister`/`BufferUnregister` entries appended by `ChangeRegister` after the page table
+  changed (a reader that read the generation past an entry also reads the new page entries). It has its own generations, so these entries never move `g_log`'s generation, which the
   clean-verdict cache is tagged with. `PreparedDraw::structure_generation` is read with
   `coherence_generation`.
 
 Focused test: `draw_resolve_concurrency_tests` (tests/DrawResolveConcurrencyTests.cpp). Run it in a
 ThreadSanitizer build too (`tools/kyty_build.py --source <worktree> --sanitize thread` in
 astrobot-linux).
+
+## Buffer lookups on the workers (stage 2)
+
+`KYTY_DRAW_RESOLVE=1` (drawPrep/drawResolve.h). Default off.
+
+**Worker.** The DrawPrep#k thread that computed a draw's binding plan then calls `ResolveBuffers`,
+inside the buffer cache's reader scope (`BufferCache::Readers()`). It does the following:
+
+- reads `g_structure_log`'s generation first;
+- for every V# range of the plan, takes `BufferCache::FindBufferShared`: the registered buffer
+  covering the range, or none (FindBuffer's hit without its miss);
+- takes `MemoryTracker::CleanSignature` of the range: the range's signature as of a moment when
+  no page was CPU-dirty and no region of it was in a transition, or 0;
+- leaves null ranges, and ranges FindBuffers would clamp first, to the command processor.
+
+The plan keeps the ids and signatures per stage (`StagePlan::buffer_ids`, `buffer_clean`), and the
+draw keeps the generation and the merged ranges (`BindingPlan::buffers`). Stolen and
+command-processor preparations get no resolution.
+
+**Command processor.** Each binding is certified where its normal lookup would run, so creations
+and joins by earlier lookups of the same draw are seen:
+
+- `FindBuffers` takes the worker's buffer when `ResolutionHolds`: no register or unregister entry
+  over the range since the worker's generation. The whole draw's ranges are checked once per new
+  stretch of the log, and a single range only after that check fails.
+- `RebindBuffers` binds it for a read binding (not written, not image-synchronizing) when the
+  structure still holds and `BufferCache::ObtainResolvedRead` sees the range's `RangeSignature`
+  still equal to the worker's clean signature. Every CPU-dirtying transition advances a region
+  serial under the region lock before its bits change, and holds the lock until they have. So an
+  unchanged sum means no page has turned dirty since the worker saw it clean. The normal path
+  would then bind the same buffer and offset with nothing to upload (`TryLeanReadMiss`'s
+  argument). The buffer is touched as the lean path touches it. The descriptor is built by
+  `StorageDescriptor`, the same function the normal path uses.
+- Anything else runs the normal lookup at the same point.
+
+Not used for the CPU check: the tracker's dirtied-range log (`TakeDirtiedRanges`). It has one
+consumer, the BDA synchronization (`KYTY_BDA_DIRTY_LOG`). Its ranges and epoch advance before the
+bits change, so a worker can read an epoch that already counts a fault whose page it still sees
+clean, and an epoch or range comparison at commit then misses that fault.
+
+**Lifetime.** Workers register as readers of `m_slot_buffers`. An erased buffer is kept until no
+worker is inside a scope that began before the erase. `DeleteBuffer`'s deferred erase reclaims
+right after, so with no worker inside a scope it is freed at once, as before. Workers unregister
+when they end.
+
+KYTY_DRAW_RESOLVE_VERIFY=1|exit: the normal `FindBuffer` and `NativeStorageBuffer` run as well
+and decide; a resolved read binding is not touched. A different buffer, descriptor or offset
+adjustment is a mismatch.
+
+Cost (aerial-4, GPU thread, 3 runs each): stage 1 33.77-33.88 k instructions per draw, stage 2 off
+34.09-34.16 k, on 32.39-32.56 k. The workers spend about 2.7 k per resolved draw across them
+(`FindBufferShared` 1.0 k, `CleanSignature` 0.55 k, sorting the ranges 0.2 k).
+`DrawResolve adoption: ...` is printed at idle in the CP replay.
 
 ## Resolution digest
 
