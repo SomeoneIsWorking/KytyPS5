@@ -5,44 +5,11 @@
 #include <cstdio>
 #include <cstring>
 
-#if defined(__linux__)
-#include <linux/perf_event.h>
-#include <sys/ioctl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
-
 namespace Libs::Graphics::CpCapture {
 
 namespace {
 
 std::atomic<FrameMeter*> g_meter {nullptr};
-
-// instructions:u of the calling thread.
-int OpenInstructionCounter() {
-#if defined(__linux__)
-	perf_event_attr attr {};
-	attr.size           = sizeof(attr);
-	attr.type           = PERF_TYPE_HARDWARE;
-	attr.config         = PERF_COUNT_HW_INSTRUCTIONS;
-	attr.exclude_kernel = 1;
-	attr.exclude_hv     = 1;
-	const auto fd = static_cast<int>(syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC));
-	return fd >= 0 ? fd : -1;
-#else
-	return -1;
-#endif
-}
-
-uint64_t ReadCounter(int fd) {
-	uint64_t value = 0;
-#if defined(__linux__)
-	if (fd >= 0 && read(fd, &value, sizeof(value)) != static_cast<ssize_t>(sizeof(value))) {
-		value = 0;
-	}
-#endif
-	return value;
-}
 
 } // namespace
 
@@ -55,11 +22,6 @@ FrameMeter::FrameMeter(size_t keep): m_keep(keep) {
 FrameMeter::~FrameMeter() {
 	CpGaps::SetFrameObserver(nullptr);
 	g_meter.store(nullptr, std::memory_order_release);
-#if defined(__linux__)
-	if (m_counter >= 0) {
-		close(m_counter);
-	}
-#endif
 }
 
 void FrameMeter::Observe(const CpGaps::FrameSample& sample) {
@@ -70,15 +32,16 @@ void FrameMeter::Observe(const CpGaps::FrameSample& sample) {
 
 void FrameMeter::Add(const CpGaps::FrameSample& sample) {
 	// The GPU thread only: the counter belongs to it.
-	if (m_counter == -2) {
-		m_counter = OpenInstructionCounter();
-		m_last    = ReadCounter(m_counter);
+	if (m_counter == nullptr) {
+		m_counter = std::make_unique<Common::ThreadInstructionCounter>();
+		m_counts.store(m_counter->Valid(), std::memory_order_relaxed);
+		m_last = m_counter->Read();
 		return;
 	}
-	const auto now = ReadCounter(m_counter);
+	const auto now = m_counter->Read();
 	FrameRecord record;
 	record.gaps         = sample;
-	record.instructions = m_counter >= 0 ? now - m_last : 0;
+	record.instructions = m_counter->Valid() ? now - m_last : 0;
 	m_last              = now;
 	std::scoped_lock lock(m_mutex);
 	record.phase = m_phase;
@@ -99,7 +62,7 @@ std::vector<FrameRecord> FrameMeter::Frames() const {
 }
 
 bool FrameMeter::CountsInstructions() const noexcept {
-	return m_counter >= 0;
+	return m_counts.load(std::memory_order_relaxed);
 }
 
 bool FrameMeter::WriteCsv(const std::string& path, const std::vector<FrameRecord>& frames,
