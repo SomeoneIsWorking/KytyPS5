@@ -39,16 +39,6 @@ bool EnterReader(Common::ReaderEpochs& epochs) {
 	return t_slot != Common::ReaderEpochs::NoSlot;
 }
 
-// KYTY_DRAW_RESOLVE_PAYLOAD=0: the command processor builds resolved read descriptors itself
-// (stage 3 development switch, for the bench comparison).
-bool PayloadEnabled() {
-	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
-	return Common::Once(enabled_once, [] {
-		       const auto* value = std::getenv("KYTY_DRAW_RESOLVE_PAYLOAD");
-		       return int64_t {value == nullptr || std::strcmp(value, "0") != 0 ? 1 : 0};
-	       }) != 0;
-}
-
 // Stage 3: binding i's descriptor and offset adjustment from `buffer`, the adjustment packed where
 // RebindBuffers packs it.
 void ResolveRead(const GraphicContext& graphics, const ShaderRecompiler::IR::BindingLayout& layout,
@@ -69,28 +59,20 @@ void ResolveRead(const GraphicContext& graphics, const ShaderRecompiler::IR::Bin
 
 void ResolveStage(const BufferCache& cache, const GraphicContext& graphics,
                   const ShaderRecompiler::IR::CompiledShaderInfo& program, uint64_t read_limit,
-                  bool payload, StagePlan& stage, BufferResolution& resolution) {
+                  StagePlan& stage, BufferResolution& resolution) {
 	stage.buffer_ids.assign(stage.ranges.size(), {});
 	stage.buffer_clean.assign(stage.ranges.size(), 0);
 	stage.buffer_reads_mask = 0;
-	payload = payload && program.info.buffers.size() == stage.ranges.size();
+	const bool payload = program.info.buffers.size() == stage.ranges.size();
 	if (payload) {
 		stage.buffer_reads.resize(stage.ranges.size());
 	}
-	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
-	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
-	// Sorted (BindingLayout), walked beside the ranges as RebindBuffers does.
-	const std::span<const uint32_t> uniform_indices =
-	    uniform_binding != nullptr ? std::span<const uint32_t>(uniform_binding->resources)
-	                               : std::span<const uint32_t>();
-	size_t   next_uniform = 0;
-	uint64_t looked_up    = 0;
-	uint64_t found        = 0;
+	UniformViewWalk uniform_views(program.bindings);
+	uint64_t        looked_up = 0;
+	uint64_t        found     = 0;
 	for (uint32_t i = 0; i < stage.ranges.size(); i++) {
 		const auto& range = stage.ranges[i];
-		const bool  uniform_view =
-		    next_uniform < uniform_indices.size() && uniform_indices[next_uniform] == i;
-		next_uniform += uniform_view ? 1u : 0u;
+		const bool  uniform_view = uniform_views.Next(i);
 		// Null bindings, and ranges FindBuffers would clamp first, stay with it.
 		if (range.address == 0 || range.size == 0 || range.size > read_limit) {
 			continue;
@@ -130,10 +112,6 @@ ResolveTotals& GetResolveTotals() {
 	return g_totals;
 }
 
-bool ResolvePayloadEnabled() {
-	return PayloadEnabled();
-}
-
 void ResolveBuffers(const BindingPlanContext& context, const PreparedDraw& prepared,
                     BindingPlan& plan) {
 	auto& resolution = plan.buffers;
@@ -150,12 +128,11 @@ void ResolveBuffers(const BindingPlanContext& context, const PreparedDraw& prepa
 	const Common::ReaderEpochs::Scope scope(*t_epochs, t_slot);
 	// Before the first lookup: every change of the page table after it is in the log past it.
 	resolution.structure_generation = Coherence::g_structure_log.Generation();
-	const bool payload = PayloadEnabled();
-	ResolveStage(cache, *context.graphics, *prepared.vertex_info.stage.program, read_limit, payload,
+	ResolveStage(cache, *context.graphics, *prepared.vertex_info.stage.program, read_limit,
 	             plan.vertex, resolution);
 	if (plan.pixel_active) {
 		ResolveStage(cache, *context.graphics, *prepared.pixel_info.stage.program, read_limit,
-		             payload, plan.pixel, resolution);
+		             plan.pixel, resolution);
 	}
 	auto& ranges = resolution.ranges;
 	std::sort(ranges.begin(), ranges.end(),

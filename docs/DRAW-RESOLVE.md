@@ -1,8 +1,8 @@
 # Draw resolution on the DrawPrep workers
 
 Status: stages 0 (census), 1 (concurrent-read groundwork, resolution digest) and 2 (buffer
-lookups on the workers, always on) built; stage 3 (read descriptors and packed offsets on the
-workers, `KYTY_DRAW_RESOLVE_PAYLOAD`, default on, a development switch) in review. Read `CP-PARALLEL-COMMIT.md`
+lookups on the workers) and 3 (read descriptors and packed offsets on the workers) built, always
+on. Read `CP-PARALLEL-COMMIT.md`
 first. This extends its last design, "speculative decisions on the DrawPrep workers, certified at
 commit", from programs and binding plans to a draw's binding resolution.
 
@@ -195,13 +195,17 @@ every 10 s from the commit path.
 
 ## Read descriptors and shader-data offsets on the workers (stage 3)
 
-`KYTY_DRAW_RESOLVE_PAYLOAD=0` turns it off (a development switch for the bench; it goes when the
-stage lands).
+Always on. A resolved read binding is adopted only through the descriptor the worker built;
+anything else takes the normal lookup, the only other path. Measured while it had a development
+switch (aerial-4, PC): 32.45-32.69 k instructions per draw on the GPU thread with it (7 runs), against
+32.89-33.14 k without it (6 runs). In game, 163.0 and 165.3 M CP instructions per present, against
+166.9 and 167.3 M.
 
 **Worker.** For each binding stage 2 found a buffer for that `RebindBuffers` binds as a plain read
 (`IsPlainReadBinding`: not written, no image aliases to synchronize), `ResolveStage` also builds
 what `RebindBuffers` would: the storage descriptor (handle, aligned offset, range) and the offset
-adjustment (`ReadBindingDescriptor`, the code `NativeStorageBuffer` uses). Where the stage's
+adjustment (`ReadBindingDescriptor`, the code `NativeStorageBuffer` uses), with the binding's
+uniform view from the same walk `RebindBuffers` takes (`UniformViewWalk`). Where the stage's
 shader data is planned, it packs the adjustment into the memory-offset bytes. It sets bit i of
 `StagePlan::buffer_reads_mask`. A buffer's handle and guest extent never change, and the reader
 scope keeps it alive (`FindBufferShared` now returns it), so no new state is read. Unsupported
@@ -210,14 +214,22 @@ adjustments or ranges are left to the command processor, which stops the emulato
 **Command processor.** A binding that passes stage 2's checks (structure log, clean signature)
 takes the worker's descriptor and offset. Where the plan's shader data was taken, the offset byte is
 already in place. `pack_memory_offset` now replaces the byte rather than OR-ing it, so a binding
-that falls back writes over the worker's offset. The read-binding memo prefetch skips bindings that
-the worker built and saw clean.
+that falls back writes over the worker's offset. The read-binding memo prefetch skips bindings whose
+buffer the resolution found and saw clean.
 
 **Verify.** `KYTY_DRAW_RESOLVE_VERIFY` compares the worker's descriptor and offset with the normal
 lookup's, as in stage 2, and the byte the worker packed with the normal lookup's offset ("packed
 offset"). A test build that packed `offset ^ 4` and widened one descriptor by 4 bytes gave
 1,066,148 mismatches, of both kinds, in one replay. `KYTY_DRAW_PREP_BINDINGS_VERIFY` puts the
-worker's bytes into its serial copy before it compares the user dwords.
+worker's bytes into its serial copy before it compares the user dwords. With both verify modes on,
+the plan's shader data is not taken, so nothing is packed to compare and the "packed offset" count is
+0 by construction. The descriptor and offset comparison and the digest's read bindings cover it
+then.
+
+The uniform view only changes the alignment where `minUniformBufferOffsetAlignment` exceeds
+`minStorageBufferOffsetAlignment`. Both machines have 4 bytes for both (RX 6700 XT and the Ally's
+Z1 Extreme 780M, RADV), so a verify run on them cannot tell a wrong uniform-view walk. That is why
+there is one walk for both threads.
 
 ## Resolution digest
 
@@ -230,12 +242,23 @@ timing (as they do for the op digest):
   utility ring counts as the range itself, because copy-or-bind and the ring offset depend on GPU
   progress;
 - every bound texture's image range, format and view;
-- each stage's shader-data user dwords and flattened SRT.
+- each stage's shader-data user dwords and flattened SRT;
+- the set of plain read bindings (`BufferCache::FoldReadBinding`, on the normal path and on
+  adoption): the guest address the shader reads first (`vaddr + descriptor offset + adjustment -
+  vaddr's offset in the bound buffer`, so a utility ring copy reads the same as a direct bind), the
+  adjustment as the shader data holds it (on adoption the byte the worker packed) and the
+  descriptor's range. Cached buffers start on page boundaries, so the adjustment of a direct bind
+  is the address modulo the alignment, whatever the extents.
 
 `DrawResolve digest: ...` is printed at idle in the CP replay, with one digest per part. It is equal
 across runs of one build. The digest cannot tell which buffer was bound. Buffer extents depend on timing:
 folding them made the digest differ between two runs with resolution off. Verify mode carries that
 check instead. `FindBuffers` compares the buffer id, `RebindBuffers` compares the descriptor (handle,
-offset, range), and an accepted clean range is checked for CPU-dirty pages under the locks. Each
-later stage must keep it equal to the previous stage's build (`4b7588c68e63f42d` on aerial-4), and
-to its own switch's off state while it has one.
+offset, range), and an accepted clean range is checked for CPU-dirty pages under the locks.
+
+On aerial-4 it is `4486fe6a394e5209` from stage 3 on, including the read bindings (the earlier parts
+are unchanged from `4b7588c68e63f42d`). It was equal with and without the stage 3 switch. With the
+read bindings in it, a test build that corrupted one worker descriptor and packed byte per worker
+thread changed it (`802a7f33f40d2990`, only the reads part). Corrupting every adopted binding loses
+the device before a digest is printed. Each later stage must keep it equal to the previous stage's
+build.

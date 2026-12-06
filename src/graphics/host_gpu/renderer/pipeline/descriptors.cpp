@@ -33,6 +33,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
@@ -277,6 +278,14 @@ static bool SyncsImageAliases(const ShaderRecompiler::IR::BufferResource& resour
 	return descriptor;
 }
 
+UniformViewWalk::UniformViewWalk(const ShaderRecompiler::IR::BindingLayout& layout) {
+	const auto* binding = ShaderRecompiler::IR::FindBinding(
+	    layout, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
+	if (binding != nullptr) {
+		m_indices = binding->resources;
+	}
+}
+
 bool IsPlainReadBinding(const ShaderRecompiler::IR::BufferResource& resource) {
 	return !resource.written && !SyncsImageAliases(resource);
 }
@@ -327,6 +336,10 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	BufferLookupStats::PartScope descriptor_scope(BufferLookupStats::Part::Descriptor);
 	const auto result = StorageDescriptor(graphics, *buffer, offset, size, uniform_view, buffer_offset);
 	descriptor_scope.Stop();
+	if (DrawPrep::ResolveDigest::Gate::On() && !resource.written && !sync_images) [[unlikely]] {
+		// RebindBuffers packs buffer_offset as it is.
+		BufferCache::FoldReadBinding(address, size, offset, result, buffer_offset);
+	}
 	const auto invalidate_start = resource.written ? BufferLookupStats::Now() : 0;
 	if (narrowed) {
 		for (const auto& range: *written_ranges) {
@@ -2285,18 +2298,19 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	std::printf("%s\n", line.c_str());
 }
 
-// Draw resolution (drawResolve.h): the descriptor of read binding `slot` from the worker's buffer
-// (BufferCache::ObtainResolvedRead), the worker's descriptor and offset adjustment where it built
-// them (`read`), or false for the normal lookup. With `verify` the buffer is not touched,
+// Draw resolution (drawResolve.h): read binding `slot` bound from the worker's buffer
+// (BufferCache::ObtainResolvedRead) through the descriptor and offset adjustment the worker built
+// (`read`), or false for the normal lookup. With `verify` the buffer is not touched,
 // `dirtied` takes the range's RangeDirtiedSignature first, and the caller's normal lookup decides
 // (VerifyResolvedRead). Out of line so RebindBuffers' default path keeps its inlining.
 [[gnu::noinline]] static bool ResolvedReadBinding(RenderContext& context,
                                                   const PreparedBindings::BufferSource& source,
                                                   const ShaderRecompiler::IR::BufferResource& resource,
                                                   ShaderType stage, uint32_t slot,
-                                                  uint64_t clean_signature, bool uniform_view,
-                                                  const DrawPrep::StagePlan::ResolvedRead* read,
-                                                  bool verify, vk::DescriptorBufferInfo& descriptor,
+                                                  uint64_t clean_signature,
+                                                  const DrawPrep::StagePlan::ResolvedRead& read,
+                                                  const uint32_t* packed_word, bool verify,
+                                                  vk::DescriptorBufferInfo& descriptor,
                                                   uint32_t& buffer_offset, uint64_t& dirtied) {
 	if (verify) {
 		dirtied = context.GetBufferCache().Tracker().RangeDirtiedSignature(source.address, source.size);
@@ -2320,17 +2334,16 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 		return false;
 	}
 	const auto& graphics = context.GetGraphics();
-	if (read != nullptr) {
-		descriptor    = read->descriptor;
-		buffer_offset = read->offset;
-	} else {
-		if (source.size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
-			EXIT("storage buffer range is unsupported\n");
-		}
-		descriptor = StorageDescriptor(graphics, *found.first, found.second, source.size,
-		                               uniform_view, buffer_offset);
-	}
+	descriptor           = read.descriptor;
+	buffer_offset        = read.offset;
 	NameStorageBuffer(graphics, descriptor.buffer, source.address, source.size, resource, stage, slot);
+	if (DrawPrep::ResolveDigest::Gate::On() && !verify) [[unlikely]] {
+		// The adjustment the shader data holds: the worker's packed byte, or the one packed next.
+		const auto adjustment =
+		    packed_word != nullptr ? (*packed_word >> ((slot % 4u) * 8u)) & 0xffu : buffer_offset;
+		BufferCache::FoldReadBinding(source.address, source.size, found.second, descriptor,
+		                             adjustment);
+	}
 	OwnedCounters::Add(verify ? DrawPrep::GetResolveTotals().verify_checks
 	                          : DrawPrep::GetResolveTotals().read_taken,
 	                   1);
@@ -2391,11 +2404,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		auto&      word  = prepared.shader_data[dword];
 		word             = (word & ~(0xffu << shift)) | (offset << shift);
 	};
-	// Draw resolution stage 3: the bindings whose descriptor and offset the worker built.
-	const uint64_t worker_reads =
-	    prepared.resolved_buffers != 0 && prepared.plan != nullptr && DrawPrep::ResolvePayloadEnabled()
-	        ? prepared.resolved_buffers & prepared.plan->buffer_reads_mask
-	        : 0;
+	// Draw resolution: the resolved bindings whose descriptor and offset the worker built.
+	const uint64_t worker_reads = prepared.resolved_buffers != 0 && prepared.plan != nullptr
+	                                  ? prepared.resolved_buffers & prepared.plan->buffer_reads_mask
+	                                  : 0;
 	// Of those, the ones whose offset is in the shader data already.
 	const uint64_t packed_reads = plan_shader_data ? worker_reads : 0;
 	auto& write_scratch = ThreadWriteRangeScratch();
@@ -2410,24 +2422,19 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 			const auto& source   = prepared.buffer_sources[i];
 			const auto& resource = program.info.buffers[i];
-			// A binding the worker built is bound from its buffer unless its range was dirtied.
-			const bool worker = i < 64u && ((worker_reads >> i) & 1u) != 0 &&
-			                    prepared.plan->buffer_clean[i] != 0;
+			// A binding whose buffer the resolution found and saw clean is bound from it unless its
+			// range was dirtied since.
+			const bool adopted = i < 64u && ((prepared.resolved_buffers >> i) & 1u) != 0 &&
+			                     prepared.plan->buffer_clean[i] != 0;
 			if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted &&
-			    !worker) {
+			    !adopted) {
 				cache.PrefetchReadBindingHint(source.address, source.size);
 			}
 		}
 	}
 	prefetch_scope.Stop();
 	CommitStats::StepMark(CommitStats::Step::RbHead);
-	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
-	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
-	// The uniform-view indices are sorted (BindingLayout): walked once beside the bindings.
-	const std::span<const uint32_t> uniform_indices =
-	    uniform_binding != nullptr ? std::span<const uint32_t>(uniform_binding->resources)
-	                               : std::span<const uint32_t>();
-	size_t next_uniform = 0;
+	UniformViewWalk uniform_views(program.bindings);
 	// Draw resolution (drawResolve.h): the read bindings whose buffer FindBuffers took from the resolution.
 	auto* resolution = prepared.resolved_buffers != 0 && m_binding_plan != nullptr
 	                       ? &m_binding_plan->buffers
@@ -2440,18 +2447,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const std::vector<GuestRange>* written = nullptr;
 		const auto& resource = program.info.buffers[i];
 		const auto& source   = prepared.buffer_sources[i];
-		const bool uniform_view =
-		    next_uniform < uniform_indices.size() && uniform_indices[next_uniform] == i;
-		next_uniform += uniform_view ? 1u : 0u;
+		const bool uniform_view = uniform_views.Next(i);
 		bool     compare          = false;
 		uint64_t resolved_dirtied = 0;
-		const bool worker_read    = i < 64u && ((worker_reads >> i) & 1u) != 0;
-		if (resolution != nullptr && i < 64u && ((prepared.resolved_buffers >> i) & 1u) != 0 &&
-		    IsPlainReadBinding(resource) &&
+		if (resolution != nullptr && i < 64u && ((worker_reads >> i) & 1u) != 0 &&
 		    DrawPrep::ResolutionHolds(*resolution, Coherence::MakeRange(source.address, source.size)) &&
 		    ResolvedReadBinding(m_context, source, resource, program.stage, i,
-		                        prepared.plan->buffer_clean[i], uniform_view,
-		                        worker_read ? &prepared.plan->buffer_reads[i] : nullptr,
+		                        prepared.plan->buffer_clean[i],
+		                        prepared.plan->buffer_reads[i],
+		                        ((packed_reads >> i) & 1u) != 0
+		                            ? &prepared.shader_data[layout.memory_offset_dword + i / 4u]
+		                            : nullptr,
 		                        resolve_verify, resolved, resolved_offset, resolved_dirtied)) {
 			if (!resolve_verify) {
 				prepared.buffers.push_back(resolved);

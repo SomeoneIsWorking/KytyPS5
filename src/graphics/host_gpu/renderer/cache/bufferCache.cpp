@@ -3785,6 +3785,13 @@ void BufferCache::FoldResolved(uint64_t vaddr, uint64_t size,
 	                                    utility ? vaddr : buffer->CpuAddress() + obtained.second);
 }
 
+void BufferCache::FoldReadBinding(uint64_t vaddr, uint64_t size, uint64_t offset,
+                                  const vk::DescriptorBufferInfo& descriptor, uint32_t adjustment) {
+	// The guest address the shader reads first: vaddr itself when descriptor and adjustment agree.
+	DrawPrep::ResolveDigest::FoldBinding(
+	    {vaddr, size, vaddr + descriptor.offset + adjustment - offset, adjustment, descriptor.range});
+}
+
 namespace {
 uint64_t WrittenRangesKey(std::span<const GuestRange> written) {
 	uint64_t hash = 0xcbf29ce484222325ull;
