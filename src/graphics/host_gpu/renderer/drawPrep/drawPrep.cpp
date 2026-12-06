@@ -1083,7 +1083,7 @@ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context, bool re
 	                   slot.kind == DrawKind::Index ? &slot.index_args : nullptr, slot.prepared,
 	                   slot.plan);
 	if (resolve) {
-		ResolveBuffers(context, slot.plan);
+		ResolveBuffers(context, slot.prepared, slot.plan);
 	}
 }
 

@@ -138,10 +138,21 @@ struct StagePlan {
 	// Valid with BindingPlan::buffers.
 	std::vector<Common::SlotId> buffer_ids;
 	std::vector<uint64_t>       buffer_clean;
+	// Stage 3: where bit i of buffer_reads_mask is set, the plain read binding's descriptor and
+	// offset adjustment in buffer_ids[i] (ReadBindingDescriptor), the adjustment packed into
+	// shader_data when that is valid.
+	struct ResolvedRead {
+		vk::DescriptorBufferInfo descriptor;
+		uint32_t                 offset = 0;
+	};
+	std::vector<ResolvedRead> buffer_reads;
+	uint64_t                  buffer_reads_mask = 0;
 
 	void Reset() {
 		buffer_ids.clear();
 		buffer_clean.clear();
+		buffer_reads.clear();
+		buffer_reads_mask = 0;
 		ranges_valid         = false;
 		shader_data_valid    = false;
 		mip_stats_active     = false;

@@ -1,7 +1,8 @@
 # Draw resolution on the DrawPrep workers
 
 Status: stages 0 (census), 1 (concurrent-read groundwork, resolution digest) and 2 (buffer
-lookups on the workers, always on) built. Read `CP-PARALLEL-COMMIT.md`
+lookups on the workers, always on) built; stage 3 (read descriptors and packed offsets on the
+workers, `KYTY_DRAW_RESOLVE_PAYLOAD`, default on, a development switch) in review. Read `CP-PARALLEL-COMMIT.md`
 first. This extends its last design, "speculative decisions on the DrawPrep workers, certified at
 commit", from programs and binding plans to a draw's binding resolution.
 
@@ -191,6 +192,32 @@ Always on, interleaved with the switched build turned on (2 x 2 runs each): 32.5
 1.0 k, `CleanSignature` 0.55 k, sorting the ranges 0.2 k).
 `DrawResolve adoption: ...` is printed at idle in the CP replay, and `DrawResolve adoption 10s: ...`
 every 10 s from the commit path.
+
+## Read descriptors and shader-data offsets on the workers (stage 3)
+
+`KYTY_DRAW_RESOLVE_PAYLOAD=0` turns it off (a development switch for the bench; it goes when the
+stage lands).
+
+**Worker.** For each binding stage 2 found a buffer for that `RebindBuffers` binds as a plain read
+(`IsPlainReadBinding`: not written, no image aliases to synchronize), `ResolveStage` also builds
+what `RebindBuffers` would: the storage descriptor (handle, aligned offset, range) and the offset
+adjustment (`ReadBindingDescriptor`, the code `NativeStorageBuffer` uses). Where the stage's
+shader data is planned, it packs the adjustment into the memory-offset bytes. It sets bit i of
+`StagePlan::buffer_reads_mask`. A buffer's handle and guest extent never change, and the reader
+scope keeps it alive (`FindBufferShared` now returns it), so no new state is read. Unsupported
+adjustments or ranges are left to the command processor, which stops the emulator as before.
+
+**Command processor.** A binding that passes stage 2's checks (structure log, clean signature)
+takes the worker's descriptor and offset. Where the plan's shader data was taken, the offset byte is
+already in place. `pack_memory_offset` now replaces the byte rather than OR-ing it, so a binding
+that falls back writes over the worker's offset. The read-binding memo prefetch skips bindings that
+the worker built and saw clean.
+
+**Verify.** `KYTY_DRAW_RESOLVE_VERIFY` compares the worker's descriptor and offset with the normal
+lookup's, as in stage 2, and the byte the worker packed with the normal lookup's offset ("packed
+offset"). A test build that packed `offset ^ 4` and widened one descriptor by 4 bytes gave
+1,066,148 mismatches, of both kinds, in one replay. `KYTY_DRAW_PREP_BINDINGS_VERIFY` puts the
+worker's bytes into its serial copy before it compares the user dwords.
 
 ## Resolution digest
 
