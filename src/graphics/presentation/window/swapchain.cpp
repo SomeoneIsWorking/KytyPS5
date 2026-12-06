@@ -1554,17 +1554,24 @@ Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {
 		}
 		scaled_format = format;
 	}
-	// FSR interpolates at the size the picture is presented at, not the game's output size.
-	auto& output = generated[generated_next];
-	auto& source = scaled[generated_next];
-	present_scheduler.Wait(std::max(output.present_tick, source.present_tick));
+	// FSR interpolates at the size the picture is presented at, not the game's output size; a game frame
+	// already at that size is FSR's input and presented as it is.
+	const bool picture_size = real->image.extent.width == extent.width && real->image.extent.height == extent.height;
+	auto&      output       = generated[generated_next];
+	auto&      source       = picture_size ? *real : scaled[generated_next];
+	present_scheduler.Wait(picture_size ? output.present_tick : std::max(output.present_tick, source.present_tick));
 	output.Configure(graphics, extent, format, vk::ImageUsageFlagBits::eStorage);
-	source.Configure(graphics, extent, format,
-	                 support.drawable ? vk::ImageUsageFlags {vk::ImageUsageFlagBits::eColorAttachment} : vk::ImageUsageFlags {});
+	if (!picture_size) {
+		source.Configure(graphics, extent, format,
+		                 support.drawable ? vk::ImageUsageFlags {vk::ImageUsageFlagBits::eColorAttachment}
+		                                  : vk::ImageUsageFlags {});
+	}
 	timing.Collect(present_scheduler, Config::GetVblankFrequency());
 	auto& command = present_scheduler.BeginCommand();
 	timing.Begin(command.Handle(), PresentTiming::Span::Generate);
-	ScaleFrame(command.Handle(), *real, source);
+	if (!picture_size) {
+		ScaleFrame(command.Handle(), *real, source);
+	}
 	source.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 	output.Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 	Fsr::PresentImage image {};

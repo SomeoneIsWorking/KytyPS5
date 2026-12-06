@@ -18,8 +18,9 @@
 //  - The presenter (swapchain.cpp) calls Generate with each new game frame it is about to show.
 //    On the present thread, in the presenter's command buffer, FSR prepares that frame's depth and
 //    motion vectors and interpolates between the previous presented frame and this one into an
-//    image of the size the picture is presented at (the presenter scales the game frame to it
-//    first, as its present would) in the frame's format with storage usage. The presenter queues that
+//    image of the size the picture is presented at (a game frame of another size is first scaled to
+//    it, as its present would; one already at that size is used as it is) in the frame's format with
+//    storage usage. The presenter queues that
 //    image and then the game frame on a FIFO swapchain (FIFO whenever frame generation is asked
 //    for): each is shown for one vblank and the full queue holds the next flip, so 30 rendered
 //    frames fill 60 Hz evenly.
