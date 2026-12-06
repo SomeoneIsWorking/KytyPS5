@@ -23,6 +23,7 @@ public:
 		m_draw = 0;
 		m_draw_parts.fill(0);
 		m_buffers.clear();
+		m_bindings.clear();
 	}
 
 	// Summed over draws: queues interleave by timing, so only each queue's own order is fixed.
@@ -34,6 +35,13 @@ public:
 		const auto bytes = m_buffers.size() * sizeof(BufferRecord);
 		m_draw = XXH3_64bits_withSeed(m_buffers.data(), bytes, m_draw);
 		m_draw_parts[static_cast<size_t>(Kind::Buffer)] = XXH3_64bits(m_buffers.data(), bytes);
+		// Read bindings as a set too: a late fallback binds them again.
+		std::sort(m_bindings.begin(), m_bindings.end());
+		m_bindings.erase(std::unique(m_bindings.begin(), m_bindings.end()), m_bindings.end());
+		const auto binding_bytes = m_bindings.size() * sizeof(BindingRecord);
+		m_draw = XXH3_64bits_withSeed(m_bindings.data(), binding_bytes, m_draw);
+		m_draw_parts[static_cast<size_t>(Kind::ReadBinding)] =
+		    XXH3_64bits(m_bindings.data(), binding_bytes);
 		m_total += m_draw;
 		for (size_t i = 0; i < m_parts.size(); i++) {
 			m_parts[i] += m_draw_parts[i];
@@ -44,6 +52,12 @@ public:
 	void FoldBuffer(const BufferRecord& record) {
 		if (m_open) {
 			m_buffers.push_back(record);
+		}
+	}
+
+	void FoldBinding(const BindingRecord& record) {
+		if (m_open) {
+			m_bindings.push_back(record);
 		}
 	}
 
@@ -58,8 +72,8 @@ public:
 	void Report() const {
 		std::printf("DrawResolve digest: %016" PRIx64 " over %" PRIu64
 		            " draws (buffers %016" PRIx64 " images %016" PRIx64 " shaderdata %016" PRIx64
-		            " srt %016" PRIx64 ")\n",
-		            m_total, m_draws, m_parts[0], m_parts[1], m_parts[2], m_parts[3]);
+		            " srt %016" PRIx64 " reads %016" PRIx64 ")\n",
+		            m_total, m_draws, m_parts[0], m_parts[1], m_parts[2], m_parts[3], m_parts[4]);
 	}
 
 private:
@@ -70,6 +84,7 @@ private:
 	std::array<uint64_t, static_cast<size_t>(Kind::Count)> m_parts {};
 	std::array<uint64_t, static_cast<size_t>(Kind::Count)> m_draw_parts {};
 	std::vector<BufferRecord>                              m_buffers;
+	std::vector<BindingRecord>                             m_bindings;
 };
 
 namespace {
@@ -89,6 +104,9 @@ void Fold(Kind kind, const void* data, uint64_t size) {
 }
 void FoldBuffer(const BufferRecord& record) {
 	g_digest.FoldBuffer(record);
+}
+void FoldBinding(const BindingRecord& record) {
+	g_digest.FoldBinding(record);
 }
 void Report() {
 	g_digest.Report();

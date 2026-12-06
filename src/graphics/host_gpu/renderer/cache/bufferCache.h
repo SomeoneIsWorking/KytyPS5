@@ -181,6 +181,11 @@ public:
 	[[nodiscard]] bool ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
 	                                      uint64_t clean_signature, bool apply,
 	                                      std::pair<Buffer*, uint64_t>& result);
+	// KYTY_DRAW_RESOLVE_DIGEST: a plain read binding of guest [vaddr, vaddr + size), found at `offset`
+	// in its buffer (a cached one or a utility ring), bound through `descriptor` with `adjustment`
+	// packed into the shader data.
+	static void FoldReadBinding(uint64_t vaddr, uint64_t size, uint64_t offset,
+	                            const vk::DescriptorBufferInfo& descriptor, uint32_t adjustment);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
@@ -576,6 +581,7 @@ private:
 	bool m_last_read_hit = false;
 	// KYTY_DRAW_RESOLVE_DIGEST: a lookup's result (ResolveDigest::FoldBuffer).
 	void FoldResolved(uint64_t vaddr, uint64_t size, const std::pair<Buffer*, uint64_t>& obtained) const;
+
 	// The binding without the memo; *obtained receives the cache buffer's id (unchanged for a
 	// stream copy).
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNow(uint64_t vaddr, uint64_t size,

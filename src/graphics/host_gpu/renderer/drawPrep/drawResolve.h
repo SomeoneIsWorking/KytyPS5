@@ -56,8 +56,6 @@ struct ResolveTotals {
 // (DrawPrep#k threads only; elsewhere the plan keeps no resolution).
 void ResolveBuffers(const BindingPlanContext& context, const PreparedDraw& prepared,
                     BindingPlan& plan);
-// KYTY_DRAW_RESOLVE_PAYLOAD (stage 3 development switch, default on).
-[[nodiscard]] bool ResolvePayloadEnabled();
 // A DrawPrep#k thread that is ending.
 void LeaveResolveWorker();
 

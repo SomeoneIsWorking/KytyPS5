@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -99,6 +100,21 @@ struct PreparedBindings {
 [[nodiscard]] uint64_t UnboundedReadLimit(const GraphicContext& graphics);
 // KYTY_BUFFER_RANGE_FIXES (descriptors.cpp).
 [[nodiscard]] bool BufferRangeFixesEnabled();
+// Whether buffer binding i is also bound as a uniform buffer (KYTY_UNIFORM_BUFFERS), for i = 0, 1,
+// ... in order: walks the layout's sorted uniform-view indices beside the bindings.
+class UniformViewWalk {
+public:
+	explicit UniformViewWalk(const ShaderRecompiler::IR::BindingLayout& layout);
+	[[nodiscard]] bool Next(uint32_t i) {
+		const bool view = m_next < m_indices.size() && m_indices[m_next] == i;
+		m_next += view ? 1u : 0u;
+		return view;
+	}
+
+private:
+	std::span<const uint32_t> m_indices;
+	size_t                    m_next = 0;
+};
 // A binding RebindBuffers binds as a plain read: not written, and no image aliases to synchronize.
 [[nodiscard]] bool IsPlainReadBinding(const ShaderRecompiler::IR::BufferResource& resource);
 // The storage descriptor and shader-data offset adjustment of a read of guest
