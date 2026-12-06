@@ -111,6 +111,8 @@ enum class Item : uint8_t {
 // time is from the previous boundary to its own; "calib" is an empty step (the cost of one
 // boundary, included in every step). Gap steps run on the GPU thread between draws: what a
 // boundary closes after the previous draw's end belongs to the next draw's gap.
+// KYTY_CP_COMMIT_STATS=steps-instr: the same steps counted in the GPU thread's user-space
+// instructions (perf_event, exact) instead of the TSC, printed per draw as "StepsInstr 10s: ...".
 enum class Step : uint8_t {
 	// The gap, from the previous commit's end (after its statistics) to BeginDraw.
 	GapCommitTail,  // Engine::Commit after EndDraw: periodic summaries
@@ -187,6 +189,7 @@ namespace Detail {
 [[nodiscard]] bool ReadEnabled();
 [[nodiscard]] bool ReadIndirectOnly();
 [[nodiscard]] bool ReadSteps();
+[[nodiscard]] bool ReadStepInstructions();
 void               StepAt(Step step);
 } // namespace Detail
 
@@ -259,6 +262,8 @@ void Skip();
 // The draw recorded a draw command; its shape (ExecutePreparedDraw, after the draw).
 void NoteRecorded(const DrawShape& shape);
 void EndDraw();
+// The lines of the interval so far, at once (the CP replay at idle, the GPU thread stopped).
+void Report();
 // The graphics processor reset that starts a guest frame.
 void OnFrameBoundary();
 // Gap attribution (before BeginDraw): the draw-prep head this commit takes was prepared on this

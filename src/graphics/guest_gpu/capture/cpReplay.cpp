@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/shader.h"
+#include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
@@ -212,6 +213,7 @@ public:
 		DrawPrep::ResolveCensus::Report();
 		DrawPrep::ResolveDigest::Report();
 		DrawPrep::ReportResolveTotals();
+		CommitStats::Report();
 		if (meter != nullptr) {
 			const char* const names[1] = {"replay"};
 			m_result.instructions      = meter->CountsInstructions();
