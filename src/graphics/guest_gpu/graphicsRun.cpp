@@ -872,8 +872,7 @@ void CommandProcessor::Reset() {
 	m_index_type_and_size              = 0;
 	m_index_buffer_size                = 0;
 	m_user_data_marker                 = HW::UserSgprType::Unknown;
-	m_draw_indirect_args_base_addr     = 0;
-	m_dispatch_indirect_args_base_addr = 0;
+	// The indirect args bases (SET_BASE) are CP state the hardware keeps across submissions.
 
 	std::memset(m_const_ram, 0, sizeof(m_const_ram));
 }
