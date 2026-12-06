@@ -1474,6 +1474,8 @@ void Presenter::ClearLayer(int bus) {
 }
 
 void Presenter::Impl::PresentHidden() {
+	// Frame generation runs as it would on screen (its cost and statistics), without presents.
+	(void)GenerateFrame();
 	if (capture.Pending() && layers[0].frame != nullptr) {
 		std::optional<RenderLockGuard> render_lock;
 		if (!PresentUnlocked()) {
@@ -1527,7 +1529,10 @@ Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {
 		return {};
 	}
 	const uint64_t frame_number = LowLatency::NextPresentFrame();
-	const auto     extent       = swapchain.PictureExtent();
+	// A hidden window shows nothing: the picture is the game frame's size.
+	const auto     extent       = window.hidden_for_tools
+	                                  ? vk::Extent2D {real->image.extent.width, real->image.extent.height}
+	                                  : swapchain.PictureExtent();
 	const auto     format       = real->image.format;
 	if (frame_number == 0 || extent.width == 0 || extent.height == 0 ||
 	    !Fsr::CanGenerate(frame_number, static_cast<VkFormat>(format))) {
