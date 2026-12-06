@@ -2038,6 +2038,70 @@ void TestRangeSignature() {
 // The dirtying signature (MemoryTracker::RangeDirtiedSignature) moves exactly when a page can turn
 // CPU-dirty: write faults (with hot promotion and fault-ahead) and CPU-dirty marks that change
 // something. Uploads, hot-page settles and demotions, GPU transitions and no-op marks leave it.
+// CleanSignature (DrawPrep resolutions, docs/DRAW-RESOLVE.md) against concurrent faults and
+// uploads: whenever a later RangeSignature equals a nonzero clean signature, the range has no
+// CPU-dirty page under the region locks, unless a fault landed after that comparison.
+void TestCleanSignatureUnderFaults() {
+  MemoryTracker::FaultPolicy policy;
+  policy.ahead_pages = 2;
+  PolicyHarness harness(policy, true);
+  auto &tracker = harness.tracker;
+  const auto page_size = harness.page_manager.GetPageSize();
+  // Two tracking regions, so ranges that span both are covered.
+  const uint64_t region = Libs::Graphics::TRACKER_REGION_SIZE;
+  const uint64_t pages = region * 2 / page_size;
+  auto *memory = Allocate(harness.page_manager, pages);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  const auto size = page_size * pages;
+  UploadAll(tracker, base, size);
+
+  std::atomic<bool> running{true};
+  std::thread faulter([&] {
+    std::mt19937_64 rng(11);
+    while (running.load(std::memory_order_relaxed)) {
+      WriteFault(tracker, base + (rng() % pages) * page_size);
+    }
+  });
+  std::thread uploader([&] {
+    while (running.load(std::memory_order_relaxed)) {
+      UploadAll(tracker, base, size);
+    }
+  });
+  std::mt19937_64 rng(23);
+  uint64_t accepted = 0;
+  uint64_t checked = 0;
+  for (uint32_t i = 0; i < 200000; i++) {
+    const auto first = rng() % pages;
+    const auto count = 1 + rng() % std::min<uint64_t>(pages - first, 64);
+    const auto address = base + first * page_size + rng() % 64;
+    const auto bytes = count * page_size - (address - base - first * page_size);
+    const auto clean = tracker.CleanSignature(address, bytes);
+    if (clean == 0) {
+      continue;
+    }
+    for (volatile uint32_t spin = 0; spin < rng() % 256; spin = spin + 1) {
+    }
+    const auto dirtied = tracker.RangeDirtiedSignature(address, bytes);
+    if (tracker.RangeSignature(address, bytes) != clean) {
+      continue;
+    }
+    accepted++;
+    const bool dirty = tracker.QueryDirty(address, bytes).cpu;
+    if (tracker.RangeDirtiedSignature(address, bytes) == dirtied) {
+      checked++;
+      Check(!dirty, "a range accepted by its clean signature was CPU-dirty");
+    }
+  }
+  running.store(false, std::memory_order_relaxed);
+  faulter.join();
+  uploader.join();
+  Check(accepted != 0 && checked != 0, "the clean signature was never accepted under faults");
+  std::printf("  clean signature under faults: %llu accepted, %llu checked\n",
+              static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(checked));
+  tracker.UntrackMemory(base, size);
+  Release(memory);
+}
+
 void TestRangeDirtiedSignature() {
   MemoryTracker::FaultPolicy policy;
   policy.hot_frames = 1;
@@ -3009,6 +3073,7 @@ int main(int argc, char **argv) {
   TestHotPageSettle();
   TestRangeSignature();
   TestRangeDirtiedSignature();
+  TestCleanSignatureUnderFaults();
   TestRangeSignatureAcrossRegions();
   TestDirtyQueryAndGpuMirror();
   TestCoherenceLogTrackerTransitions();

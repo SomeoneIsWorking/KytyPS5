@@ -1988,7 +1988,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			OwnedCounters::Add(DrawPrep::GetResolveTotals().verify_checks, 1);
 			const auto found = cache.FindBuffer(address, size);
 			if (found != resolved) {
-				DrawPrep::ReportResolveMismatch("buffer", i);
+				DrawPrep::ReportResolveMismatch("buffer", address, size);
 			}
 			prepared.resolved_buffers |= uint64_t {1} << i;
 			prepared.buffer_sources.push_back({address, size, found});
@@ -2252,15 +2252,19 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 
 // KYTY_DRAW_RESOLVE: the descriptor of read binding `slot` from the worker's buffer
 // (BufferCache::ObtainResolvedRead), or false for the normal lookup. With `verify` the buffer is
-// not touched and the caller's normal lookup decides (VerifyResolvedRead). Out of line so
-// RebindBuffers' default path keeps its inlining.
+// not touched, `dirtied` takes the range's RangeDirtiedSignature first, and the caller's normal
+// lookup decides (VerifyResolvedRead). Out of line so RebindBuffers' default path keeps its
+// inlining.
 [[gnu::noinline]] static bool ResolvedReadBinding(RenderContext& context,
                                                   const PreparedBindings::BufferSource& source,
                                                   const ShaderRecompiler::IR::BufferResource& resource,
                                                   ShaderType stage, uint32_t slot,
                                                   uint64_t clean_signature, bool uniform_view,
                                                   bool verify, vk::DescriptorBufferInfo& descriptor,
-                                                  uint32_t& buffer_offset) {
+                                                  uint32_t& buffer_offset, uint64_t& dirtied) {
+	if (verify) {
+		dirtied = context.GetBufferCache().Tracker().RangeDirtiedSignature(source.address, source.size);
+	}
 	std::pair<Buffer*, uint64_t> found;
 	if (!context.GetBufferCache().ObtainResolvedRead(source.address, source.size, source.id,
 	                                                 clean_signature, !verify, found)) {
@@ -2280,13 +2284,22 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	return true;
 }
 
-// Verify mode: the normal lookup's descriptor and offset must equal the resolved ones.
-[[gnu::noinline]] static void VerifyResolvedRead(const vk::DescriptorBufferInfo& resolved,
+// Verify mode: the normal lookup's descriptor and offset must equal the resolved ones, unless a
+// CPU fault on the range landed after the resolved check (`dirtied`): the normal lookup, which
+// runs later, then rightly uploads or streams it.
+[[gnu::noinline]] static void VerifyResolvedRead(const MemoryTracker& tracker,
+                                                 const vk::DescriptorBufferInfo& resolved,
                                                  uint32_t resolved_offset,
                                                  const vk::DescriptorBufferInfo& serial,
-                                                 uint32_t serial_offset, uint32_t slot) {
+                                                 uint32_t serial_offset,
+                                                 const PreparedBindings::BufferSource& source,
+                                                 uint64_t dirtied) {
+	if (tracker.RangeDirtiedSignature(source.address, source.size) != dirtied) {
+		OwnedCounters::Add(DrawPrep::GetResolveTotals().verify_raced, 1);
+		return;
+	}
 	if (serial != resolved || serial_offset != resolved_offset) {
-		DrawPrep::ReportResolveMismatch("read binding", slot);
+		DrawPrep::ReportResolveMismatch("read binding", source.address, source.size);
 	}
 }
 
@@ -2360,13 +2373,14 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const bool uniform_view =
 		    next_uniform < uniform_indices.size() && uniform_indices[next_uniform] == i;
 		next_uniform += uniform_view ? 1u : 0u;
-		bool compare = false;
+		bool     compare          = false;
+		uint64_t resolved_dirtied = 0;
 		if (resolution != nullptr && i < 64u && ((prepared.resolved_buffers >> i) & 1u) != 0 &&
 		    !resource.written && !SyncsImageAliases(resource) &&
 		    DrawPrep::ResolutionHolds(*resolution, Coherence::MakeRange(source.address, source.size)) &&
 		    ResolvedReadBinding(m_context, source, resource, program.stage, i,
 		                        prepared.plan->buffer_clean[i], uniform_view, resolve_verify, resolved,
-		                        resolved_offset)) {
+		                        resolved_offset, resolved_dirtied)) {
 			if (!resolve_verify) {
 				prepared.buffers.push_back(resolved);
 				pack_memory_offset(i, resolved_offset);
@@ -2389,7 +2403,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		                                               program.info.buffers[i], program.stage, i,
 		                                               buffer_offset, written, uniform_view));
 		if (compare) [[unlikely]] {
-			VerifyResolvedRead(resolved, resolved_offset, prepared.buffers.back(), buffer_offset, i);
+			VerifyResolvedRead(cache.Tracker(), resolved, resolved_offset, prepared.buffers.back(),
+			                   buffer_offset, prepared.buffer_sources[i], resolved_dirtied);
 		}
 		pack_memory_offset(i, buffer_offset);
 	}

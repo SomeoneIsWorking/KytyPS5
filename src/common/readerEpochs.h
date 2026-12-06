@@ -17,6 +17,10 @@ public:
 	static constexpr uint32_t MaxReaders = 32;
 	static constexpr uint32_t NoSlot     = MaxReaders;
 
+	// Unique per instance in the process: a reader keys its cached registration on it, since a new
+	// instance can take a destroyed one's address.
+	[[nodiscard]] uint64_t Id() const noexcept { return m_id; }
+
 	// A reader thread's slot, or NoSlot when every slot is taken.
 	[[nodiscard]] uint32_t Register() noexcept {
 		for (uint32_t i = 0; i < MaxReaders; i++) {
@@ -73,6 +77,8 @@ public:
 	}
 
 private:
+	inline static std::atomic<uint64_t> s_next_id {1};
+	const uint64_t                      m_id = s_next_id.fetch_add(1, std::memory_order_relaxed);
 	struct alignas(64) Entered {
 		std::atomic<uint64_t> value {0};
 	};

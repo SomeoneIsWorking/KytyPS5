@@ -1920,6 +1920,7 @@ void Engine::Commit(Slot& slot) {
 	m_summary->Print();
 	DrawRun::PrintSummary();
 	ResolveCensus::PrintSummary();
+	PrintResolveSummary();
 	TexelImageLookup::PrintSummary();
 	XFrameReuse::PrintSummary();
 	CommitStats::StepMark(CommitStats::Step::GapCommitTail);

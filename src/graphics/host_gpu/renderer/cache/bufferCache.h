@@ -173,7 +173,9 @@ public:
 	// `clean_signature` (MemoryTracker::CleanSignature). While the range's signature is still that,
 	// no page of it is CPU-dirty: the normal path would bind `id` at the range's offset with nothing
 	// to upload or stream (TryLeanReadMiss's argument), and this does, touching the buffer when
-	// `apply`. False otherwise: the normal path decides.
+	// `apply`. False otherwise: the normal path decides. Without `apply` (KYTY_DRAW_RESOLVE_VERIFY)
+	// an accepted range is also checked under the region locks: a CPU-dirty page there, with no
+	// fault since the signature was compared, is a mismatch.
 	[[nodiscard]] bool ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
 	                                      uint64_t clean_signature, bool apply,
 	                                      std::pair<Buffer*, uint64_t>& result);

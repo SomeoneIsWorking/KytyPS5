@@ -13,19 +13,43 @@ texture lookups on their hit paths, vertex and index lookups, shader-data packin
 contents, dynamic-state values and packet encoding. The DrawPrep worker that prepared a draw also
 resolves it against a read-only view of the caches and records:
 
-- a journal: the guest ranges it read, the coherence generation it read first, the structure
-  entries and the CPU-fault generation it saw;
+- a journal: the guest ranges it read, the worker-facing log generations it read first, and the
+  region-serial signatures of the ranges it saw clean;
 - actions: the side effects only the resolver may take, in serial order (uploads of CPU-dirty
   ranges, written-range marks, image touches and transitions, stream-buffer space), or `Serial`
   for anything it cannot express (buffer or image creation, joins, BDA, ...);
 - a fragment: the draw's packets in `CommandStream` format, with relocations for what only the
   resolver knows.
 
-At commit the resolver checks the journal once per draw (`Coherence::g_log.Check` over the
-interval since the preparation, the CPU-fault generation), applies the actions with today's
-functions and appends the fragment. A failed check runs today's serial path, so the result is
-exact by construction. The single-writer rule of `CP-PARALLEL-COMMIT.md` holds for every item it
-lists.
+At commit the resolver checks the journal per draw, applies the actions with today's functions
+and appends the fragment. A failed check runs today's serial path, so the result is exact by
+construction. The single-writer rule of `CP-PARALLEL-COMMIT.md` holds for every item it lists.
+
+**Rule for what a worker reads.** A worker may read a piece of state only if every transition of
+it is visible to the commit check after the change, never before:
+
+- either the transition appends to a worker-facing log after the state changed (as
+  `g_structure_log` is appended after the page table), so a worker that read a generation past
+  the entry also reads the new state;
+- or the state is read under a seqlock-like protocol (as `CleanSignature`: the region serial,
+  then the lock free, then the bits).
+
+`Coherence::g_log` does not qualify: its entries are appended before the state change
+(coherenceLog.h). A worker can read generation g+1, then the old image ownership, layout or
+buffer GPU-dirty ranges, and `Check(g+1, now]` still passes. The resolver would then upload stale
+data over a GPU-rendered image and nothing would catch it. The tracker's `FaultMutationEpoch` and
+`TakeDirtiedRanges` also advance before the bits change.
+
+So the stage 4 and 6 transitions that workers read get worker-facing logs appended after the
+change, or seqlocks, before any worker reads that state:
+
+- image registration;
+- GPU ownership;
+- layout;
+- `m_gpu_modified_ranges`.
+
+**Images are mutable** (stage 4). Every `Image` field a worker reads needs a seqlock or atomics.
+`FindView` over a growing view container is otherwise a torn read.
 
 ## Stages
 
@@ -145,7 +169,13 @@ when they end.
 
 KYTY_DRAW_RESOLVE_VERIFY=1|exit: the normal `FindBuffer` and `NativeStorageBuffer` run as well
 and decide; a resolved read binding is not touched. A different buffer, descriptor or offset
-adjustment is a mismatch.
+adjustment is a mismatch. So is a range accepted by its clean signature that has a CPU-dirty page
+under the region locks, unless a fault happened after the comparison (`RangeDirtiedSignature`).
+A read binding whose range took a fault between the resolved check and the normal lookup is not
+compared. The normal lookup runs later and rightly uploads or streams it; such bindings are counted
+as "raced by a fault", 0-2 per replay.
+Focused test: `memory_tracker_tests` (`TestCleanSignatureUnderFaults`: faulting and uploading
+threads against `CleanSignature`/`RangeSignature`).
 
 Cost (aerial-4, GPU thread, 3 runs each): stage 1 33.77-33.88 k instructions per draw, stage 2 off
 34.09-34.16 k, on 32.39-32.56 k. The workers spend about 2.7 k per resolved draw across them
@@ -166,4 +196,7 @@ timing (as they do for the op digest):
 - each stage's shader-data user dwords and flattened SRT.
 
 `DrawResolve digest: ...` is printed at idle in the CP replay, with one digest per part. It is equal
-across runs of one build. Stages 2-6 must keep it equal between `KYTY_DRAW_RESOLVE=0` and `1`.
+across runs of one build. The digest cannot tell which buffer was bound. Buffer extents depend on timing:
+folding them made the digest differ between two runs with resolution off. Verify mode carries that
+check instead. `FindBuffers` compares the buffer id, `RebindBuffers` compares the descriptor (handle,
+offset, range), and an accepted clean range is checked for CPU-dirty pages under the locks. Stages 2-6 must keep it equal between `KYTY_DRAW_RESOLVE=0` and `1`.
