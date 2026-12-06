@@ -214,12 +214,13 @@ bool Upscaler::Upscale(VkCommandBuffer cmd, const UpscaleInput& in, const Defer&
 	const float jitter[2] {options.jitter_sign * in.jitter_uv[0] * static_cast<float>(in.render_width),
 	                       options.jitter_sign * in.jitter_uv[1] * static_cast<float>(in.render_height)};
 	if (S::jitter_reports < 4) {
-		// FSR's convention: the projection is offset by (2 jitter.x / width, -2 jitter.y / height).
+		// FSR offsets clip space by (2 jitter.x / width, -2 jitter.y / height); with row vectors and
+		// w = -z that is m[8] -= 2 jitter.x / width, m[9] += 2 jitter.y / height.
 		S::jitter_reports++;
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "FSR: jitter %.4f %.4f px (pass UV %.6f %.6f); projection offset %.6f %.6f, FSR expects %.6f %.6f\n",
 		    jitter[0], jitter[1], in.jitter_uv[0], in.jitter_uv[1], camera.jitter_ndc[0], camera.jitter_ndc[1],
-		    2.0 * jitter[0] / in.render_width, -2.0 * jitter[1] / in.render_height));
+		    -2.0 * jitter[0] / in.render_width, 2.0 * jitter[1] / in.render_height));
 	}
 
 	ffxDispatchDescUpscale dispatch {};
