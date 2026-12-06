@@ -88,7 +88,7 @@ struct PreparedBindings {
 	// (user dwords and mip-statistics fields filled in, memory offsets zero).
 	DrawPrep::StagePlan*                  plan             = nullptr;
 	bool                                  plan_shader_data = false;
-	// KYTY_DRAW_RESOLVE: bit i, FindBuffers took binding i's buffer from the plan's resolution.
+	// Draw resolution (drawResolve.h): bit i, FindBuffers took binding i's buffer from the plan's resolution.
 	uint64_t                              resolved_buffers = 0;
 };
 

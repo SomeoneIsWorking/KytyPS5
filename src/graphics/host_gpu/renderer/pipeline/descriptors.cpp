@@ -1891,7 +1891,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	const bool verify = use_plan && DrawPrep::BindingsVerifyMode() != 0;
 	const bool prefetch_at_find = cache.CanPrefetchReadBinding(true);
 	const uint64_t unbounded_read_limit = UnboundedReadLimit(m_context.GetGraphics());
-	// KYTY_DRAW_RESOLVE: the buffers the worker found for the plan's ranges.
+	// Draw resolution (drawResolve.h): the buffers the worker found for the plan's ranges.
 	prepared.resolved_buffers = 0;
 	auto* resolution = use_plan && m_binding_plan->buffers.valid &&
 	                           plan->buffer_ids.size() == program.info.buffers.size()
@@ -2250,7 +2250,7 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	std::printf("%s\n", line.c_str());
 }
 
-// KYTY_DRAW_RESOLVE: the descriptor of read binding `slot` from the worker's buffer
+// Draw resolution (drawResolve.h): the descriptor of read binding `slot` from the worker's buffer
 // (BufferCache::ObtainResolvedRead), or false for the normal lookup. With `verify` the buffer is
 // not touched, `dirtied` takes the range's RangeDirtiedSignature first, and the caller's normal
 // lookup decides (VerifyResolvedRead). Out of line so RebindBuffers' default path keeps its
@@ -2268,7 +2268,19 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	std::pair<Buffer*, uint64_t> found;
 	if (!context.GetBufferCache().ObtainResolvedRead(source.address, source.size, source.id,
 	                                                 clean_signature, !verify, found)) {
-		OwnedCounters::Add(DrawPrep::GetResolveTotals().read_unclean, 1);
+		auto& totals = DrawPrep::GetResolveTotals();
+		OwnedCounters::Add(totals.read_unclean, 1);
+		if (verify) {
+			// Why: never seen clean, or seen clean and touched since; and whether the range is
+			// still free of CPU-dirty pages now (a region-serial false positive).
+			OwnedCounters::Add(clean_signature == 0 ? totals.unclean_unseen : totals.unclean_moved, 1);
+			MemoryTracker::DirtyState state;
+			if (context.GetBufferCache().Tracker().QueryDirtyRelaxed(source.address, source.size,
+			                                                         state) &&
+			    !state.cpu) {
+				OwnedCounters::Add(totals.unclean_clean, 1);
+			}
+		}
 		return false;
 	}
 	const auto& graphics = context.GetGraphics();
@@ -2358,7 +2370,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	    uniform_binding != nullptr ? std::span<const uint32_t>(uniform_binding->resources)
 	                               : std::span<const uint32_t>();
 	size_t next_uniform = 0;
-	// KYTY_DRAW_RESOLVE: the read bindings whose buffer FindBuffers took from the resolution.
+	// Draw resolution (drawResolve.h): the read bindings whose buffer FindBuffers took from the resolution.
 	auto* resolution = prepared.resolved_buffers != 0 && m_binding_plan != nullptr
 	                       ? &m_binding_plan->buffers
 	                       : nullptr;
