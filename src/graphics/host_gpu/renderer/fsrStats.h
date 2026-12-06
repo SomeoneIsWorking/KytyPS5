@@ -8,7 +8,7 @@
 // inputs <tagged frames>, <size>, jitter, frame time, camera | FSR descriptor sets | video memory".
 namespace Libs::Graphics::Fsr {
 
-enum class Skip : uint32_t { NoInputs, Format, NoContext, Prepare, Dispatch, Count };
+enum class Skip : uint32_t { NoInputs, NoCamera, Format, NoContext, Prepare, Dispatch, Count };
 
 class PresentStats {
 public:

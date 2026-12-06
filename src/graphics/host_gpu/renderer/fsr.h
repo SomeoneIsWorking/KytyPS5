@@ -19,15 +19,15 @@
 //    On the present thread, in the presenter's command buffer, FSR prepares that frame's depth and
 //    motion vectors and interpolates between the previous presented frame and this one into an
 //    image of the size the picture is presented at (a game frame of another size is first scaled to
-//    it, as its present would; one already at that size is used as it is) in the frame's format with
-//    storage usage. The presenter queues that
-//    image and then the game frame on a FIFO swapchain (FIFO whenever frame generation is asked
-//    for): each is shown for one vblank and the full queue holds the next flip, so 30 rendered
-//    frames fill 60 Hz evenly.
+//    it, as its present would; one already at that size is used as it is) in the frame's format
+//    with storage usage. The presenter queues that image and then the game frame on a FIFO
+//    swapchain (FIFO whenever frame generation is asked for): each is shown for one vblank and the
+//    full queue holds the next flip, so 30 rendered frames fill 60 Hz evenly.
 //  - The whole composited frame is interpolated, HUD included: no HUD-less input, so world-anchored
 //    UI moves with the world in generated frames instead of being held from the real frame.
-//  - A frame without inputs (loading screens, menus drawn without the upscale pass) is shown alone,
-//    without the presenter scaling it (CanGenerate).
+//  - A frame without inputs (loading screens, menus drawn without the upscale pass) or without the
+//    game's camera for that frame (the logo and the title run the upscale pass without one) is
+//    shown alone, without the presenter scaling it (CanGenerate).
 //  - A descriptor set FSR cannot allocate while running turns frame generation off.
 //  Statistics: fsrStats.h.
 

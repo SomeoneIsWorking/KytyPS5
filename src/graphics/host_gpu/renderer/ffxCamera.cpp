@@ -75,6 +75,7 @@ CameraView Camera::Take() {
 		}
 		camera.jitter_ndc[0] = p[8];
 		camera.jitter_ndc[1] = p[9];
+		camera.game          = !CameraRecord::wanted.load(std::memory_order_acquire);
 	}
 	return camera;
 }
