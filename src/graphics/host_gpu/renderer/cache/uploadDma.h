@@ -198,6 +198,9 @@ private:
 	};
 
 	[[nodiscard]] std::optional<uint64_t> Allocate(uint64_t size);
+	// Frees the ranges whose reading tick completed; query_gpu asks the driver for its progress.
+	void                                  Release(bool query_gpu);
+	[[nodiscard]] std::optional<uint64_t> Place(uint64_t size) const;
 	void                                  Worker(std::stop_token stop);
 	void                                  SubmitBatch(std::vector<Job>& jobs);
 

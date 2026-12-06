@@ -165,43 +165,57 @@ vk::Buffer UploadDma::RingHandle() const noexcept {
 	return m_ring->Handle();
 }
 
+void UploadDma::Release(bool query_gpu) {
+	// Ranges whose reading tick completed are free again. That tick waited for the transfer that
+	// wrote them, so both sides are done with them.
+	auto& master = m_scheduler.GetMasterSemaphore();
+	while (!m_spans.empty() && (query_gpu ? m_scheduler.IsFree(m_spans.front().tick)
+	                                      : master.IsFree(m_spans.front().tick))) {
+		m_reuse_tick = std::max(m_reuse_tick, m_spans.front().tick);
+		m_spans.pop_front();
+	}
+}
+
+std::optional<uint64_t> UploadDma::Place(uint64_t size) const {
+	if (m_spans.empty()) {
+		return m_head + size <= m_ring_size ? m_head : 0;
+	}
+	const auto tail = m_spans.front().begin;
+	if (m_head > tail) {
+		// In use: [tail, head). Free: [head, ring) and [0, tail).
+		if (m_head + size <= m_ring_size) {
+			return m_head;
+		}
+		if (size <= tail) {
+			return 0;
+		}
+		return std::nullopt;
+	}
+	if (m_head < tail && m_head + size <= tail) {
+		// In use: [tail, ring) and [0, head). Free: [head, tail).
+		return m_head;
+	}
+	// No room, or head == tail with ranges in use: the ring is full.
+	return std::nullopt;
+}
+
 std::optional<uint64_t> UploadDma::Allocate(uint64_t size) {
 	size = Common::AlignUp(size, Alignment);
 	if (size > m_ring_size) {
 		return std::nullopt;
 	}
-	// Ranges whose reading tick completed are free again. That tick waited for the transfer that
-	// wrote them, so both sides are done with them.
-	while (!m_spans.empty() && m_scheduler.IsFree(m_spans.front().tick)) {
-		m_reuse_tick = std::max(m_reuse_tick, m_spans.front().tick);
-		m_spans.pop_front();
+	// The GPU's progress is queried (a driver call) only when the ranges already known free leave
+	// no room.
+	Release(false);
+	auto placed = Place(size);
+	if (!placed.has_value()) {
+		Release(true);
+		placed = Place(size);
 	}
-	uint64_t offset = 0;
-	if (m_spans.empty()) {
-		offset = m_head + size <= m_ring_size ? m_head : 0;
-	} else {
-		const auto tail = m_spans.front().begin;
-		if (m_head > tail) {
-			// In use: [tail, head). Free: [head, ring) and [0, tail).
-			if (m_head + size <= m_ring_size) {
-				offset = m_head;
-			} else if (size <= tail) {
-				offset = 0;
-			} else {
-				return std::nullopt;
-			}
-		} else if (m_head < tail) {
-			// In use: [tail, ring) and [0, head). Free: [head, tail).
-			if (m_head + size <= tail) {
-				offset = m_head;
-			} else {
-				return std::nullopt;
-			}
-		} else {
-			// head == tail with ranges in use: the ring is full.
-			return std::nullopt;
-		}
+	if (!placed.has_value()) {
+		return std::nullopt;
 	}
+	const auto offset = *placed;
 	m_head          = offset + size;
 	const auto tick = m_scheduler.CurrentTick();
 	if (!m_spans.empty() && m_spans.back().tick == tick && m_spans.back().end == offset) {
