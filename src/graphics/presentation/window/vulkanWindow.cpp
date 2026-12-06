@@ -33,6 +33,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/lowLatency.h"
+#include "graphics/presentation/window/presentTiming.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/xess.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
@@ -1523,6 +1524,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		present_id.pNext     = const_cast<void*>(create_info.pNext);
 		create_info.pNext    = &present_id;
 	}
+	vk::PhysicalDevicePresentWaitFeaturesKHR present_wait {};
+	if (HasExtension(device_extensions, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+		present_wait.presentWait = VK_TRUE;
+		present_wait.pNext       = const_cast<void*>(create_info.pNext);
+		create_info.pNext        = &present_wait;
+	}
 	// RADV (Mesa 26.3) compiles a PS epilog for a depth-writing fragment shader whenever depth test
 	// enable is dynamic (core since Vulkan 1.3), but creates its epilog cache only when the device
 	// enables extendedDynamicState (or GPL / shader objects / some EDS3 states) explicitly: the first
@@ -2339,6 +2346,15 @@ void WindowContext::CreateVulkan() {
 		        HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME))) {
 			device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 			device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+		}
+		// Frame generation's present timing (presentTiming.h): present IDs and waits for them.
+		if (PresentTiming::WantExtensions(HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME),
+		                                  HasExtension(available_extensions, VK_KHR_PRESENT_WAIT_EXTENSION_NAME))) {
+			if (!HasExtension(device_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+				device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+			}
+			device_extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+			graphic_ctx.present_wait_enabled = true;
 		}
 		// Graphics pipeline libraries (KYTY_PIPELINE_LIBRARY, pipeline/pipelineLibrary.h): only
 		// enabled when requested, so the default device is unchanged.

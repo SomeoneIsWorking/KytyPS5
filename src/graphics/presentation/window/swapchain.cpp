@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/frameCapture.h"
 #include "graphics/presentation/window/lowLatency.h"
+#include "graphics/presentation/window/presentTiming.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -274,7 +275,7 @@ class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Recreate, SurfaceLost, Minimized };
 
-	explicit Swapchain(WindowContext& window): m_window(window) {}
+	Swapchain(WindowContext& window, PresentTiming& timing): m_window(window), m_timing(timing) {}
 	~Swapchain();
 	KYTY_CLASS_NO_COPY(Swapchain);
 
@@ -289,7 +290,8 @@ public:
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
-	[[nodiscard]] Status Present();
+	// : a frame generation output (counted apart in the present timing).
+	[[nodiscard]] Status Present(bool generated);
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -312,6 +314,7 @@ private:
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
 
 	WindowContext&   m_window;
+	PresentTiming&   m_timing;
 	vk::SwapchainKHR m_handle = nullptr;
 	vk::Format       m_format = vk::Format::eUndefined;
 	std::atomic_bool m_hdr_supported {false};
@@ -343,7 +346,9 @@ private:
 
 struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
-	    : renderer(*owner.render_context), window(owner), swapchain(owner),
+	    : renderer(*owner.render_context), window(owner),
+	      timing(owner.graphic_ctx.physical_device, owner.graphic_ctx.device, owner.graphic_ctx.present_wait_enabled),
+	      swapchain(owner, timing),
 	      present_scheduler(renderer, owner.graphic_ctx, CommandScheduler::Role::Presenter),
 	      frames(owner, present_scheduler), capture(owner.graphic_ctx, present_scheduler) {
 		EXIT_IF(owner.render_context == nullptr);
@@ -426,6 +431,7 @@ struct Presenter::Impl {
 
 	RenderContext&        renderer;
 	WindowContext&        window;
+	PresentTiming         timing; // before swapchain, which uses it
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
@@ -695,6 +701,7 @@ void Swapchain::Destroy() {
 	}
 	if (m_handle != nullptr) {
 		LowLatency::OnSwapchainDestroyed(static_cast<VkSwapchainKHR>(m_handle));
+		m_timing.Forget(m_handle);
 		graphics.device.destroySwapchainKHR(m_handle, nullptr);
 	}
 
@@ -1272,7 +1279,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	return tick;
 }
 
-Swapchain::Status Swapchain::Present() {
+Swapchain::Status Swapchain::Present(bool generated) {
 	if (m_minimized || m_handle == nullptr) {
 		return Status::Minimized;
 	}
@@ -1289,10 +1296,11 @@ Swapchain::Status Swapchain::Present() {
 	vk::Result result     = vk::Result::eSuccess;
 	// ASTROHYBRID_LOW_LATENCY (lowLatency.h): the presented flip's frame number as present ID.
 	const auto            latency_id = LowLatency::BeginPresent(static_cast<VkSwapchainKHR>(m_handle));
+	const auto            timing_id  = latency_id != 0 ? latency_id : m_timing.NextId();
 	vk::PresentIdKHR      present_id {};
-	if (latency_id != 0) {
+	if (timing_id != 0) {
 		present_id.swapchainCount = 1;
-		present_id.pPresentIds    = &latency_id;
+		present_id.pPresentIds    = &timing_id;
 		present.pNext             = &present_id;
 	}
 	{
@@ -1303,6 +1311,9 @@ Swapchain::Status Swapchain::Present() {
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
 	LowLatency::EndPresent(static_cast<VkSwapchainKHR>(m_handle), latency_id);
+	if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
+		m_timing.Presented(m_handle, timing_id, generated);
+	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -1545,7 +1556,9 @@ Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {
 	output.Configure(graphics, extent, format, vk::ImageUsageFlagBits::eStorage);
 	source.Configure(graphics, extent, format,
 	                 support.drawable ? vk::ImageUsageFlags {vk::ImageUsageFlagBits::eColorAttachment} : vk::ImageUsageFlags {});
+	timing.Collect(present_scheduler, Config::GetVblankFrequency());
 	auto& command = present_scheduler.BeginCommand();
+	timing.Begin(command.Handle(), PresentTiming::Span::Generate);
 	ScaleFrame(command.Handle(), *real, source);
 	source.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 	output.Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
@@ -1557,7 +1570,9 @@ Presenter::Impl::Generated Presenter::Impl::GenerateFrame() {
 	image.hdr    = real->hdr;
 	const bool generated_now =
 	    Fsr::Generate(static_cast<VkCommandBuffer>(command.Handle()), frame_number, image, static_cast<VkImage>(output.image.image));
+	timing.End(command.Handle());
 	const auto tick     = present_scheduler.Submit();
+	timing.Submitted(tick);
 	real->present_tick  = tick;
 	source.present_tick = tick;
 	output.present_tick = tick;
@@ -1649,8 +1664,11 @@ bool Presenter::Impl::PresentSource(Frame* source) {
 				capture.Record(command.Handle(), source->image,
 				               window.loop.presented_frames.load(std::memory_order_relaxed));
 			}
+			timing.Begin(command.Handle(), PresentTiming::Span::Present);
 			swapchain.RecordPresentCommands(command, source, layers[1], draw_system_overlay);
+			timing.End(command.Handle());
 			const auto tick = swapchain.Submit(present_scheduler);
+			timing.Submitted(tick);
 			capture.Submitted(tick);
 			for (auto* frame: {source, layers[0].frame, layers[1].frame}) {
 				if (frame != nullptr) {
@@ -1658,7 +1676,7 @@ bool Presenter::Impl::PresentSource(Frame* source) {
 				}
 			}
 		}
-		status = swapchain.Present();
+		status = swapchain.Present(source == &generated[0] || source == &generated[1]);
 		if (status == Swapchain::Status::Minimized) {
 			return false;
 		}
