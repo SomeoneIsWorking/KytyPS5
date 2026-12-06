@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -743,6 +744,7 @@ bool TextureCache::SafeToSyncIntoBuffer(const Image& image) {
 
 ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first,
                                   uint64_t resident_prefix) {
+	DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::NewImage);
 	if (resident_first != 0 && resident_prefix == 0) {
 		resident_prefix = ResidentPrefixSize(info, resident_first);
 	}
@@ -2696,6 +2698,7 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
 	if (image.info.data.Empty()) {
 		return;
 	}
+	DrawPrep::ResolveCensus::NoteAction(DrawPrep::ResolveCensus::Action::ImageRefresh);
 	TrackImage(id);
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		if (image.IsCpuDirty()) {

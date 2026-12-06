@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/shader.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 #include "kernel/memory.h"
 #include "libs/agc.h"
 
@@ -196,6 +197,7 @@ public:
 		const auto digest   = m_gpu->OpDigest();
 		m_result.digest     = digest.sum;
 		m_result.digest_ops = digest.ops;
+		DrawPrep::ResolveCensus::Report();
 		if (meter != nullptr) {
 			const char* const names[1] = {"replay"};
 			m_result.instructions      = meter->CountsInstructions();

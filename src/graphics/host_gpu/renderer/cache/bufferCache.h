@@ -158,6 +158,7 @@ public:
 	// Budgeted per frame (KYTY_READBACK_EAGER_FLUSHES, default 8; 0 disables).
 	[[nodiscard]] bool TakeEagerFlushRequest(bool in_rendering);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+	[[nodiscard]] const MemoryTracker& Tracker() const noexcept { return m_memory_tracker; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
