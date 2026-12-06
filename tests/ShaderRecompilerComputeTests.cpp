@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/rendererBatch.h"
 #include "common/subsystems.h"
+#include "common/threadInstructionCounter.h"
 #include "common/threads.h"
 #include "gpu_dcc_shaders/gpu_dcc_occlusion_batch_spv.h"
 #include "gpu_dcc_shaders/gpu_dcc_occlusion_spv.h"
@@ -133,10 +134,6 @@
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
 #include <sys/wait.h>
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-#include <linux/perf_event.h>
-#include <sys/syscall.h>
-#endif
 #include <unistd.h>
 #endif
 
@@ -197,45 +194,6 @@ static_assert(!HasPolicyDetileImage<TileManager>);
 static_assert(!HasPolicyTileImageBacking<TileManager>);
 static_assert(BlitHelper::ColorToMsDepthLayout ==
               vk::ImageLayout::eDepthStencilAttachmentOptimal);
-
-// User-space instructions retired by the constructing thread (Linux perf counter); Valid() is
-// false where no counter opens.
-class ThreadInstructionCounter {
- public:
-  ThreadInstructionCounter() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-    perf_event_attr attr{};
-    attr.type = PERF_TYPE_HARDWARE;
-    attr.size = sizeof(attr);
-    attr.config = PERF_COUNT_HW_INSTRUCTIONS;
-    attr.exclude_kernel = 1;
-    attr.exclude_hv = 1;
-    m_fd = static_cast<int>(syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0));
-#endif
-  }
-  ~ThreadInstructionCounter() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-    if (m_fd >= 0) {
-      close(m_fd);
-    }
-#endif
-  }
-  ThreadInstructionCounter(const ThreadInstructionCounter &) = delete;
-  ThreadInstructionCounter &operator=(const ThreadInstructionCounter &) = delete;
-  [[nodiscard]] bool Valid() const { return m_fd >= 0; }
-  [[nodiscard]] uint64_t Read() const {
-    uint64_t value = 0;
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-    if (m_fd < 0 || read(m_fd, &value, sizeof(value)) != static_cast<ssize_t>(sizeof(value))) {
-      return 0;
-    }
-#endif
-    return value;
-  }
-
- private:
-  int m_fd = -1;
-};
 
 struct BufferCacheTestAccess {
   static std::pair<Buffer*, uint64_t> ImageStaging(BufferCache &cache, uint64_t size) {
@@ -4139,7 +4097,7 @@ public:
       }
       auto *recorder = scheduler.Recorder();
       auto &run_totals = DrawRun::GetTotals();
-      const ThreadInstructionCounter instructions;
+      const Common::ThreadInstructionCounter instructions;
       constexpr int rounds = 5;
       double best_cp = 1e30;
       double best_busy = 0;

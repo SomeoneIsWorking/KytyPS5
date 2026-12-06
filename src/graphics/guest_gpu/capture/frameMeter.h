@@ -5,9 +5,12 @@
 // replay (cpReplay.h): the GPU thread's CpGaps ledger for the frame (KYTY_CP_GAP_STATS=1) and the
 // user-space instructions the GPU thread retired in it (perf_event, instructions:u).
 
+#include "common/threadInstructionCounter.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -43,8 +46,10 @@ private:
 	std::vector<FrameRecord> m_frames;
 	size_t                   m_keep    = 0;
 	uint32_t                 m_phase   = 0;
-	int                      m_counter = -2; // perf_event descriptor; -2 not opened yet, -1 failed
-	uint64_t                 m_last    = 0;
+	// Opened by the GPU thread's first frame, which the counter belongs to.
+	std::unique_ptr<Common::ThreadInstructionCounter> m_counter;
+	std::atomic<bool>                                 m_counts {false};
+	uint64_t                                          m_last = 0;
 };
 
 } // namespace Libs::Graphics::CpCapture
