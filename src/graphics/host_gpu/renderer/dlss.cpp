@@ -1,8 +1,10 @@
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
+#include "graphics/host_gpu/renderer/fsrUpscale.h"
 #include "graphics/host_gpu/renderer/xess.h"
 
+#include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -10,16 +12,6 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
-
-#if KYTY_FFX
-#ifndef _WINDOWS
-#define _WINDOWS
-#endif
-#include <ffx_api.h>
-#include <ffx_api_loader.h>
-#include <ffx_upscale.h>
-#include <vk/ffx_api_vk.h>
-#endif
 
 #if KYTY_NGX
 #include <nvsdk_ngx_helpers_vk.h>
@@ -312,7 +304,7 @@ bool Fail(State& s, Fallback reason) {
 
 } // namespace
 
-void RenderExecutor::NoteFrameGenCamera(const PreparedBindings& stage) {
+void RenderExecutor::NoteCamera(const PreparedBindings& stage) {
 	if (!FrameGen::CameraWanted()) {
 		return;
 	}
@@ -439,7 +431,7 @@ ImageId RenderExecutor::UpscalerDepthFor(ImageId color) const {
 }
 
 void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, ImageId depth) {
-	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::Requested() && !Xess::Requested()) ||
+	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::UpscaleRequested() && !Xess::Requested()) ||
 	    !depth) {
 		return;
 	}

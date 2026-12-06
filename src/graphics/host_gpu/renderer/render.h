@@ -1187,16 +1187,16 @@ private:
 	void NoteDlssTargets(std::span<const RenderColorInfo> colors, ImageId depth);
 	[[nodiscard]] bool TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
 	                                  ImageId output);
-	// ASTROHYBRID_FSR (dlss.h): the same pass replaced by AMD FSR (true: recorded, the draw is done).
+	// ASTROHYBRID_FSR (fsrUpscale.h): the same pass replaced by AMD FSR (true: recorded, the draw is done).
 	[[nodiscard]] bool TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output);
 	// The depth attachment last drawn together with `color` (NoteDlssTargets), or none.
 	[[nodiscard]] ImageId UpscalerDepthFor(ImageId color) const;
 	// ASTROHYBRID_XESS (xess.h): the same pass replaced by XeSS Super Resolution.
 	[[nodiscard]] bool TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
 	                                  ImageId output);
-	// ASTROHYBRID_DLSSG (frameGen.h): the camera from a draw's bound constants, and the frame's
-	// depth, motion vectors and constants at the temporal upscale pass.
-	void NoteFrameGenCamera(const PreparedBindings& stage);
+	// Frame generation (frameGen.h) and FSR upscaling (fsrUpscale.h): the camera from a draw's bound
+	// constants, and the frame's depth, motion vectors and constants at the temporal upscale pass.
+	void NoteCamera(const PreparedBindings& stage);
 	void TagFrameGen(CommandBuffer& buffer, PreparedBindings& pixel);
 	void                      ResetBindings();
 	// `site` names the caller's stage and table kind; it only selects the entry checked first.

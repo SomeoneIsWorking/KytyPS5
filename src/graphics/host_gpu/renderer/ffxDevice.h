@@ -7,13 +7,13 @@
 #include <cstdint>
 #include <vulkan/vulkan_core.h>
 
-#if KYTY_FFX_FRAMEGEN
+#if KYTY_FFX
 #include <ffx_api.h>
 #include <ffx_api_types.h>
 #include <vk/ffx_api_vk.h>
 #endif
 
-// Kyty's device as AMD FSR 3.1 (3rdparty/FidelityFX-SDK, KYTY_FFX_FRAMEGEN) sees it: what the device enabled
+// Kyty's device as AMD FSR 3.1 (3rdparty/FidelityFX-SDK, KYTY_FFX) sees it: what the device enabled
 // (FSR's backend picks its shader variants from it), the FFX Vulkan backend description, and the
 // images FSR reads, made on the same device.
 namespace Libs::Graphics::Ffx {
@@ -50,7 +50,7 @@ public:
 	                      uint32_t height);
 };
 
-#if KYTY_FFX_FRAMEGEN
+#if KYTY_FFX
 // The backend description for an FFX context: Kyty's device, its enabled extensions and features, and
 // DeviceFunctions. `backend.header` heads the chain; the object stays put while the chain is used.
 struct Backend {

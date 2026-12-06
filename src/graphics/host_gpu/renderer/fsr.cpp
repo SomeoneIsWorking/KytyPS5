@@ -13,7 +13,7 @@
 #include <mutex>
 #include <vector>
 
-#if KYTY_FFX_FRAMEGEN
+#if KYTY_FFX
 #include <ffx_framegeneration.h>
 #endif
 
@@ -23,10 +23,10 @@ bool FrameGenRequested() {
 	return Config::GetFsrOptions().frame_generation;
 }
 
-#if !KYTY_FFX_FRAMEGEN
+#if !KYTY_FFX
 
 void OnDeviceReady() {
-	Log::WriteToConsoleAndLog(fmt::sprintf("FSR FG: %s\n", FrameGenRequested() ? "not built in (KYTY_FFX_FRAMEGEN)" : "off"));
+	Log::WriteToConsoleAndLog(fmt::sprintf("FSR FG: %s\n", FrameGenRequested() ? "not built in (KYTY_FFX)" : "off"));
 }
 bool FrameGenActive() {
 	return false;

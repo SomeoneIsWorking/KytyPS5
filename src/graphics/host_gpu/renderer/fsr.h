@@ -7,7 +7,7 @@
 #include <vulkan/vulkan_core.h>
 
 // AMD FSR 3.1 frame generation (frame interpolation and optical flow), built from source with the
-// renderer (3rdparty/FidelityFX-SDK, our fork; KYTY_FFX_FRAMEGEN) and called directly: no runtime library is
+// renderer (3rdparty/FidelityFX-SDK, our fork; KYTY_FFX) and called directly: no runtime library is
 // loaded and AMD's frame-interpolation swapchain is not used.
 //
 // Config::FsrOptions::frame_generation (ASTROHYBRID_FSRFG=1; off with ASTROHYBRID_DLSSG=1): one

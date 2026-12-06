@@ -27,7 +27,7 @@
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/xess.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
-#include "graphics/host_gpu/renderer/fsr.h"
+#include "graphics/host_gpu/renderer/fsrUpscale.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
@@ -4179,23 +4179,23 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	CommitStats::StepMark(CommitStats::Step::LateCheck);
 
-	// ASTROHYBRID_DLSS (dlss.h), ASTROHYBRID_FSR (dlss.h) and ASTROHYBRID_XESS (xess.h): depth
+	// ASTROHYBRID_DLSS (dlss.h), ASTROHYBRID_FSR (fsrUpscale.h) and ASTROHYBRID_XESS (xess.h): depth
 	// attachments by colour target, and the game's temporal upscale replaced by DLSS, FSR or XeSS
 	// (one of them, in that order). A replaced draw records nothing else; like a skipped one
 	// (KYTY_PIPELINE_SKIP below) no run record may be continued across it.
-	if (Dlss::Requested() || FrameGen::Requested() || Fsr::Requested() || Xess::Requested())
+	if (Dlss::Requested() || FrameGen::Requested() || Fsr::UpscaleRequested() || Xess::Requested())
 	    [[unlikely]] {
 		NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
 		                state.depth_info.image_id);
-		if (FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
-			NoteFrameGenCamera(*bindings.pixel);
+		if (state.ps_active && bindings.pixel.has_value()) {
+			NoteCamera(*bindings.pixel);
 			TagFrameGen(buffer, *bindings.pixel);
 		}
 		if (state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
 		    ((Dlss::Requested() && TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
-		     (!Dlss::Requested() && Fsr::Requested() &&
+		     (!Dlss::Requested() && Fsr::UpscaleRequested() &&
 		      TryFsrUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
-		     (!Dlss::Requested() && !Fsr::Requested() && Xess::Requested() &&
+		     (!Dlss::Requested() && !Fsr::UpscaleRequested() && Xess::Requested() &&
 		      TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
 			m_run.valid        = false;
 			m_run_active       = false;
