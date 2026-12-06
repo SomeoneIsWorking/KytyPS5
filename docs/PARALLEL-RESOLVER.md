@@ -44,7 +44,7 @@ From `docs/issues/0005` (PC frame budget, 2026-12-05) and `CP-PARALLEL-COMMIT.md
 | Recorder replay | ~45 % of the resolver's busy time (~13 ms) | CP-PARALLEL-COMMIT.md |
 | Sequencer | parse ~13-20 % busy, rest waiting for window space | both |
 | GPU | 83-87 % busy at 31-32 fps (~27 ms of GPU work per frame) | issue 0005, PC baseline table |
-| Guest command buffers | ~50-55 per frame (G-buffer ~14, shadows ~8) | task brief |
+| Guest command buffers | 8 submits per frame: 3 compute ACBs, 5 flat graphics DCBs (no IB calls or chains); the ~50-55 counted before were host flushes | aerial-4 event decode, 2026-12-06 |
 
 **Ceiling.** Removing the CP bound entirely runs the PC into the GPU at about 1000/27 ≈ 37 fps:
 +8 to +15 % over 31.6-34 fps. Every stage below is capped there until the GPU frame shrinks
@@ -90,10 +90,19 @@ dispatches are fences there, a few to tens of draws apart, and each boundary cos
 loses render-instance continuity. Fences that only write guest memory or record GPU work go to the
 write log instead.
 
-Size: ~5,000 draws over ~52 submissions is ~96 draws per submission on average. Not measured: how
-many submissions hold a lockstep op, and where. If most G-buffer submissions open with a
-`WAIT_REG_MEM` on a label of the previous one, the speculated unit is the rest after it, which
-needs stage 5. Stage 0 measures this first (9.1).
+Size (aerial-4 event decode, 2026-12-06): the five graphics DCBs per frame come from the game's
+DrawThread workers, 48 MiB apart from 0x504002500. By draw count (pass names inferred):
+
+| DCB | pass | draws | waits (`WAIT_REG_MEM`, at draw) |
+|---|---|---|---|
+| 0x507 | prepass, G-buffer | 1,401 | first 22 draws only |
+| 0x50d | rest of the G-buffer, grass | 1,399 | none until draw 1,396 |
+| 0x510 | decals | 11 | |
+| 0x50a | shadows | 1,604 | 0, 298, 849, 1,594 |
+| 0x504 | lighting, post, UI, flip | 562 | 152 |
+
+About 88% of draws sit in five long wait-free runs. A unit is therefore a wait-free run inside a
+DCB, from hundreds to about 1,400 draws, not a whole submission of ~96.
 
 ### 3.2 Dispatch
 
@@ -119,8 +128,8 @@ sequencer ──ops──▶ op ring (multi-reader) ──▶ committer: units i
 - **DrawPrep window.** Slots are published in order (`Engine::Publish`) and committed in order
   (`Engine::CommitHead`). A runner consumes its unit's slots by position: they keep their
   preparation and certificate, and are retired when the committer passes the unit. The window must
-  cover N+1 units: `KYTY_DRAW_PREP_WINDOW` is capped at 1024 (`drawPrep.cpp`), enough for N=3 at
-  ~96 draws per unit, not for the largest G-buffer submissions (guess: several hundred draws).
+  cover N+1 units: `KYTY_DRAW_PREP_WINDOW` is capped at 1024 (`drawPrep.cpp`), smaller than each
+  of the two largest units (1,401 and 1,604 draws), so slots need per-unit ownership.
   Runners must not block the sequencer: a unit that does not fit is not speculated.
 - **Commit order.** The committer runs the GPU thread's loop unchanged (`GuestGpu::ThreadRun`
   picks queues round-robin, runs service commands and compute slices). When the graphics queue's
@@ -494,8 +503,8 @@ When the committer reaches a speculated unit u (in `ResolveSubmission`, at its f
 Cost on the committer per adopted draw (guess, to be measured in stage 1): ~30-60 journal
 entries (11 textures, targets, V# buffers, pages) at a few ns each, ~10-30 log entries applied,
 and the segment copy (~200 bytes per draw). That is ~0.5-1.2 us against ~5.8 us. The per-unit
-fixed cost (log check, stitch, submits) is guessed at 10-40 us, about 1-2 ms per frame at 52
-units.
+fixed cost (log check, stitch, submits) is guessed at 10-40 us, under 0.5 ms per frame at the
+five to ten units a frame has.
 
 ## 7. Stitching at unit boundaries
 
