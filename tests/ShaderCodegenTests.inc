@@ -1271,15 +1271,15 @@ void CheckLodStatsPlainVariant() {
 }
 
 // Buffer and scalar-buffer loads that straddle the end of a guest descriptor range whose size is
-// not a multiple of 4 bytes, with the shader's bounds check and with the device's
-// robustBufferAccess2 check. Out-of-range dwords (any byte past the range) must read 0, and so
-// must every byte and short of the dword that is only partly inside.
+// not a multiple of 4 bytes, with the shader's bounds check as branches, as selects after an
+// unconditional load (KYTY_BUFFER_BOUNDS_SELECT) and with the device's robustBufferAccess2 check
+// (a 1-byte robustness alignment only). Out-of-range dwords (any byte past the range) must read 0,
+// and so must every byte and short of the dword that is only partly inside.
 void CheckRobustBufferLoads(VulkanHarness *vulkan) {
   constexpr const char *name = "CodegenRobustBufferLoads";
   using O = ShaderOpcode;
-  if (vulkan->RobustStorageAlignment() != 1u) {
-    std::printf("[codegen] %-32s skipped (robustStorageBufferAccessSizeAlignment %u)\n", name,
-                static_cast<u32>(vulkan->RobustStorageAlignment()));
+  if (vulkan->RobustStorageAlignment() == 0u) {
+    std::printf("[codegen] %-32s skipped (no robustBufferAccess2)\n", name);
     return;
   }
   constexpr u32 Lanes = 16;
@@ -1365,11 +1365,17 @@ void CheckRobustBufferLoads(VulkanHarness *vulkan) {
   }
   CodegenOptions device = GetCodegenOptions();
   device.robust_buffer_loads = true;
-  CodegenOptions shader = device;
-  shader.robust_buffer_loads = false;
+  device.buffer_bounds_select = true;
+  CodegenOptions select = device;
+  select.robust_buffer_loads = false;
+  CodegenOptions shader = select;
+  shader.buffer_bounds_select = false;
+  const bool device_checks = vulkan->RobustStorageAlignment() == 1u;
   std::vector<u32> device_spirv;
+  std::vector<u32> select_spirv;
   std::vector<u32> shader_spirv;
   std::vector<u32> device_words;
+  std::vector<u32> select_words;
   std::vector<u32> shader_words;
   // The host binds storage buffers in whole dwords (descriptors.cpp NativeStorageBuffer):
   // NVIDIA returns data for a dword only partly inside the range despite reporting a 1-byte
@@ -1377,21 +1383,35 @@ void CheckRobustBufferLoads(VulkanHarness *vulkan) {
   // use native 8/16-bit storage views, whose OpArrayLength counts bytes or shorts, so with the
   // unrounded range the shader check would return the short at byte 4 * (Data + 8).
   test.storage_buffer_range_bytes = RangeBytes & ~3u;
-  {
+  if (device_checks) {
     ScopedCodegenOptions scope(device);
     device_words = RunCollect(vulkan, test, Data, &device_spirv);
+  }
+  {
+    ScopedCodegenOptions scope(select);
+    select_words = RunCollect(vulkan, test, Data, &select_spirv);
   }
   {
     ScopedCodegenOptions scope(shader);
     shader_words = RunCollect(vulkan, test, Data, &shader_spirv);
   }
   RequireEqualWords(name, "shader-checked loads", expected, shader_words);
-  RequireEqualWords(name, "device-checked loads", expected, device_words);
-  std::printf("[codegen] %-32s ok (OpArrayLength %zu -> %zu, OpBranchConditional %zu -> %zu)\n",
-              name, CountSpirv(shader_spirv, "OpArrayLength"),
-              CountSpirv(device_spirv, "OpArrayLength"),
+  RequireEqualWords(name, "selected loads", expected, select_words);
+  if (device_checks) {
+    RequireEqualWords(name, "device-checked loads", expected, device_words);
+  } else {
+    // Without the device's own check, the selects keep the shader's check but not its branches.
+    Require(name, "select branches",
+            CountSpirv(select_spirv, "OpBranchConditional") <
+                CountSpirv(shader_spirv, "OpBranchConditional"),
+            "selected loads kept their bounds-check branches");
+  }
+  std::printf("[codegen] %-32s ok (OpBranchConditional shader %zu, select %zu, device %s)\n", name,
               CountSpirv(shader_spirv, "OpBranchConditional"),
-              CountSpirv(device_spirv, "OpBranchConditional"));
+              CountSpirv(select_spirv, "OpBranchConditional"),
+              device_checks
+                  ? std::to_string(CountSpirv(device_spirv, "OpBranchConditional")).c_str()
+                  : "not run");
 }
 
 // Random finite f32 with a moderate exponent, so products and sums stay normal.
