@@ -29,7 +29,7 @@
 //  - sampler handles: permanent (the sampler cache never evicts);
 //  - shader-data user dwords and mip-statistics fields, texture memo hashes, program flags, the
 //    target export mapping: pure.
-// A preparing thread never calls into the buffer or texture cache (except KYTY_DRAW_RESOLVE's
+// A preparing thread never calls into the buffer or texture cache (except the draw resolution's
 // BufferCache::FindBufferShared, drawResolve.h), the tracker, the scheduler or
 // Vulkan objects, never writes a shared memo and never exits or logs: where the serial code would,
 // it leaves the item to the command processor, which runs today's code in order. Every side effect
@@ -133,7 +133,7 @@ struct StagePlan {
 	// P4b-2: the memo entry tag found for every image binding's key (0: none).
 	bool                  texture_tags_valid = false;
 	std::vector<uint64_t> texture_tags;
-	// KYTY_DRAW_RESOLVE (drawResolve.h): per range, the buffer covering it (no id: left to the
+	// Draw resolution (drawResolve.h): per range, the buffer covering it (no id: left to the
 	// command processor) and MemoryTracker::CleanSignature of the range (0: not seen clean).
 	// Valid with BindingPlan::buffers.
 	std::vector<Common::SlotId> buffer_ids;
@@ -178,7 +178,7 @@ struct DynamicViewportPlan {
 	std::array<ScissorRect, MaxViewports>   scissors {};
 };
 
-// KYTY_DRAW_RESOLVE: the journal of the stages' buffer lookups (drawResolve.h).
+// Draw resolution (drawResolve.h): the journal of the stages' buffer lookups (drawResolve.h).
 struct BufferResolution {
 	// Preparing thread: Coherence::g_structure_log's generation before the first lookup, and the
 	// ranges of every binding it found a buffer for (sorted, merged).
@@ -254,7 +254,7 @@ struct BindingPlanContext {
 	SamplerCache*             samplers     = nullptr;
 	const GraphicContext*     graphics     = nullptr;
 	const TextureBindingMemo* texture_memo = nullptr; // FindHint only
-	const BufferCache*        buffers      = nullptr; // KYTY_DRAW_RESOLVE: FindBufferShared only
+	const BufferCache*        buffers      = nullptr; // Draw resolution (drawResolve.h): FindBufferShared only
 };
 
 // The plan of a draw whose preparation succeeded (prepared.ok), on the preparing thread, from the

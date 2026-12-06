@@ -1067,7 +1067,7 @@ void HashForRepeatTrace(Engine::Slot& slot) {
 }
 
 // After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan, and
-// on a DrawPrep#k thread (`resolve`) its buffer lookups (KYTY_DRAW_RESOLVE).
+// on a DrawPrep#k thread (`resolve`) its buffer lookups (drawResolve.h).
 void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context, bool resolve) {
 	if (slot.kind == DrawKind::Dispatch) {
 		return;
@@ -1082,7 +1082,7 @@ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context, bool re
 	ComputeBindingPlan(context, slot.registers,
 	                   slot.kind == DrawKind::Index ? &slot.index_args : nullptr, slot.prepared,
 	                   slot.plan);
-	if (resolve && ResolveEnabled()) {
+	if (resolve) {
 		ResolveBuffers(context, slot.plan);
 	}
 }

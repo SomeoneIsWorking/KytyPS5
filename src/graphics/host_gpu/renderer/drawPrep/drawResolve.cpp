@@ -65,14 +65,6 @@ void ResolveStage(const BufferCache& cache, uint64_t read_limit, StagePlan& stag
 
 } // namespace
 
-bool ResolveEnabled() {
-	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
-	return Common::Once(enabled_once, [] {
-		       const auto* value = std::getenv("KYTY_DRAW_RESOLVE");
-		       return int64_t {value != nullptr && std::strcmp(value, "1") == 0 ? 1 : 0};
-	       }) != 0;
-}
-
 int ResolveVerifyMode() {
 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
 	return static_cast<int>(Common::Once(mode_once, [] {
@@ -172,7 +164,8 @@ namespace {
 
 struct ResolveCounts {
 	uint64_t looked_up = 0, found = 0, find_taken = 0, read_taken = 0, structure_stale = 0,
-	         read_unclean = 0, verify_checks = 0, verify_mismatches = 0, verify_raced = 0;
+	         read_unclean = 0, verify_checks = 0, verify_mismatches = 0, verify_raced = 0,
+	         unclean_unseen = 0, unclean_moved = 0, unclean_clean = 0;
 };
 
 ResolveCounts LoadTotals() {
@@ -183,19 +176,23 @@ ResolveCounts LoadTotals() {
 	        load(g_totals.find_taken),    load(g_totals.read_taken),
 	        load(g_totals.structure_stale), load(g_totals.read_unclean),
 	        load(g_totals.verify_checks), load(g_totals.verify_mismatches),
-	        load(g_totals.verify_raced)};
+	        load(g_totals.verify_raced),    load(g_totals.unclean_unseen),
+	        load(g_totals.unclean_moved),   load(g_totals.unclean_clean)};
 }
 
 void PrintCounts(const char* label, const ResolveCounts& now, const ResolveCounts& since) {
 	std::printf("DrawResolve adoption%s: %" PRIu64 " ranges looked up, %" PRIu64 " found, %" PRIu64
 	            " taken by FindBuffers, %" PRIu64 " bound as reads, %" PRIu64
 	            " structure-stale, %" PRIu64 " not clean; verify %" PRIu64 " checks, %" PRIu64
-	            " mismatches, %" PRIu64 " raced by a fault\n",
+	            " mismatches, %" PRIu64 " raced by a fault; not clean: %" PRIu64 " unseen, %" PRIu64
+	            " moved, %" PRIu64 " clean at commit\n",
 	            label, now.looked_up - since.looked_up, now.found - since.found,
 	            now.find_taken - since.find_taken, now.read_taken - since.read_taken,
 	            now.structure_stale - since.structure_stale, now.read_unclean - since.read_unclean,
 	            now.verify_checks - since.verify_checks,
-	            now.verify_mismatches - since.verify_mismatches, now.verify_raced - since.verify_raced);
+	            now.verify_mismatches - since.verify_mismatches, now.verify_raced - since.verify_raced,
+	            now.unclean_unseen - since.unclean_unseen, now.unclean_moved - since.unclean_moved,
+	            now.unclean_clean - since.unclean_clean);
 }
 
 constexpr uint64_t SummaryIntervalNs = 10'000'000'000ull;
@@ -203,6 +200,7 @@ constexpr uint64_t SummaryIntervalNs = 10'000'000'000ull;
 // Command processor only.
 struct Summary {
 	uint64_t      last_ns = 0;
+	uint32_t      calls   = 0;
 	ResolveCounts last;
 };
 Summary g_summary;
@@ -210,14 +208,12 @@ Summary g_summary;
 } // namespace
 
 void ReportResolveTotals() {
-	if (!ResolveEnabled()) {
-		return;
-	}
 	PrintCounts("", LoadTotals(), ResolveCounts {});
 }
 
 void PrintResolveSummary() {
-	if (!ResolveEnabled()) {
+	// The clock is read every 256th call (once per draw; the line is due every 10 s).
+	if (g_summary.last_ns != 0 && (++g_summary.calls & 255u) != 0) {
 		return;
 	}
 	const auto now_ns = PaceLog::NowNs();

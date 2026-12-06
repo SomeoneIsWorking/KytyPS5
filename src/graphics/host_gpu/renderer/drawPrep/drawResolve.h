@@ -6,7 +6,7 @@
 #include <atomic>
 #include <cstdint>
 
-// KYTY_DRAW_RESOLVE=1 (default off; docs/DRAW-RESOLVE.md, stage 2): the DrawPrep worker that
+// Draw resolution (docs/DRAW-RESOLVE.md, stage 2): the DrawPrep worker that
 // planned a draw's bindings also looks up the buffer covering each V# range
 // (BufferCache::FindBufferShared), with Coherence::g_structure_log's generation read first, and
 // the range's MemoryTracker::CleanSignature. The command processor takes a looked-up buffer in
@@ -28,7 +28,6 @@ struct BindingPlan;
 struct BufferResolution;
 struct BindingPlanContext;
 
-[[nodiscard]] bool ResolveEnabled();
 // 0 off, 1 count/log, 2 exit on the first mismatch.
 [[nodiscard]] int ResolveVerifyMode();
 
@@ -43,6 +42,11 @@ struct ResolveTotals {
 	std::atomic<uint64_t> verify_checks {0};
 	std::atomic<uint64_t> verify_mismatches {0};
 	std::atomic<uint64_t> verify_raced {0}; // a CPU fault after the resolved check: not compared
+	// Verify mode, of read_unclean: no clean signature from the worker, or one that moved since;
+	// and those with no CPU-dirty page at the command processor (region-serial false positives).
+	std::atomic<uint64_t> unclean_unseen {0};
+	std::atomic<uint64_t> unclean_moved {0};
+	std::atomic<uint64_t> unclean_clean {0};
 };
 [[nodiscard]] ResolveTotals& GetResolveTotals();
 

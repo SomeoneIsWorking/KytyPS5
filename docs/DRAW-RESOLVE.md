@@ -1,7 +1,7 @@
 # Draw resolution on the DrawPrep workers
 
 Status: stages 0 (census), 1 (concurrent-read groundwork, resolution digest) and 2 (buffer
-lookups on the workers, `KYTY_DRAW_RESOLVE=1`, default off) built. Read `CP-PARALLEL-COMMIT.md`
+lookups on the workers, always on) built. Read `CP-PARALLEL-COMMIT.md`
 first. This extends its last design, "speculative decisions on the DrawPrep workers, certified at
 commit", from programs and binding plans to a draw's binding resolution.
 
@@ -125,7 +125,10 @@ astrobot-linux).
 
 ## Buffer lookups on the workers (stage 2)
 
-`KYTY_DRAW_RESOLVE=1` (drawPrep/drawResolve.h). Default off.
+drawPrep/drawResolve.h. Always on for preparations made on DrawPrep#k threads. There is no off
+switch, so no second path exists beside the normal lookup, which every binding the resolution
+does not cover takes. It became the default after the in-game measurement: 4.2% fewer CP
+instructions per present, 0 verify mismatches, and TSan clean (plan 0011).
 
 **Worker.** The DrawPrep#k thread that computed a draw's binding plan then calls `ResolveBuffers`,
 inside the buffer cache's reader scope (`BufferCache::Readers()`). It does the following:
@@ -174,13 +177,20 @@ under the region locks, unless a fault happened after the comparison (`RangeDirt
 A read binding whose range took a fault between the resolved check and the normal lookup is not
 compared. The normal lookup runs later and rightly uploads or streams it; such bindings are counted
 as "raced by a fault", 0-2 per replay.
+Verify mode also sorts the read bindings that fell back as not clean: "unseen" (the worker never
+saw the range clean), "moved" (seen clean, its signature changed by commit) and "clean at commit"
+(no page CPU-dirty when the normal path looks, so the fallback found nothing to upload). On aerial-4
+427,592 fell back (396,634 unseen, 30,958 moved); 47,097 of them (11%) were clean at commit.
 Focused test: `memory_tracker_tests` (`TestCleanSignatureUnderFaults`: faulting and uploading
 threads against `CleanSignature`/`RangeSignature`).
 
-Cost (aerial-4, GPU thread, 3 runs each): stage 1 33.77-33.88 k instructions per draw, stage 2 off
-34.09-34.16 k, on 32.39-32.56 k. The workers spend about 2.7 k per resolved draw across them
-(`FindBufferShared` 1.0 k, `CleanSignature` 0.55 k, sorting the ranges 0.2 k).
-`DrawResolve adoption: ...` is printed at idle in the CP replay.
+Cost (aerial-4, GPU thread, 3 runs each, measured while it had a switch): stage 1 33.77-33.88 k
+instructions per draw, stage 2 off 34.09-34.16 k, on 32.39-32.56 k.
+Always on, interleaved with the switched build turned on (2 x 2 runs each): 32.58-32.64 k against
+32.70-33.04 k. The workers spend about 2.7 k per resolved draw across them (`FindBufferShared`
+1.0 k, `CleanSignature` 0.55 k, sorting the ranges 0.2 k).
+`DrawResolve adoption: ...` is printed at idle in the CP replay, and `DrawResolve adoption 10s: ...`
+every 10 s from the commit path.
 
 ## Resolution digest
 
@@ -199,4 +209,6 @@ timing (as they do for the op digest):
 across runs of one build. The digest cannot tell which buffer was bound. Buffer extents depend on timing:
 folding them made the digest differ between two runs with resolution off. Verify mode carries that
 check instead. `FindBuffers` compares the buffer id, `RebindBuffers` compares the descriptor (handle,
-offset, range), and an accepted clean range is checked for CPU-dirty pages under the locks. Stages 2-6 must keep it equal between `KYTY_DRAW_RESOLVE=0` and `1`.
+offset, range), and an accepted clean range is checked for CPU-dirty pages under the locks. Each
+later stage must keep it equal to the previous stage's build (`4b7588c68e63f42d` on aerial-4), and
+to its own switch's off state while it has one.
