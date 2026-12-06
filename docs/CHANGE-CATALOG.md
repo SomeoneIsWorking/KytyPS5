@@ -11638,6 +11638,15 @@ Tests: `CodegenRobustBufferLoads` checks the select arm on any robustBufferAcces
 equal to the branching arm, fewer `OpBranchConditional`); the program-cache tests cover the new
 option and host field.
 
+### 2. pipeline: the shader dump writes each translated variant's SPIR-V
+
+Commit: `feat(pipeline): ASTROHYBRID_SHADER_DUMP writes the SPIR-V of each variant` · **Tests/build**
+
+`ASTROHYBRID_SHADER_DUMP` wrote the guest code, its disassembly and its wave size; it now also writes
+`<stage>_<hash>.<variant>.spv`, the SPIR-V as compiled for the device (variant: a hash of its bytes),
+so RADV's own statistics (`RADV_DEBUG=shaderstats`) can be taken on the game's real translation
+instead of a corpus run with null resources. Diagnostic only, default off.
+
 ## Complete U59 file delta from shared base
 
 Added/modified/deleted paths are listed below. This includes implementation, tests,
