@@ -294,6 +294,34 @@ bool MemoryTracker::QueryCpuDirtyRelaxed(uint64_t vaddr, uint64_t size, bool& di
 	return true;
 }
 
+uint64_t MemoryTracker::CleanSignature(uint64_t vaddr, uint64_t size) const noexcept {
+	if (size == 0 || vaddr >= TRACKER_ADDRESS_SIZE || size > TRACKER_ADDRESS_SIZE - vaddr) {
+		return 0;
+	}
+	uint64_t sum       = 0;
+	uint64_t remaining = size;
+	uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+	uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+	while (remaining != 0) {
+		const auto  bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+		const auto* manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			return 0;
+		}
+		// A transition whose serial advance is in `serial` still holds the lock, or has published
+		// its bits by the time the lock reads free.
+		const auto serial = manager->Serial();
+		if (!manager->lock.Free() || manager->IsCpuModifiedRelaxed(offset, bytes)) {
+			return 0;
+		}
+		sum += serial;
+		remaining -= bytes;
+		offset = 0;
+		index++;
+	}
+	return sum;
+}
+
 bool MemoryTracker::IsRegionGpuModifiedRelaxed(uint64_t vaddr, uint64_t size) const {
 	ValidateRange(vaddr, size);
 	uint64_t remaining = size;

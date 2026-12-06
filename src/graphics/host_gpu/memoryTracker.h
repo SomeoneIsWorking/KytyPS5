@@ -126,6 +126,12 @@ public:
 	[[nodiscard]] uint64_t RangeSignature(uint64_t vaddr, uint64_t size) const noexcept {
 		return SumRegions(vaddr, size, [](const RegionManager& manager) { return manager.Serial(); });
 	}
+	// RangeSignature as of a moment when no page of the range was CPU-dirty and no region of it was
+	// in a transition (its lock free after its serial was read), or 0 when that was not seen (a
+	// CPU-dirty page, a missing or locked region). Any thread, lock-free. A later RangeSignature
+	// equal to it means the range is still not CPU-dirty: every transition holds the region lock
+	// from its serial advance to its last bit change (DrawPrep resolutions, drawResolve.h).
+	[[nodiscard]] uint64_t CleanSignature(uint64_t vaddr, uint64_t size) const noexcept;
 	// The same over the regions' dirtying serials (RegionManager::Dirtied): unchanged means no page
 	// of the range's regions turned CPU-dirty in between (verify modes). 0 as above.
 	[[nodiscard]] uint64_t RangeDirtiedSignature(uint64_t vaddr, uint64_t size) const noexcept {

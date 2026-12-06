@@ -53,6 +53,8 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	// Not held by any thread when read (MemoryTracker::CleanSignature).
+	[[nodiscard]] bool Free() const noexcept { return m_lock.Free(); }
 	// False, without waiting, when another thread holds the lock or this thread already does.
 	[[nodiscard]] bool try_lock() noexcept {
 		const auto thread = CurrentThread();

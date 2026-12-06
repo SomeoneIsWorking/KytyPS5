@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
@@ -1065,8 +1066,9 @@ void HashForRepeatTrace(Engine::Slot& slot) {
 	                      slot.prepared, slot.repeat);
 }
 
-// After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan.
-void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
+// After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan, and
+// on a DrawPrep#k thread (`resolve`) its buffer lookups (KYTY_DRAW_RESOLVE).
+void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context, bool resolve) {
 	if (slot.kind == DrawKind::Dispatch) {
 		return;
 	}
@@ -1080,6 +1082,9 @@ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
 	ComputeBindingPlan(context, slot.registers,
 	                   slot.kind == DrawKind::Index ? &slot.index_args : nullptr, slot.prepared,
 	                   slot.plan);
+	if (resolve && ResolveEnabled()) {
+		ResolveBuffers(context, slot.plan);
+	}
 }
 
 // A slot's preparation: a draw's programs (Prepare) or a dispatch's (PrepareDispatch).
@@ -1095,7 +1100,7 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact) 
 BindingPlanContext MakeBindingPlanContext(RenderContext& renderer) {
 	(void)BindingParts(); // read (and logged) here, before any worker needs it
 	return {&renderer.GetPipelineCache(), &renderer.GetSamplerCache(), &renderer.GetGraphics(),
-	        &renderer.GetRenderExecutor().GetTextureMemo()};
+	        &renderer.GetRenderExecutor().GetTextureMemo(), &renderer.GetBufferCache()};
 }
 
 // The DrawPrep#k thread's number k (0 on other threads): its busy time is FrameWait
@@ -1196,7 +1201,7 @@ struct Engine::Workers {
 		PrepareSlot(pipeline_cache, slot, false);
 		HashForRepeatTrace(slot);
 		Phases::Mark(Phases::Phase::RunKey);
-		PlanBindings(slot, plan_context);
+		PlanBindings(slot, plan_context, t_worker_number != 0);
 		Phases::Mark(Phases::Phase::Plan);
 		slot.worker_prepared = true;
 		window.Complete(seq);
@@ -1222,6 +1227,7 @@ struct Engine::Workers {
 			    }
 		    },
 		    [] { NoteColdWake(); });
+		LeaveResolveWorker();
 	}
 
 	static void NoteColdWake() {
@@ -1355,7 +1361,7 @@ bool Engine::Submit(uint64_t submit_id, const DrawIndexArgs* index_args,
 		Prepare(m_renderer.GetPipelineCache(), slot.registers, slot.eligible, true, slot.prepared);
 		m_renderer.GetPipelineCache().NoteProgramPrefetchWait(slot.prepared.program_compile_ns);
 		HashForRepeatTrace(slot);
-		PlanBindings(slot, MakeBindingPlanContext(m_renderer)); // tests: plans on this thread
+		PlanBindings(slot, MakeBindingPlanContext(m_renderer), false); // tests: plans on this thread
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepSelfPrepared);
 		Commit(slot);
 		return true;

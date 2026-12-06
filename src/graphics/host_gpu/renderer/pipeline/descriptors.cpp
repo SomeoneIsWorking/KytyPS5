@@ -34,6 +34,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -209,6 +210,58 @@ static uint64_t StorageRangeCap(const GraphicContext& graphics) {
 	return on ? uint64_t {0x7ffffffc} : std::numeric_limits<uint64_t>::max();
 }
 
+// Raw reads synchronize GPU image aliases like formatted ones only with the opt-in setting
+// (upstream 743fdc699 / 470669c67).
+static bool SyncsImageAliases(const ShaderRecompiler::IR::BufferResource& resource) {
+	return resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+}
+
+// Debug names (graphics debug dumps): which binding a storage descriptor's buffer was bound for.
+// Inlined like the code it was split from (NativeStorageBuffer's per-binding cost).
+[[gnu::always_inline]] static inline void NameStorageBuffer(const GraphicContext& graphics, vk::Buffer handle, uint64_t address,
+                              uint64_t size, const ShaderRecompiler::IR::BufferResource& resource,
+                              ShaderType stage, uint32_t slot) {
+	const char* access = "Read";
+	if (resource.written && resource.read) {
+		access = "ReadWrite";
+	} else if (resource.written) {
+		access = "Write";
+	}
+	SetVulkanObjectNameF(
+	    graphics.device, handle,
+	    "Kyty.{}.StorageBuffer[slot={} guest=0x{:016x} size=0x{:x} access={} formatted={}]",
+	    ShaderStageResourceName(stage), slot, address, size, access, resource.formatted);
+}
+
+// The descriptor of a storage binding of `size` bytes found at `offset` in `buffer`, and the
+// offset adjustment the shader data carries for it. Inlined as NameStorageBuffer is.
+[[gnu::always_inline]] static inline vk::DescriptorBufferInfo StorageDescriptor(const GraphicContext& graphics, const Buffer& buffer,
+                                                  uint64_t offset, uint64_t size, bool uniform_view,
+                                                  uint32_t& buffer_offset) {
+	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
+	// A buffer bound as a uniform buffer (KYTY_UNIFORM_BUFFERS) meets both offset alignments, so
+	// the one base adjustment in shader data serves either view.
+	const auto alignment =
+	    uniform_view ? std::max<vk::DeviceSize>(graphics.StorageMinAlignment(),
+	                                            limits.minUniformBufferOffsetAlignment)
+	                 : graphics.StorageMinAlignment();
+	const auto aligned_offset = Common::AlignDown(offset, alignment);
+	const auto adjustment     = offset - aligned_offset;
+	if (adjustment >= 256 || size > limits.maxStorageBufferRange - adjustment) {
+		EXIT("storage buffer offset adjustment is unsupported\n");
+	}
+	buffer_offset = static_cast<uint32_t>(adjustment);
+	// Shaders bounds-check storage buffers in whole dwords (OpArrayLength floors the range), and
+	// may leave plain dword loads to robustBufferAccess2 (HostBufferRobustness). NVIDIA then
+	// returns data for a dword that is only partly inside the range, so bind whole dwords: a
+	// no-op for every shader-side check, and it makes the device check match them.
+	const auto range =
+	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
+	                                     : size + adjustment,
+	             StorageRangeCap(graphics));
+	return {buffer.Handle(), aligned_offset, range};
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
@@ -223,23 +276,13 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
 	}
 	const auto& graphics  = context.GetGraphics();
-	// A buffer bound as a uniform buffer (KYTY_UNIFORM_BUFFERS) meets both offset alignments, so
-	// the one base adjustment in shader data serves either view.
-	const auto  alignment =
-	    uniform_view ? std::max<vk::DeviceSize>(
-	                       graphics.StorageMinAlignment(),
-	                       graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment)
-	                 : graphics.StorageMinAlignment();
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
 	// A proven write range narrows what becomes GPU-owned and which images go stale; everything
 	// else about the binding (synchronization, descriptor range) is unchanged.
 	const bool narrowed = resource.written && written_ranges != nullptr;
-	// Raw reads synchronize GPU image aliases like formatted ones only with the opt-in setting
-	// (upstream 743fdc699 / 470669c67).
-	const bool sync_images =
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+	const bool sync_images = SyncsImageAliases(resource);
 	const auto lookup_start = BufferLookupStats::Now();
 	auto [buffer, offset] =
 	    narrowed ? context.GetBufferCache().ObtainWrittenBuffer(address, size, *written_ranges, id)
@@ -255,22 +298,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		                              BufferLookupStats::Now() - lookup_start);
 	}
 	BufferLookupStats::PartScope descriptor_scope(BufferLookupStats::Part::Descriptor);
-	const auto aligned_offset = Common::AlignDown(offset, alignment);
-	const auto adjustment     = offset - aligned_offset;
-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
-	if (adjustment >= 256 || size > max_range - adjustment) {
-		EXIT("storage buffer offset adjustment is unsupported\n");
-	}
-	buffer_offset = static_cast<uint32_t>(adjustment);
-	// Shaders bounds-check storage buffers in whole dwords (OpArrayLength floors the range), and
-	// may leave plain dword loads to robustBufferAccess2 (HostBufferRobustness). NVIDIA then
-	// returns data for a dword that is only partly inside the range, so bind whole dwords: a
-	// no-op for every shader-side check, and it makes the device check match them.
-	const auto range =
-	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
-	                                     : size + adjustment,
-	             StorageRangeCap(graphics));
-	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
+	const auto result = StorageDescriptor(graphics, *buffer, offset, size, uniform_view, buffer_offset);
 	descriptor_scope.Stop();
 	const auto invalidate_start = resource.written ? BufferLookupStats::Now() : 0;
 	if (narrowed) {
@@ -284,16 +312,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		BufferLookupStats::AddPart(BufferLookupStats::Part::Invalidate,
 		                           BufferLookupStats::Now() - invalidate_start);
 	}
-	const char* access = "Read";
-	if (resource.written && resource.read) {
-		access = "ReadWrite";
-	} else if (resource.written) {
-		access = "Write";
-	}
-	SetVulkanObjectNameF(
-	    graphics.device, result.buffer,
-	    "Kyty.{}.StorageBuffer[slot={} guest=0x{:016x} size=0x{:x} access={} formatted={}]",
-	    ShaderStageResourceName(stage), slot, address, size, access, resource.formatted);
+	NameStorageBuffer(graphics, result.buffer, address, size, resource, stage, slot);
 	return result;
 }
 
@@ -1838,6 +1857,13 @@ static void NoteBufferOutOfBoundsMode(const ShaderBufferResource& descriptor, ui
 	     descriptor.NumRecords(), address);
 }
 
+uint64_t UnboundedReadLimit(const GraphicContext& graphics) {
+	return std::min<uint64_t>(
+	    uint64_t {256} * 1024 * 1024,
+	    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+	        (graphics.StorageMinAlignment() - 1));
+}
+
 void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
@@ -1864,11 +1890,14 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	}
 	const bool verify = use_plan && DrawPrep::BindingsVerifyMode() != 0;
 	const bool prefetch_at_find = cache.CanPrefetchReadBinding(true);
-	const auto& graphics = m_context.GetGraphics();
-	const uint64_t unbounded_read_limit = std::min<uint64_t>(
-	    uint64_t {256} * 1024 * 1024,
-	    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
-	        (graphics.StorageMinAlignment() - 1));
+	const uint64_t unbounded_read_limit = UnboundedReadLimit(m_context.GetGraphics());
+	// KYTY_DRAW_RESOLVE: the buffers the worker found for the plan's ranges.
+	prepared.resolved_buffers = 0;
+	auto* resolution = use_plan && m_binding_plan->buffers.valid &&
+	                           plan->buffer_ids.size() == program.info.buffers.size()
+	                       ? &m_binding_plan->buffers
+	                       : nullptr;
+	const bool resolve_verify = resolution != nullptr && DrawPrep::ResolveVerifyMode() != 0;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		uint64_t address = 0;
 		uint64_t size    = 0;
@@ -1945,6 +1974,25 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			// at most 256 MiB, within the storage-buffer range limit. Only sizes past the limit
 			// decode the V# here, so the plan and serial ranges above stay as they are.
 			size = unbounded_read_limit;
+		}
+		if (resolution != nullptr && i < 64u && plan->buffer_ids[i] &&
+		    DrawPrep::ResolutionHolds(*resolution, Coherence::MakeRange(address, size))) {
+			const auto resolved = plan->buffer_ids[i];
+			if (!resolve_verify) {
+				OwnedCounters::Add(DrawPrep::GetResolveTotals().find_taken, 1);
+				prepared.resolved_buffers |= uint64_t {1} << i;
+				prepared.buffer_sources.push_back({address, size, resolved});
+				continue;
+			}
+			// The normal lookup decides; it must find the resolved buffer.
+			OwnedCounters::Add(DrawPrep::GetResolveTotals().verify_checks, 1);
+			const auto found = cache.FindBuffer(address, size);
+			if (found != resolved) {
+				DrawPrep::ReportResolveMismatch("buffer", i);
+			}
+			prepared.resolved_buffers |= uint64_t {1} << i;
+			prepared.buffer_sources.push_back({address, size, found});
+			continue;
 		}
 		if (prefetch_at_find) {
 			const auto& resource = program.info.buffers[i];
@@ -2202,6 +2250,46 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	std::printf("%s\n", line.c_str());
 }
 
+// KYTY_DRAW_RESOLVE: the descriptor of read binding `slot` from the worker's buffer
+// (BufferCache::ObtainResolvedRead), or false for the normal lookup. With `verify` the buffer is
+// not touched and the caller's normal lookup decides (VerifyResolvedRead). Out of line so
+// RebindBuffers' default path keeps its inlining.
+[[gnu::noinline]] static bool ResolvedReadBinding(RenderContext& context,
+                                                  const PreparedBindings::BufferSource& source,
+                                                  const ShaderRecompiler::IR::BufferResource& resource,
+                                                  ShaderType stage, uint32_t slot,
+                                                  uint64_t clean_signature, bool uniform_view,
+                                                  bool verify, vk::DescriptorBufferInfo& descriptor,
+                                                  uint32_t& buffer_offset) {
+	std::pair<Buffer*, uint64_t> found;
+	if (!context.GetBufferCache().ObtainResolvedRead(source.address, source.size, source.id,
+	                                                 clean_signature, !verify, found)) {
+		OwnedCounters::Add(DrawPrep::GetResolveTotals().read_unclean, 1);
+		return false;
+	}
+	const auto& graphics = context.GetGraphics();
+	if (source.size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
+		EXIT("storage buffer range is unsupported\n");
+	}
+	descriptor =
+	    StorageDescriptor(graphics, *found.first, found.second, source.size, uniform_view, buffer_offset);
+	NameStorageBuffer(graphics, descriptor.buffer, source.address, source.size, resource, stage, slot);
+	OwnedCounters::Add(verify ? DrawPrep::GetResolveTotals().verify_checks
+	                          : DrawPrep::GetResolveTotals().read_taken,
+	                   1);
+	return true;
+}
+
+// Verify mode: the normal lookup's descriptor and offset must equal the resolved ones.
+[[gnu::noinline]] static void VerifyResolvedRead(const vk::DescriptorBufferInfo& resolved,
+                                                 uint32_t resolved_offset,
+                                                 const vk::DescriptorBufferInfo& serial,
+                                                 uint32_t serial_offset, uint32_t slot) {
+	if (serial != resolved || serial_offset != resolved_offset) {
+		DrawPrep::ReportResolveMismatch("read binding", slot);
+	}
+}
+
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	auto* pass = CpGaps::CurrentDrawPassSample();
@@ -2257,9 +2345,35 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	    uniform_binding != nullptr ? std::span<const uint32_t>(uniform_binding->resources)
 	                               : std::span<const uint32_t>();
 	size_t next_uniform = 0;
+	// KYTY_DRAW_RESOLVE: the read bindings whose buffer FindBuffers took from the resolution.
+	auto* resolution = prepared.resolved_buffers != 0 && m_binding_plan != nullptr
+	                       ? &m_binding_plan->buffers
+	                       : nullptr;
+	const bool resolve_verify = resolution != nullptr && DrawPrep::ResolveVerifyMode() != 0;
+	vk::DescriptorBufferInfo resolved;
+	uint32_t                 resolved_offset = 0;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		uint32_t buffer_offset = 0;
 		const std::vector<GuestRange>* written = nullptr;
+		const auto& resource = program.info.buffers[i];
+		const auto& source   = prepared.buffer_sources[i];
+		const bool uniform_view =
+		    next_uniform < uniform_indices.size() && uniform_indices[next_uniform] == i;
+		next_uniform += uniform_view ? 1u : 0u;
+		bool compare = false;
+		if (resolution != nullptr && i < 64u && ((prepared.resolved_buffers >> i) & 1u) != 0 &&
+		    !resource.written && !SyncsImageAliases(resource) &&
+		    DrawPrep::ResolutionHolds(*resolution, Coherence::MakeRange(source.address, source.size)) &&
+		    ResolvedReadBinding(m_context, source, resource, program.stage, i,
+		                        prepared.plan->buffer_clean[i], uniform_view, resolve_verify, resolved,
+		                        resolved_offset)) {
+			if (!resolve_verify) {
+				prepared.buffers.push_back(resolved);
+				pack_memory_offset(i, resolved_offset);
+				continue;
+			}
+			compare = true;
+		}
 		// Read-only bindings return nullptr without consulting the write proof.
 		if (program.info.buffers[i].written) {
 			DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Written);
@@ -2271,12 +2385,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				                           BufferLookupStats::Now() - ranges_start);
 			}
 		}
-		const bool uniform_view =
-		    next_uniform < uniform_indices.size() && uniform_indices[next_uniform] == i;
-		next_uniform += uniform_view ? 1u : 0u;
 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
 		                                               program.info.buffers[i], program.stage, i,
 		                                               buffer_offset, written, uniform_view));
+		if (compare) [[unlikely]] {
+			VerifyResolvedRead(resolved, resolved_offset, prepared.buffers.back(), buffer_offset, i);
+		}
 		pack_memory_offset(i, buffer_offset);
 	}
 	CommitStats::StepMark(CommitStats::Step::RbBindings);
