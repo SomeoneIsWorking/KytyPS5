@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -1160,6 +1161,10 @@ void BufferCache::Register(BufferId id) {
 
 void BufferCache::Unregister(BufferId id) {
 	m_unregister_epoch++;
+	if (DrawPrep::ResolveCensus::Enabled()) [[unlikely]] {
+		const auto& buffer = m_slot_buffers[id];
+		DrawPrep::ResolveCensus::NoteStructure(buffer.CpuAddress(), buffer.Size());
+	}
 	ChangeRegister<false>(id);
 }
 
@@ -3016,6 +3021,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;
 	}
+	DrawPrep::ResolveCensus::NoteBufferRead(vaddr, size);
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid buffer discovery request\n");
 	}
@@ -3095,6 +3101,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
+	DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::CreateBuffer);
+	DrawPrep::ResolveCensus::NoteStructure(vaddr, size);
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
 	const auto id = m_slot_buffers.insert(
@@ -3702,6 +3710,7 @@ bool BufferCache::VerifyRelaxedSnapshot(uint64_t vaddr, uint64_t size,
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
+	DrawPrep::ResolveCensus::NoteBufferRead(vaddr, size);
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
@@ -4493,6 +4502,7 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
                                                           bool is_written, bool is_texel_buffer,
                                                           BufferId id, BufferId* obtained) {
+	DrawPrep::ResolveCensus::NoteAction(DrawPrep::ResolveCensus::Action::FullMiss);
 	if (!is_written && size <= CACHING_PAGESIZE) {
 		// A small read of a CPU-dirty range that is not GPU-dirty is copied into the stream buffer.
 		// KYTY_BUFFER_RANGE_MEMO: the decision depends only on the range's tracker bits, so a

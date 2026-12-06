@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 
@@ -2261,6 +2262,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const std::vector<GuestRange>* written = nullptr;
 		// Read-only bindings return nullptr without consulting the write proof.
 		if (program.info.buffers[i].written) {
+			DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Written);
 			const auto ranges_start = BufferLookupStats::Now();
 			written = ResolveWrittenRanges(m_context, *prepared.runtime, prepared, i,
 			                               write_ranges_evaluated, write_scratch);
@@ -2335,6 +2337,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 					binding.mip_views.clear();
 					// Sampled bindings only (TryRepeatViews).
 					auto& image         = texture_cache.GetImage(binding.image_id);
+					DrawPrep::ResolveCensus::NoteImageRead(image.info.data.address, image.info.data.size);
 					image.usage.texture = true;
 					texture_cache.NoteExactRangeStaleUse(image, false);
 				}
@@ -2387,6 +2390,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			m_texture_memo.RecordView(binding, binding.image_view);
 		}
 		auto&      image   = texture_cache.GetImage(binding.image_id);
+		DrawPrep::ResolveCensus::NoteImageRead(image.info.data.address, image.info.data.size);
 		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
 		image.usage.storage |= storage;
 		image.usage.texture |= !storage;
@@ -2518,6 +2522,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	CommitStats::StepMark(CommitStats::Step::FindBuffers);
 	if (uses_dma) {
+		DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Bda);
 		const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::PrepareBda);
 		m_context.PrepareBda();
 	}

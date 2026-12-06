@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "graphics/host_gpu/coherenceLog.h"
 
 namespace Libs::Graphics {
 
@@ -115,6 +116,7 @@ void MemoryTracker::AdvanceCpuMutationEpoch() noexcept {
 }
 
 void MemoryTracker::NotifyCpuMutation(uint64_t vaddr, uint64_t size) noexcept {
+	m_cpu_mutation_generation.store(Coherence::Generation(), std::memory_order_release);
 	if (!m_track_cpu_mutations) {
 		return;
 	}

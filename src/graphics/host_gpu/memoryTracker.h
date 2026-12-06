@@ -97,6 +97,12 @@ public:
 	[[nodiscard]] uint64_t FaultMutationEpoch() const noexcept {
 		return m_cpu_mutation_epoch.load(std::memory_order_acquire);
 	}
+	// The coherence generation (coherenceLog.h) at the latest transition that can make pages
+	// CPU-dirty (NotifyCpuMutation's callers), whether or not CPU mutations are tracked. A
+	// generation at or after g means such a transition may have happened since g.
+	[[nodiscard]] uint64_t CpuMutationGeneration() const noexcept {
+		return m_cpu_mutation_generation.load(std::memory_order_acquire);
+	}
 	// KYTY_BDA_DIRTY_LOG (BufferCache::SynchronizeBdaBuffersNow). Once enabled, every transition
 	// FaultMutationEpoch() covers also records the range it can make CPU-dirty (a write fault's
 	// whole fault-ahead window, a whole new region, a demoted or swept region's hot pages, ...),
@@ -458,6 +464,7 @@ private:
 	PageManager&                                   m_page_manager;
 	const bool                                     m_track_cpu_mutations;
 	std::atomic_uint64_t                            m_cpu_mutation_epoch {1};
+	std::atomic_uint64_t                            m_cpu_mutation_generation {0};
 	const FaultPolicy                              m_fault_policy;
 	std::atomic_uint32_t                           m_frame {1};
 	std::atomic_uint32_t                           m_hot_count {0};

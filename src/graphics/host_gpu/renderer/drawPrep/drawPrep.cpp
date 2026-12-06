@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 
@@ -1717,9 +1718,15 @@ void Engine::ExecuteIndirect(uint64_t position, const std::function<void()>& dra
 	executor.m_in_engine_commit    = commit;
 	{
 		const CpGaps::DrawCommitScope gap;
+		const ResolveCensus::DrawScope census(
+		    slot.prepared.ok ? slot.prepared.coherence_generation : 0,
+		    m_renderer.GetBufferCache().Tracker());
 		CommitStats::BeginDraw();
 		draw();
 		CommitStats::EndDraw();
+		if (!executor.m_binding_plan_active) {
+			ResolveCensus::NoteSerial(ResolveCensus::Serial::NoPlan);
+		}
 	}
 	executor.m_in_engine_commit = false;
 	executor.m_run_key          = 0;
@@ -1837,6 +1844,9 @@ void Engine::SummaryLine::Print() {
 void Engine::Commit(Slot& slot) {
 	Profiler::ScopedFrameWait commit_time(Profiler::FrameWait::DrawPrepCommit);
 	const CpGaps::DrawCommitScope gap;
+	const ResolveCensus::DrawScope census(
+	    slot.prepared.ok ? slot.prepared.coherence_generation : 0,
+	    m_renderer.GetBufferCache().Tracker());
 	if (!CommitStats::IndirectOnly()) {
 		CommitStats::BeginDraw();
 	}
@@ -1862,6 +1872,9 @@ void Engine::Commit(Slot& slot) {
 		executor.DrawIndex(slot.submit_id, scheduler.Current(), slot.index_args);
 	} else {
 		executor.DrawAuto(slot.submit_id, scheduler.Current(), slot.auto_args);
+	}
+	if (!executor.m_binding_plan_active) {
+		ResolveCensus::NoteSerial(ResolveCensus::Serial::NoPlan);
 	}
 	executor.m_in_engine_commit = false;
 	executor.m_run_key          = 0;
@@ -1895,6 +1908,7 @@ void Engine::Commit(Slot& slot) {
 	CommitStats::EndDraw();
 	m_summary->Print();
 	DrawRun::PrintSummary();
+	ResolveCensus::PrintSummary();
 	TexelImageLookup::PrintSummary();
 	XFrameReuse::PrintSummary();
 	CommitStats::StepMark(CommitStats::Step::GapCommitTail);

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -327,6 +328,7 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 			return cached.view;
 		}
 	}
+	DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::NewView);
 	// An image created without what the device refused (Image::Image) cannot have this view.
 	if (is_storage && static_cast<bool>(m_dropped_usage & vk::ImageUsageFlagBits::eStorage)) {
 		EXIT("a shader binds a %s image as a storage image (view format %s), but the Vulkan device "

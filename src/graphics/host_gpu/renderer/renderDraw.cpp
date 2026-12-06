@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 
@@ -3987,6 +3988,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	const auto* indirect = emit.indirect;
 	EXIT_IF(indirect != nullptr && mesh_active && !mesh_indirect);
 	if (indirect != nullptr) {
+		DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Indirect);
+	}
+	if (mesh_active) {
+		DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Mesh);
+	}
+	if (indirect != nullptr) {
 		// ObtainBuffer can merge cache buffers, which must not retire buffers that the shader
 		// bindings below already resolved. Acquire the argument, count and whole index ranges
 		// first; acquiring them again after the bindings then finds the same or a merged,
@@ -4146,6 +4153,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		auto& cache = m_context.GetBufferCache();
 		for (uint32_t pass = 0; pass < 4 && cache.UnregisterEpoch() != m_rebind_epoch; pass++) {
 			NoteRebindAfterJoin("draw", draw.Name());
+			DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Rejoin);
 			m_rebind_epoch = cache.UnregisterEpoch();
 			{
 				const BufferCache::UploadBatch upload_batch(cache);
