@@ -164,10 +164,12 @@ public:
 	// DrawPrep resolution (docs/DRAW-RESOLVE.md). Readers of the buffer structure on other threads
 	// register here once and bracket their lookups with a Common::ReaderEpochs::Scope.
 	[[nodiscard]] Common::ReaderEpochs& Readers() const noexcept { return m_reader_epochs; }
-	// FindBuffer's hit without its miss: the registered buffer covering the range, or no id. Any
-	// thread, inside a Readers() scope; the caller certifies the answer against
+	// FindBuffer's hit without its miss: the registered buffer covering the range and its id, or
+	// null and no id. Any thread, inside a Readers() scope, which keeps the buffer alive; its handle
+	// and guest extent never change. The caller certifies the answer against
 	// Coherence::g_structure_log from a generation read before the call.
-	[[nodiscard]] BufferId FindBufferShared(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] const Buffer* FindBufferShared(uint64_t vaddr, uint64_t size,
+	                                             BufferId& id) const noexcept;
 	// GPU thread: ObtainBuffer(vaddr, size, false, false) for a range whose buffer `id` the caller
 	// certified as still registered over it, and that was seen without CPU-dirty pages at
 	// `clean_signature` (MemoryTracker::CleanSignature). While the range's signature is still that,

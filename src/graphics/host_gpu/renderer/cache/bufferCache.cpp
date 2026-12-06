@@ -3040,16 +3040,22 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	return CreateBuffer(vaddr, size);
 }
 
-BufferId BufferCache::FindBufferShared(uint64_t vaddr, uint64_t size) const noexcept {
+const Buffer* BufferCache::FindBufferShared(uint64_t vaddr, uint64_t size,
+                                            BufferId& id) const noexcept {
+	id = {};
 	if (vaddr == 0 || !GuestRange {vaddr, size}.Valid()) {
-		return {};
+		return nullptr;
 	}
-	const auto id = m_page_table.LoadShared(vaddr >> PageTable::kPageBits);
-	if (!id) {
-		return {};
+	const auto found = m_page_table.LoadShared(vaddr >> PageTable::kPageBits);
+	if (!found) {
+		return nullptr;
 	}
-	const auto* buffer = m_slot_buffers.try_get_shared(id);
-	return buffer != nullptr && buffer->IsInBounds(vaddr, size) ? id : BufferId {};
+	const auto* buffer = m_slot_buffers.try_get_shared(found);
+	if (buffer == nullptr || !buffer->IsInBounds(vaddr, size)) {
+		return nullptr;
+	}
+	id = found;
+	return buffer;
 }
 
 bool BufferCache::ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,

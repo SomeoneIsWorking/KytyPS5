@@ -99,6 +99,15 @@ struct PreparedBindings {
 [[nodiscard]] uint64_t UnboundedReadLimit(const GraphicContext& graphics);
 // KYTY_BUFFER_RANGE_FIXES (descriptors.cpp).
 [[nodiscard]] bool BufferRangeFixesEnabled();
+// A binding RebindBuffers binds as a plain read: not written, and no image aliases to synchronize.
+[[nodiscard]] bool IsPlainReadBinding(const ShaderRecompiler::IR::BufferResource& resource);
+// The storage descriptor and shader-data offset adjustment of a read of guest
+// [address, address + size) in `buffer`, as RebindBuffers builds them; false where they are
+// unsupported (the normal lookup then stops the emulator).
+[[nodiscard]] bool ReadBindingDescriptor(const GraphicContext& graphics, const Buffer& buffer,
+                                         uint64_t address, uint64_t size, bool uniform_view,
+                                         vk::DescriptorBufferInfo& descriptor,
+                                         uint32_t&                 buffer_offset);
 // The final sampler dwords of a program's sampler binding (depth-compare bits cleared unless the
 // shader compares, point filtering forced where the shader needs it): the SamplerCache key.
 [[nodiscard]] ShaderSamplerResource

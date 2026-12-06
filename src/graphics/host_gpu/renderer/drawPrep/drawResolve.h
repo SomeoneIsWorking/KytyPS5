@@ -26,6 +26,7 @@ namespace DrawPrep {
 
 struct BindingPlan;
 struct BufferResolution;
+struct PreparedDraw;
 struct BindingPlanContext;
 
 // 0 off, 1 count/log, 2 exit on the first mismatch.
@@ -50,9 +51,13 @@ struct ResolveTotals {
 };
 [[nodiscard]] ResolveTotals& GetResolveTotals();
 
-// Preparing thread, after ComputeBindingPlan: looks up the plan's ranges (DrawPrep#k threads only;
-// elsewhere the plan keeps no resolution).
-void ResolveBuffers(const BindingPlanContext& context, BindingPlan& plan);
+// Preparing thread, after ComputeBindingPlan: looks up the plan's ranges, and builds the plain
+// read bindings' descriptors and offset adjustments (stage 3), from `prepared`'s programs
+// (DrawPrep#k threads only; elsewhere the plan keeps no resolution).
+void ResolveBuffers(const BindingPlanContext& context, const PreparedDraw& prepared,
+                    BindingPlan& plan);
+// KYTY_DRAW_RESOLVE_PAYLOAD (stage 3 development switch, default on).
+[[nodiscard]] bool ResolvePayloadEnabled();
 // A DrawPrep#k thread that is ending.
 void LeaveResolveWorker();
 
