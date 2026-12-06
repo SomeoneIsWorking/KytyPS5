@@ -635,6 +635,11 @@ Config::FsrOptions FsrFromEnvironment() {
 	// DLSS Frame Generation owns the swapchain through Streamline when it is asked for.
 	fsr.frame_generation       = EnvironmentIs("ASTROHYBRID_FSRFG", "1") && !EnvironmentIs("ASTROHYBRID_DLSSG", "1");
 	fsr.frame_generation_debug = EnvironmentIs("ASTROHYBRID_FSRFG_DEBUG", "1");
+	// DLSS replaces the same upscale pass and wins when both are asked for.
+	fsr.upscale = EnvironmentIs("ASTROHYBRID_FSR", "1") && !EnvironmentIs("ASTROHYBRID_DLSS", "1");
+	if (const char* sharpness = std::getenv("ASTROHYBRID_FSR_SHARPNESS"); sharpness != nullptr) {
+		fsr.sharpness = std::clamp(std::strtof(sharpness, nullptr), 0.0f, 1.0f);
+	}
 	const char* inverted       = std::getenv("ASTROHYBRID_FSR_DEPTH_INVERTED");
 	if (inverted == nullptr) {
 		inverted = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED");

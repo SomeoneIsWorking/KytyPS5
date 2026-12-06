@@ -24,7 +24,7 @@
 // The XeSS context is created with the device and builds its pipelines in the background; until
 // they are ready (and whenever anything is missing or inconsistent: no libxess.dll, an unsupported
 // device, another size, no depth, the game not using motion vectors this frame) the game's own
-// pass runs. ASTROHYBRID_DLSS and ASTROHYBRID_FSR (dlss.h) take precedence: XeSS runs only when
+// pass runs. ASTROHYBRID_DLSS and ASTROHYBRID_FSR (fsrUpscale.h) take precedence: XeSS runs only when
 // neither is set.
 //
 // Options: ASTROHYBRID_XESS_QUALITY=auto|aa|ultra_quality_plus|ultra_quality|quality|balanced|

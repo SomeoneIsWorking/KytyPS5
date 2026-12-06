@@ -100,7 +100,8 @@ bool PrepareStaging(VkDeviceSize size) {
 } // namespace
 
 bool Device::Requested() {
-	return Config::GetFsrOptions().frame_generation;
+	const auto& options = Config::GetFsrOptions();
+	return options.frame_generation || options.upscale;
 }
 
 void Device::OnDeviceCreated(VkPhysicalDevice, const VkDeviceCreateInfo& info) {
@@ -244,7 +245,7 @@ bool Device::CopyDepth(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, V
 	return true;
 }
 
-#if KYTY_FFX_FRAMEGEN
+#if KYTY_FFX
 
 Backend::Backend() {
 	auto& e                         = DeviceRecord::enabled;

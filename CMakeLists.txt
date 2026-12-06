@@ -2642,15 +2642,6 @@ if(KYTY_NGX_SDK_DIR)
 	target_include_directories(kyty_emulator PRIVATE "${KYTY_NGX_SDK_DIR}/include")
 	target_link_libraries(kyty_emulator "${KYTY_NGX_SDK_DIR}/lib/Windows_x86_64/nvsdk_ngx_d.lib")
 endif()
-# AstroHybrid: AMD FSR upscaling (renderer/fsr.inc) through the AMD FSR SDK 2.4 API, headers only; the
-# signed runtime DLLs are loaded at run time. Set to the SDK's Kits/FidelityFX folder; empty: not built
-# in. Frame generation is KYTY_FFX_FRAMEGEN below.
-set(KYTY_FFX_SDK_DIR "" CACHE PATH "AMD FSR SDK Kits/FidelityFX folder (FSR); empty to build without it")
-if(KYTY_FFX_SDK_DIR)
-	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX=1)
-	target_include_directories(kyty_emulator PRIVATE "${KYTY_FFX_SDK_DIR}/api/include" "${KYTY_FFX_SDK_DIR}/upscalers/include"
-	                           "${KYTY_FFX_SDK_DIR}/framegeneration/include")
-endif()
 # AstroHybrid: DLSS Frame Generation through Streamline (renderer/frameGen.cpp), headers only;
 # sl.interposer.dll is loaded at run time. Empty: not built in.
 set(KYTY_STREAMLINE_DIR "" CACHE PATH "NVIDIA Streamline SDK folder (DLSS-G); empty to build without it")
@@ -2669,22 +2660,22 @@ if(KYTY_BUILD_GPU_MODULE)
 		"${inc_headers};${KYTY_THIRD_PARTY_DIR}/xess/inc")
 endif()
 
-# AstroHybrid: AMD FSR 3.1 frame generation (renderer/fsr.cpp), built from 3rdparty/FidelityFX-SDK (our
-# fork; Kits/FidelityFX/linux: the FFX API, its Vulkan backend and the frame-generation effects, shaders
-# compiled by the pinned DXC) and linked in. Off: not built in.
-set(KYTY_FFX_FRAMEGEN_DEFAULT OFF)
+# AstroHybrid: AMD FSR 3.1 upscaling and frame generation (renderer/fsrUpscale.h, fsr.h), built from
+# 3rdparty/FidelityFX-SDK (our fork; Kits/FidelityFX/linux: the FFX API, its Vulkan backend, the upscaler
+# and the frame-generation effects, shaders compiled by the pinned DXC) and linked in. Off: not built in.
+set(KYTY_FFX_DEFAULT OFF)
 if(NOT WIN32 AND EXISTS "${KYTY_THIRD_PARTY_DIR}/FidelityFX-SDK/Kits/FidelityFX/linux/CMakeLists.txt")
-	set(KYTY_FFX_FRAMEGEN_DEFAULT ON)
+	set(KYTY_FFX_DEFAULT ON)
 endif()
-option(KYTY_FFX_FRAMEGEN "Build AMD FSR 3.1 frame generation from 3rdparty/FidelityFX-SDK" ${KYTY_FFX_FRAMEGEN_DEFAULT})
-if(KYTY_FFX_FRAMEGEN)
+option(KYTY_FFX "Build AMD FSR 3.1 upscaling and frame generation from 3rdparty/FidelityFX-SDK" ${KYTY_FFX_DEFAULT})
+if(KYTY_FFX)
 	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/FidelityFX-SDK/Kits/FidelityFX/linux" "${CMAKE_BINARY_DIR}/FidelityFX-SDK")
 	# kyty_emulator uses the plain signature, kyty_gpu the keyword one.
-	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX_FRAMEGEN=1)
-	target_link_libraries(kyty_emulator ffx_framegeneration_vk)
+	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX=1)
+	target_link_libraries(kyty_emulator ffx_fsr3_vk)
 	if(TARGET kyty_gpu)
-		target_compile_definitions(kyty_gpu PRIVATE KYTY_FFX_FRAMEGEN=1)
-		target_link_libraries(kyty_gpu PRIVATE ffx_framegeneration_vk)
+		target_compile_definitions(kyty_gpu PRIVATE KYTY_FFX=1)
+		target_link_libraries(kyty_gpu PRIVATE ffx_fsr3_vk)
 	endif()
 endif()
 
