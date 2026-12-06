@@ -42,6 +42,7 @@ struct ResolveTotals {
 	std::atomic<uint64_t> read_unclean {0};     // not seen clean, or touched since: normal lookup
 	std::atomic<uint64_t> verify_checks {0};
 	std::atomic<uint64_t> verify_mismatches {0};
+	std::atomic<uint64_t> verify_raced {0}; // a CPU fault after the resolved check: not compared
 };
 [[nodiscard]] ResolveTotals& GetResolveTotals();
 
@@ -55,9 +56,13 @@ void LeaveResolveWorker();
 // structure generation. Counts a stale answer.
 [[nodiscard]] bool ResolutionHolds(BufferResolution& resolution, Coherence::Range range);
 
-void ReportResolveMismatch(const char* item, uint32_t detail);
+// A verify-mode mismatch for the binding of guest [address, address + size): counted, the first 32
+// printed ("DrawResolveVerify: ..."), and fatal with KYTY_DRAW_RESOLVE_VERIFY=exit.
+void ReportResolveMismatch(const char* item, uint64_t address, uint64_t size);
 // "DrawResolve adoption: ..." with the totals (the CP replay prints it at idle).
 void ReportResolveTotals();
+// Command processor, after each commit: "DrawResolve adoption 10s: ..." every 10 s.
+void PrintResolveSummary();
 
 } // namespace DrawPrep
 } // namespace Libs::Graphics

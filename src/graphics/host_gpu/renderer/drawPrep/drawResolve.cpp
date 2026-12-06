@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
+#include "common/paceLog.h"
 #include "common/readerEpochs.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
@@ -21,16 +22,19 @@ namespace {
 
 ResolveTotals g_totals;
 
-// The DrawPrep#k thread's reader slot in the buffer cache's epochs (registered on first use).
-thread_local Common::ReaderEpochs* t_epochs = nullptr;
-thread_local uint32_t              t_slot   = Common::ReaderEpochs::NoSlot;
+// The DrawPrep#k thread's reader slot in the buffer cache's epochs (registered on first use, and
+// again for a new epochs instance).
+thread_local Common::ReaderEpochs* t_epochs    = nullptr;
+thread_local uint64_t              t_epochs_id = 0;
+thread_local uint32_t              t_slot      = Common::ReaderEpochs::NoSlot;
 
 bool EnterReader(Common::ReaderEpochs& epochs) {
-	if (t_epochs == nullptr) {
-		t_slot   = epochs.Register();
-		t_epochs = &epochs;
+	if (t_epochs_id != epochs.Id()) {
+		t_slot      = epochs.Register();
+		t_epochs    = &epochs;
+		t_epochs_id = epochs.Id();
 	}
-	return t_epochs == &epochs && t_slot != Common::ReaderEpochs::NoSlot;
+	return t_slot != Common::ReaderEpochs::NoSlot;
 }
 
 void ResolveStage(const BufferCache& cache, uint64_t read_limit, StagePlan& stage,
@@ -124,8 +128,9 @@ void LeaveResolveWorker() {
 	if (t_epochs != nullptr && t_slot != Common::ReaderEpochs::NoSlot) {
 		t_epochs->Unregister(t_slot);
 	}
-	t_epochs = nullptr;
-	t_slot   = Common::ReaderEpochs::NoSlot;
+	t_epochs    = nullptr;
+	t_epochs_id = 0;
+	t_slot      = Common::ReaderEpochs::NoSlot;
 }
 
 bool ResolutionHolds(BufferResolution& resolution, Coherence::Range range) {
@@ -150,32 +155,81 @@ bool ResolutionHolds(BufferResolution& resolution, Coherence::Range range) {
 	return holds;
 }
 
-void ReportResolveMismatch(const char* item, uint32_t detail) {
+void ReportResolveMismatch(const char* item, uint64_t address, uint64_t size) {
 	g_totals.verify_mismatches.fetch_add(1, std::memory_order_relaxed);
-	static std::atomic<uint32_t> logged {0};
-	if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-		LOGF("DrawResolveVerify: the resolved %s differs from the normal lookup's (binding %u)\n",
-		     item, detail);
+	static std::atomic<uint32_t> printed {0};
+	if (printed.fetch_add(1, std::memory_order_relaxed) < 32) {
+		std::printf("DrawResolveVerify: the resolved %s differs from the normal lookup's (guest 0x%" PRIx64
+		            " size 0x%" PRIx64 ")\n",
+		            item, address, size);
 	}
 	if (ResolveVerifyMode() == 2) {
 		EXIT("DrawResolveVerify: the resolved %s differs from the normal lookup's\n", item);
 	}
 }
 
+namespace {
+
+struct ResolveCounts {
+	uint64_t looked_up = 0, found = 0, find_taken = 0, read_taken = 0, structure_stale = 0,
+	         read_unclean = 0, verify_checks = 0, verify_mismatches = 0, verify_raced = 0;
+};
+
+ResolveCounts LoadTotals() {
+	const auto load = [](const std::atomic<uint64_t>& value) {
+		return value.load(std::memory_order_relaxed);
+	};
+	return {load(g_totals.looked_up),     load(g_totals.found),
+	        load(g_totals.find_taken),    load(g_totals.read_taken),
+	        load(g_totals.structure_stale), load(g_totals.read_unclean),
+	        load(g_totals.verify_checks), load(g_totals.verify_mismatches),
+	        load(g_totals.verify_raced)};
+}
+
+void PrintCounts(const char* label, const ResolveCounts& now, const ResolveCounts& since) {
+	std::printf("DrawResolve adoption%s: %" PRIu64 " ranges looked up, %" PRIu64 " found, %" PRIu64
+	            " taken by FindBuffers, %" PRIu64 " bound as reads, %" PRIu64
+	            " structure-stale, %" PRIu64 " not clean; verify %" PRIu64 " checks, %" PRIu64
+	            " mismatches, %" PRIu64 " raced by a fault\n",
+	            label, now.looked_up - since.looked_up, now.found - since.found,
+	            now.find_taken - since.find_taken, now.read_taken - since.read_taken,
+	            now.structure_stale - since.structure_stale, now.read_unclean - since.read_unclean,
+	            now.verify_checks - since.verify_checks,
+	            now.verify_mismatches - since.verify_mismatches, now.verify_raced - since.verify_raced);
+}
+
+constexpr uint64_t SummaryIntervalNs = 10'000'000'000ull;
+
+// Command processor only.
+struct Summary {
+	uint64_t      last_ns = 0;
+	ResolveCounts last;
+};
+Summary g_summary;
+
+} // namespace
+
 void ReportResolveTotals() {
 	if (!ResolveEnabled()) {
 		return;
 	}
-	const auto load = [](const std::atomic<uint64_t>& value) {
-		return value.load(std::memory_order_relaxed);
-	};
-	std::printf("DrawResolve adoption: %" PRIu64 " ranges looked up, %" PRIu64 " found, %" PRIu64
-	            " taken by FindBuffers, %" PRIu64 " bound as reads, %" PRIu64
-	            " structure-stale, %" PRIu64 " not clean; verify %" PRIu64 " checks, %" PRIu64
-	            " mismatches\n",
-	            load(g_totals.looked_up), load(g_totals.found), load(g_totals.find_taken),
-	            load(g_totals.read_taken), load(g_totals.structure_stale), load(g_totals.read_unclean),
-	            load(g_totals.verify_checks), load(g_totals.verify_mismatches));
+	PrintCounts("", LoadTotals(), ResolveCounts {});
+}
+
+void PrintResolveSummary() {
+	if (!ResolveEnabled()) {
+		return;
+	}
+	const auto now_ns = PaceLog::NowNs();
+	if (g_summary.last_ns != 0 && now_ns - g_summary.last_ns < SummaryIntervalNs) {
+		return;
+	}
+	const auto now = LoadTotals();
+	if (g_summary.last_ns != 0) {
+		PrintCounts(" 10s", now, g_summary.last);
+	}
+	g_summary.last_ns = now_ns;
+	g_summary.last    = now;
 }
 
 } // namespace Libs::Graphics::DrawPrep

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 
@@ -3054,8 +3055,13 @@ BufferId BufferCache::FindBufferShared(uint64_t vaddr, uint64_t size) const noex
 bool BufferCache::ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
                                      uint64_t clean_signature, bool apply,
                                      std::pair<Buffer*, uint64_t>& result) {
+	const auto dirtied = apply ? 0 : m_memory_tracker.RangeDirtiedSignature(vaddr, size);
 	if (clean_signature == 0 || m_memory_tracker.RangeSignature(vaddr, size) != clean_signature) {
 		return false;
+	}
+	if (!apply && m_memory_tracker.QueryDirty(vaddr, size).cpu &&
+	    m_memory_tracker.RangeDirtiedSignature(vaddr, size) == dirtied) [[unlikely]] {
+		DrawPrep::ReportResolveMismatch("clean signature", vaddr, size);
 	}
 	auto& buffer = m_slot_buffers[id];
 	result       = {&buffer, buffer.Offset(vaddr)};

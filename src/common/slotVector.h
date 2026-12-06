@@ -90,7 +90,9 @@ public:
 			return nullptr;
 		}
 		const auto& record = dense_record(id.index);
-		if (record.state.load(std::memory_order_acquire) != LiveState(id.generation)) {
+		// seq_cst with set_dead's store: erase's Readers() check and a reader's scope entry then
+		// cannot both miss each other (store-load order).
+		if (record.state.load(std::memory_order_seq_cst) != LiveState(id.generation)) {
 			return nullptr;
 		}
 		return record.value.load(std::memory_order_acquire);
@@ -213,7 +215,7 @@ private:
 	}
 	void set_dead(uint32_t index, uint64_t state) noexcept {
 		auto& record = dense_record(index);
-		record.state.store(state, std::memory_order_release);
+		record.state.store(state, std::memory_order_seq_cst); // try_get_shared
 		record.value.store(nullptr, std::memory_order_relaxed);
 	}
 	[[nodiscard]] static constexpr uint64_t LiveState(uint32_t generation) noexcept {
