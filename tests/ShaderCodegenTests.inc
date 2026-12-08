@@ -1414,6 +1414,52 @@ void CheckRobustBufferLoads(VulkanHarness *vulkan) {
                   : "not run");
 }
 
+// DS_READ_B128 at addresses loaded from memory, inside the LDS, straddling its end and past it.
+// One check on the last dword covers a read inside; a straddling read returns its inside dwords.
+void CheckLdsWideReadEnd(VulkanHarness *vulkan) {
+  constexpr const char *name = "CodegenLdsWideReadEnd";
+  using O = ShaderOpcode;
+  constexpr u32 Lanes = 64;
+  TestCase test;
+  test.name = name;
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));         // v1 = lane * 4
+  code.push_back(EncodeVop2(0x25, 2, InlineU32(1), 0));         // v2 = lane + 1
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1)}); // ds_write_b32 v1, v2
+  AppendBufferLoadDword(&code, 9, 1);                           // v9 = address from memory
+  code.push_back(EncodeSopp(0x0c, 0));                          // s_waitcnt 0
+  code.push_back(EncodeSopp(0x0a));                             // s_barrier
+  code.insert(code.end(), {EncodeDs0(0xff), EncodeDs1(12, 0, 9)}); // ds_read_b128 v[12:15], v9
+  code.push_back(EncodeSopp(0x0c, 0));
+  for (u32 k = 0; k < 4; k++) {
+    AppendStoreVgprAtLaneDwordOffset(&code, 12 + k, 0, (k + 1u) * Lanes);
+  }
+  AppendEnd(&code);
+  test.initial.assign(5u * Lanes, 0u);
+  for (u32 lane = 0; lane < Lanes; lane++) {
+    test.initial[lane] = lane % 4u == 3u ? 0x400u + lane * 4u : lane * 4u;
+  }
+  test.compute_info.threads_num[0] = Lanes;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = Lanes;
+  test.compute_info.lds_size_dwords = Lanes;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::DS_WRITE_B32, O::BUFFER_LOAD_DWORD,
+                  O::S_WAITCNT, O::S_BARRIER, O::DS_READ_B128, O::V_MOV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  std::vector<u32> expected = test.initial;
+  for (u32 lane = 0; lane < Lanes; lane++) {
+    for (u32 k = 0; k < 4; k++) {
+      const u32 dword = test.initial[lane] / 4u + k;
+      expected[(k + 1u) * Lanes + lane] = dword < Lanes ? dword + 1u : 0u;
+    }
+  }
+  RequireEqualWords(name, "readback", expected, RunCollect(vulkan, test, 5u * Lanes));
+  std::printf("[codegen] %-32s ok\n", name);
+}
+
 // Random finite f32 with a moderate exponent, so products and sums stay normal.
 u32 RandomModerateF32(uint64_t &state) {
   const auto bits = NextRandom(state);
@@ -2357,6 +2403,7 @@ void RunAll(VulkanHarness *vulkan, std::string_view filter = {}) {
       {"PackRtz", [&] { CheckPackRtz(vulkan); }},
       {"FloatToIntSaturation", [&] { CheckFloatToIntSaturation(vulkan); }},
       {"RobustBufferLoads", [&] { CheckRobustBufferLoads(vulkan); }},
+      {"LdsWideReadEnd", [&] { CheckLdsWideReadEnd(vulkan); }},
   };
   for (const auto &[name, check] : checks) {
     if (filter.empty() || std::string_view(name).find(filter) != std::string_view::npos) {

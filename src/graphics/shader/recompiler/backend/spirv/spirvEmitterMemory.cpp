@@ -1583,25 +1583,45 @@ uint32_t LoadWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
 		}
 		return ConstructU32Composite(state, components, values);
 	}
+	const auto type = TypeU32Composite(state, components);
 	return EmitValueOrDefaultIfCondition(
-	    state, ctx.Arg(inst, inst.NumArgs() - 1), TypeU32Composite(state, components),
-	    ConstantU32CompositeZero(state, components), [&]() {
-		    const auto              mem      = ctx.Memory(inst);
-		    const auto              resource = PrepareMemoryResourceAccess(state, mem);
-		    const auto              base     = ByteAddress(ctx, inst, mem);
-		    std::array<uint32_t, 4> values {};
-		    for (uint32_t component = 0; component < components; component++) {
-			    const auto address   = component == 0u
-			                               ? base
-			                               : Binary(state, spv::OpIAdd, TypeU32(state), base,
-			                                        ConstantU32(state, component * 4u));
-			    const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
-			                                  address, ConstantU32(state, 2));
-			    values[component]    = EmitValueOrZeroIfCondition(
-			        state, EmitMemoryElementInBounds(state, resource, index),
-			        [&]() { return LoadWordInBounds(ctx, resource, index); });
+	    state, ctx.Arg(inst, inst.NumArgs() - 1), type, ConstantU32CompositeZero(state, components),
+	    [&]() {
+		    const auto mem      = ctx.Memory(inst);
+		    const auto resource = PrepareMemoryResourceAccess(state, mem);
+		    const auto base     = ByteAddress(ctx, inst, mem);
+		    const auto first =
+		        Binary(state, spv::OpShiftRightLogical, TypeU32(state), base, ConstantU32(state, 2));
+		    std::array<uint32_t, 4> indices {first};
+		    for (uint32_t component = 1; component < components; component++) {
+			    indices[component] = Binary(state, spv::OpIAdd, TypeU32(state), first,
+			                                ConstantU32(state, component));
 		    }
-		    return ConstructU32Composite(state, components, values);
+		    // The last dword inside puts every dword inside, as one vector load.
+		    return EmitValueIfElse(
+		        state, EmitMemoryElementInBounds(state, resource, indices[components - 1u]), type,
+		        [&]() {
+			        std::array<uint32_t, 4> values {};
+			        for (uint32_t component = 0; component < components; component++) {
+				        values[component] = LoadWordInBounds(ctx, resource, indices[component]);
+			        }
+			        return ConstructU32Composite(state, components, values);
+		        },
+		        [&]() {
+			        std::array<uint32_t, 4> values {};
+			        for (uint32_t component = 0; component < components; component++) {
+				        const auto address =
+				            component == 0u ? base
+				                            : Binary(state, spv::OpIAdd, TypeU32(state), base,
+				                                     ConstantU32(state, component * 4u));
+				        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+				                                  address, ConstantU32(state, 2));
+				        values[component] = EmitValueOrZeroIfCondition(
+				            state, EmitMemoryElementInBounds(state, resource, index),
+				            [&]() { return LoadWordInBounds(ctx, resource, index); });
+			        }
+			        return ConstructU32Composite(state, components, values);
+		        });
 	    });
 }
 
