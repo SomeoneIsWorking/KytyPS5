@@ -250,7 +250,8 @@ From int5 (`u59-windows-20261003-int5`):
     range overlaps an image the run uses (frame rate +3.5% at the Sky Garden start view, same-process A/B).
   - `KYTY_DRAW_PREP_CLEAN_SINCE` (on in the preset): a draw prepared ahead re-checks only the guest pages that changed
     since its preparation (+0.6%). `KYTY_DRAW_PREP_DISPATCH` (off) also prepares compute dispatches ahead; it measured
-    no gain.
+    no gain, and neither did resolving their bindings on the workers too (1% of the CP's instructions,
+    under the replay's 2% spread: only graphics-queue dispatches can be prepared).
   - `KYTY_DRAW_RUN_IMAGE_EPOCH` (on in the preset): a continuation skips its image check while no image property the
     check reads has changed (+1.0%). `KYTY_DRAW_RUN_RECALL` (off) lets a draw continue an earlier run of the same
     render pass; it measured 0-1%.
