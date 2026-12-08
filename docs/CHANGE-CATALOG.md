@@ -11647,6 +11647,31 @@ Commit: `feat(pipeline): ASTROHYBRID_SHADER_DUMP writes the SPIR-V of each varia
 so RADV's own statistics (`RADV_DEBUG=shaderstats`) can be taken on the game's real translation
 instead of a corpus run with null resources. Diagnostic only, default off.
 
+### 3. shader: one address per wide raw buffer load
+
+Commit: `perf(shader): compute a wide raw buffer load's address once` · **Shader translation and ISA behavior**
+
+`LoadWideBuffer` (BUFFER_LOAD_DWORDX2/X3/X4 and their tbuffer raw forms) built each dword's address
+from scratch: the guest address, the binding prefix add, its wrap guard select and the shift, once per
+component. `WideDwordIndices` now builds the first dword index once and adds the component to it; the
+loads go through `LoadWordAtIndex` with the same bounds rule as before. The indices differ only for a
+guest address within 12 bytes of 4 GiB, which is out of range in both forms.
+
+The loads stay separate `buffer_load_dword`s: with robust buffer access NIR's vectorizer refuses to
+merge two loads whose 32-bit byte offset could wrap (`check_for_robustness`), which holds for any
+unbounded offset.
+
+RADV statistics of the game's SPIR-V (instructions / inverse throughput, VGPRs unchanged):
+`vs:8e4a1466` (skinned wildlife) 1869 / 1812 -> 1543 / 1455, `vs:70c651c0` (shadow) 257 / 209 ->
+225 / 176, `vs:e5398a1c` (terrain) 818 / 753 -> 763, `vs:a93d2973` 6554 -> 6502, `vs:d8564aff`
+5121 -> 5050. Game, Aerial Garden, `--gpu-time alternate`, three interleaved runs per arm (batch
+`gpu-wide-ab`): other agents' GPU load ran during most runs, so frame busy is not comparable; per
+run against the unchanged prepass `vs:7c5921c7`, `vs:8e4a1466` is 0.37 / 0.41 / 0.44 -> 0.33 / 0.32
+/ 0.34 of it and `vs:e5398a1c` 0.59 / 0.62 / 0.57 -> 0.53 / 0.51 / 0.55. Pictures unchanged.
+
+Tests: `--indirect-buffer-only` (the dwordx3/x4 load cases, the out-of-bounds tail),
+`--zero-stride-oob-only`, `--flat-d16-only`.
+
 ## Complete U59 file delta from shared base
 
 Added/modified/deleted paths are listed below. This includes implementation, tests,

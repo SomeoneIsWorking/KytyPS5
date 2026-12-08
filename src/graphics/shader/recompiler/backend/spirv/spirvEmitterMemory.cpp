@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <utility>
 
@@ -334,9 +335,9 @@ bool DeviceLoadsAnyIndex(const MemoryResourceAccess& resource) {
 	       GetHostBufferRobustness().storage_loads_never_fault;
 }
 
-uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
-                          const MemoryResourceAccess& resource) {
-	const auto index = DwordIndex(ctx, inst, mem);
+// A raw dword load at a dword index, with the bounds rule of the resource.
+uint32_t LoadWordAtIndex(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
+                         uint32_t index) {
 	if (DeviceChecksDwordLoad(resource)) {
 		return LoadWordInBounds(ctx, resource, index);
 	}
@@ -347,6 +348,11 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	return EmitValueOrZeroIfCondition(
 	    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index),
 	    [&]() { return LoadWordInBounds(ctx, resource, index); });
+}
+
+uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                          const MemoryResourceAccess& resource) {
+	return LoadWordAtIndex(ctx, resource, DwordIndex(ctx, inst, mem));
 }
 
 // KYTY_BRANCHLESS_LOADS (CodegenOptions::branchless_loads): how a raw load of mem may run in every
@@ -507,6 +513,18 @@ IR::MemoryInfo RebaseRawComponent(IR::MemoryInfo mem, uint32_t component) {
 	mem.data_dwords     = 1u;
 	mem.component_index = component;
 	return mem;
+}
+
+// One address per wide raw load, later dwords consecutive, so the host can load them as a vector.
+std::array<uint32_t, 4> WideDwordIndices(ValueEmitContext& ctx, const IR::Inst& inst,
+                                         const IR::MemoryInfo& mem, uint32_t components) {
+	std::array<uint32_t, 4> indices {};
+	indices[0] = DwordIndex(ctx, inst, RebaseRawComponent(mem, 0u));
+	for (uint32_t component = 1; component < components; component++) {
+		indices[component] = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state), indices[0],
+		                            ConstantU32(ctx.state, component));
+	}
+	return indices;
 }
 
 using Format::FormattedSource;
@@ -1494,10 +1512,11 @@ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
 	    BranchlessLoadKind(state, mem) == BranchlessLoad::Device) {
 		const auto              active   = ctx.Arg(inst, inst.NumArgs() - 1);
 		const auto              resource = PrepareMemoryResourceAccess(state, mem);
+		const auto              indices  = WideDwordIndices(ctx, inst, mem, components);
 		std::array<uint32_t, 4> values {};
 		for (uint32_t component = 0; component < components; component++) {
-			const auto index  = DwordIndex(ctx, inst, RebaseRawComponent(mem, component));
-			values[component] = ZeroUnless(state, active, LoadWordInBounds(ctx, resource, index));
+			values[component] =
+			    ZeroUnless(state, active, LoadWordInBounds(ctx, resource, indices[component]));
 		}
 		return ConstructU32Composite(state, components, values);
 	}
@@ -1514,10 +1533,10 @@ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
 		    if (info.type != Format::ComponentType::Unknown) {
 			    return LoadFormattedPrepared(ctx, inst, mem, resource, info, components);
 		    }
+		    const auto              indices = WideDwordIndices(ctx, inst, mem, components);
 		    std::array<uint32_t, 4> values {};
 		    for (uint32_t component = 0; component < components; component++) {
-			    values[component] =
-			        LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);
+			    values[component] = LoadWordAtIndex(ctx, resource, indices[component]);
 		    }
 		    return ConstructU32Composite(state, components, values);
 	    });
