@@ -11672,6 +11672,33 @@ run against the unchanged prepass `vs:7c5921c7`, `vs:8e4a1466` is 0.37 / 0.41 / 
 Tests: `--indirect-buffer-only` (the dwordx3/x4 load cases, the out-of-bounds tail),
 `--zero-stride-oob-only`, `--flat-d16-only`.
 
+### 4. shader: one bounds check for a wide LDS read inside the allocation
+
+Commit: `perf(shader): check a wide LDS read once when its last dword is inside` · **Shader translation and ISA behavior**
+
+`LoadWideShared` (DS_READ_B64/B96/B128 and DS_READ2) branched around every dword on
+`index < LDS dwords`, so the dwords of one guest read became separately branched `ds_read_b32`s.
+The read now compares its last dword once: when it is inside, every dword is (the indices are
+consecutive and cannot wrap there) and they load unconditionally; only a read straddling the end
+takes the per-dword checks. `EmitValueIfElse` is the two-armed form of the emitter's conditional
+value helpers.
+
+Astro Bot's skinning kernel `cs:173677e4` reads 48-byte bone matrices at `48 * u16` from a bone
+index loaded from memory, up to 3 MB past its 48 KB (or 24 KB) allocation, so its checks cannot be
+proven away at translation; an out-of-range bone reads 0 as on hardware. A translation-time
+interval proof for LDS addresses (the write-range tape without dispatch inputs) was tried and
+dropped: it changed 37 compute variants of Aerial Garden by 0.5 % of their instructions and none of
+their inverse throughput. Occupancy 2 of `cs:173677e4` is the guest's own LDS_SIZE.
+
+Game, Aerial Garden, `--gpu-time alternate`, three interleaved runs per arm (batch `gpu-lds-ab`):
+`cs:173677e4` against the unchanged `cs:3276e23c` in the same run 1.40 / 1.29 / 1.33 -> 1.02 / 1.09
+/ 1.16; quiet runs 0.44 / 0.44 -> 0.37 ms. The other guest compute is unchanged against the
+prepass (2.78-2.95 -> 2.63-2.92). Pictures unchanged.
+
+Tests: `--codegen-only LdsWideReadEnd` (DS_READ_B128 at addresses from memory inside, straddling
+the end and past it), `--lds-limit-only`, `--wave64-only`, `--lds-device-buffer-only`,
+`--ds-ordered-count-only`.
+
 ## Complete U59 file delta from shared base
 
 Added/modified/deleted paths are listed below. This includes implementation, tests,
