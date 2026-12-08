@@ -129,8 +129,7 @@ Live::Switch g_binding_lean_miss("KYTY_BINDING_LEAN_MISS", ParseOnVerifyExit);
 // KYTY_FAULT_AHEAD_ADAPT (live): the fault-ahead window of write faults
 // (MemoryTracker::SetFaultAheadOverride, applied at every guest flip).
 //   auto   (default) 256 KiB, 512 KiB or 1 MiB by FaultCost::SlowLevel() 0 / 1 / 2: how slow
-//          protection changes are on this PC (measured, only ever rising; Linux with mprotect
-//          tracking: 1 MiB from the start)
+//          protection changes are on this PC (measured, only ever rising); 256 KiB on Linux
 //   <KiB>  a power of two, 8..4096
 //   0      KYTY_FAULT_AHEAD_KB alone (32 KiB), as before
 // At the Sky Garden the guest's job threads fill ~16 MB of triple-buffered data per frame. With
@@ -164,7 +163,12 @@ uint32_t FaultAheadOverridePages() {
 	}
 	uint64_t kib = static_cast<uint64_t>(value);
 	if (value == -2) {
+#if defined(__linux__)
+		// Larger windows only add upload bytes here: the write faults land on idle guest workers.
+		kib = 256;
+#else
 		kib = uint64_t {256} << std::clamp(FaultCost::SlowLevel(), 0, 2);
+#endif
 	}
 	return static_cast<uint32_t>(kib * 1024 / TRACKER_PAGE_SIZE);
 }
