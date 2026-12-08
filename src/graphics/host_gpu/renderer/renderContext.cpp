@@ -364,7 +364,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		unmap();
 		return;
 	}
-	m_gpu->SendCommandSync(unmap);
+	m_gpu->SendCommandSync(ServiceKind::Unmap, unmap);
 }
 
 void RenderContext::PrepareBda() {

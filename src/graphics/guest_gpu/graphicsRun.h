@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/serviceKind.h"
 
 #include <array>
 #include <atomic>
@@ -35,8 +36,8 @@ public:
 
 	void               Shutdown();
 	[[nodiscard]] bool IsStopping();
-	void               SendCommand(Common::UniqueFunction<void>&& command);
-	void               SendCommandSync(Common::UniqueFunction<void>&& command);
+	void               SendCommand(ServiceKind kind, Common::UniqueFunction<void>&& command);
+	void               SendCommandSync(ServiceKind kind, Common::UniqueFunction<void>&& command);
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void              Submit(std::span<const uint32_t> draw_commands,
@@ -76,7 +77,7 @@ public:
 
 	// Like SendCommand, but returns false (dropping nothing: the caller keeps the command's
 	// work) once the GPU no longer accepts external commands (shutdown). Any thread.
-	[[nodiscard]] bool TrySendCommand(Common::UniqueFunction<void>&& command);
+	[[nodiscard]] bool TrySendCommand(ServiceKind kind, Common::UniqueFunction<void>&& command);
 	// Something a suspended (blocked) queue may wait for has changed: clear the blocked marks so
 	// the scheduler retries them now, and wake it. Any thread.
 	void NotifyProgress();
@@ -157,7 +158,8 @@ private:
 
 	void              Enqueue(Submission submission);
 	void              WaitForIdle();
-	void              ProcessCommands();
+	// Runs the pending service commands; returns the kinds that ran (bit per ServiceKind).
+	uint32_t           ProcessCommands();
 	[[nodiscard]] bool HasPendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire) != 0;
 	}
@@ -179,7 +181,11 @@ private:
 	Common::CondVar                                m_work_available;
 	Common::CondVar                                m_idle;
 	std::array<std::deque<Submission>, QueueCount> m_queues;
-	std::deque<Common::UniqueFunction<void>>       m_commands;
+	struct ServiceCommand {
+		ServiceKind                  kind = ServiceKind::Harness;
+		Common::UniqueFunction<void> run;
+	};
+	std::deque<ServiceCommand>                     m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
 	std::deque<DeferredLabel>                      m_deferred_labels; // m_queue_mutex
 	std::atomic_uint32_t                           m_deferred_label_count {0};

@@ -248,6 +248,11 @@ public:
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
+	// 0 for the graphics queue, 1 + the AGC queue number past 0x20 for a compute queue.
+	[[nodiscard]] uint32_t QueueIndex() const {
+		return m_interrupt_event_id == 0 ? 0u
+		                                 : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
+	}
 
 	[[nodiscard]] FrontMode GetFrontMode() const noexcept { return m_front_mode; }
 	// A reference front (KYTY_CP_SEQ_VERIFY) and a speculative one (KYTY_CP_SEQ_PREFETCH) only

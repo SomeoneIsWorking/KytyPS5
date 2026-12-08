@@ -2015,6 +2015,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			state.served.fetch_add(1, std::memory_order_relaxed);
 			// Keep the page read-hot so its eager copy keeps publishing the GPU's new bytes.
 			(void)m_scheduler.Context().GetGpu().TrySendCommand(
+			    ServiceKind::EagerReadNote,
 			    [this, page] { NoteEagerRead(page, TRACKER_PAGE_SIZE, false); });
 			if (diag) {
 				diag->SetPath("published");
@@ -2101,13 +2102,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	}
 	if (!side_path) {
 		diag_path("drain-nonside");
-		gpu.SendCommandSync([&, this, vaddr, size, is_write, gpu_thread] {
-			if (!is_write || g_readback_eager_writes.On()) {
-				NoteEagerRead(vaddr, size, gpu_thread);
-			}
-			CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
-			ReadMemoryDrain(vaddr, size, is_write, trace);
-		});
+		gpu.SendCommandSync(
+		    ServiceKind::FaultReadback, [&, this, vaddr, size, is_write, gpu_thread] {
+			    if (!is_write || g_readback_eager_writes.On()) {
+				    NoteEagerRead(vaddr, size, gpu_thread);
+			    }
+			    CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
+			    ReadMemoryDrain(vaddr, size, is_write, trace);
+		    });
 		record(std::nullopt);
 		return;
 	}
@@ -2147,7 +2149,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	std::shared_ptr<SideReadback> issued;
 	auto                          result    = SideIssueResult::Other;
 	const auto                    sync_mark = diag ? ReadFaultDiag::NowNs() : 0;
-	gpu.SendCommandSync([&, this, vaddr, size, is_write] {
+	gpu.SendCommandSync(ServiceKind::FaultReadback, [&, this, vaddr, size, is_write] {
 		if (!is_write || g_readback_eager_writes.On()) {
 			NoteEagerRead(vaddr, size, false);
 		}

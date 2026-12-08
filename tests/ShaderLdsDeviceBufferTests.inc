@@ -290,7 +290,7 @@ void CheckLdsDeviceBufferRenderer(VulkanHarness &harness) {
       auto &context = *context_owner;
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         CommandProcessor processor(context, 0);
         processor.BufferInit();
         auto &scheduler = context.GetCommandScheduler();
