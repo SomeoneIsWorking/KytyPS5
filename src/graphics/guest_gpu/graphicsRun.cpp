@@ -301,7 +301,7 @@ bool GuestGpu::IsStopping() {
 	return m_stopping;
 }
 
-void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
+void GuestGpu::SendCommand(ServiceKind kind, Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
 	if (IsGpuThread()) {
 		command();
@@ -309,15 +309,16 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
-	m_commands.push_back(std::move(command));
+	m_commands.push_back({kind, std::move(command)});
 	m_pending_commands.fetch_add(1, std::memory_order_release);
 	m_work_available.Signal();
 }
 
-void GuestGpu::ProcessCommands() {
+uint32_t GuestGpu::ProcessCommands() {
 	EXIT_IF(!IsGpuThread());
+	uint32_t kinds = 0;
 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
-		Common::UniqueFunction<void> command;
+		ServiceCommand command;
 		{
 			Common::LockGuard lock(m_queue_mutex);
 			EXIT_IF(m_commands.empty());
@@ -325,9 +326,10 @@ void GuestGpu::ProcessCommands() {
 			m_commands.pop_front();
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
+		kinds |= 1u << static_cast<uint32_t>(command.kind);
 		{
 			const CpGaps::Scope gap(CpGaps::Cat::Service);
-			command();
+			command.run();
 		}
 		// Service commands (mapping changes, readbacks, deferred label writes) change guest
 		// memory outside the command stream (syncEpoch.h).
@@ -337,6 +339,7 @@ void GuestGpu::ProcessCommands() {
 			DrawRun::NoteForeignActivity("service command");
 		}
 	}
+	return kinds;
 }
 
 // KYTY_SYNC_COMMAND_SPIN_US (default 0: sleep at once, as before; live): GuestGpu::SendCommandSync.
@@ -345,7 +348,7 @@ static Live::Switch g_sync_command_spin_us("KYTY_SYNC_COMMAND_SPIN_US", [](const
 	return static_cast<int64_t>(std::min(parsed, 10000ul));
 });
 
-void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
+void GuestGpu::SendCommandSync(ServiceKind kind, Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
 	if (IsGpuThread()) {
 		command();
@@ -358,7 +361,7 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		// it sleeps: a guest readback's begin was a sleep, then a wake-up system call on the GPU
 		// thread (chenxiao07/KytyPS5 59aa6dc79). States: 0 running, 1 done, 2 the caller sleeps.
 		std::atomic<uint32_t> state {0};
-		SendCommand([operation = std::move(command), &state]() mutable {
+		SendCommand(kind, [operation = std::move(command), &state]() mutable {
 			operation();
 			if (state.exchange(1, std::memory_order_acq_rel) == 2) {
 				// WakeByAddress only names the address: harmless if the caller already returned.
@@ -384,7 +387,7 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	std::binary_semaphore done {0};
-	SendCommand([operation = std::move(command), &done]() mutable {
+	SendCommand(kind, [operation = std::move(command), &done]() mutable {
 		operation();
 		done.release();
 	});
@@ -393,13 +396,13 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	done.acquire();
 }
 
-bool GuestGpu::TrySendCommand(Common::UniqueFunction<void>&& command) {
+bool GuestGpu::TrySendCommand(ServiceKind kind, Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
 	Common::LockGuard lock(m_queue_mutex);
 	if (!m_accepting) {
 		return false;
 	}
-	m_commands.push_back(std::move(command));
+	m_commands.push_back({kind, std::move(command)});
 	m_pending_commands.fetch_add(1, std::memory_order_release);
 	m_work_available.Signal();
 	return true;
@@ -703,7 +706,7 @@ void GuestGpu::Done() {
 
 std::vector<std::pair<uint32_t, std::vector<uint8_t>>> GuestGpu::SaveComputeRegisters() {
 	std::vector<std::pair<uint32_t, std::vector<uint8_t>>> saved;
-	SendCommandSync([this, &saved] {
+	SendCommandSync(ServiceKind::Harness, [this, &saved] {
 		for (uint32_t i = 0; i < ComputeQueueCount; i++) {
 			if (m_compute_cp[i] != nullptr) {
 				saved.emplace_back(ComputeQueueBase + i, m_compute_cp[i]->SaveRegisters());
@@ -732,7 +735,7 @@ void CommandProcessor::FoldOpDigestOn(CpSeq::OpKind kind, const void* payload, c
 
 GuestGpu::OpDigestTotals GuestGpu::OpDigest() {
 	OpDigestTotals totals;
-	SendCommandSync([this, &totals] {
+	SendCommandSync(ServiceKind::Harness, [this, &totals] {
 		const auto add = [&](const CommandProcessor& cp) {
 			// Each queue's ops are ordered; the queues interleave by timing, so their folds add.
 			totals.sum += cp.OpDigest();
@@ -765,7 +768,7 @@ bool GuestGpu::LoadComputeRegisters(uint32_t queue, std::span<const uint8_t> byt
 		return false;
 	}
 	bool loaded = false;
-	SendCommandSync([this, queue, bytes, &loaded] {
+	SendCommandSync(ServiceKind::Harness, [this, queue, bytes, &loaded] {
 		loaded = GetProcessor(1 + queue - ComputeQueueBase).LoadRegisters(bytes);
 	});
 	return loaded;
@@ -1231,8 +1234,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMem(const CpSeq::WaitRegMemOp& op) {
 
 template <typename T>
 CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& op) {
-	const auto queue =
-	    m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
+	const auto          queue = QueueIndex();
 	HangWatchdog::Scope blocked("wait-reg-mem-read", op.addr, op.ref, 0, op.mask, op.func);
 	const auto* addr  = reinterpret_cast<const T*>(op.addr);
 	const auto  ref   = static_cast<T>(op.ref);
@@ -1240,12 +1242,15 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	const auto  func  = op.func;
 	auto        value  = ReadGuestForCp<T>(reinterpret_cast<uint64_t>(addr));
 	bool        passed = TestWaitRegMemValue(value, ref, mask, func);
+	auto                census_path =
+        passed ? CpSeq::UnitCensus::WaitPath::Memory : CpSeq::UnitCensus::WaitPath::Failed;
 	// KYTY_LABEL_MODE=split: the guest sees end-of-pipe labels at completion, the command
 	// processor's own waits at record time, as in record mode (Kyty orders the GPU work itself).
 	if (!passed && g_gpu_state != nullptr &&
 	    g_gpu_state->CpVisibleLabelValue(reinterpret_cast<uint64_t>(addr), sizeof(T), &value)) {
 		passed = TestWaitRegMemValue(value, ref, mask, func);
 		if (passed) {
+			census_path = CpSeq::UnitCensus::WaitPath::Overlay;
 			g_gpu_state->NoteCpVisibleLabelsWaited(reinterpret_cast<uint64_t>(addr), sizeof(T));
 		}
 		LogCpAddress(passed ? "wait-overlay" : "wait-overlay-fail", op.addr,
@@ -1254,6 +1259,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 		LogCpAddress("wait-suspend", op.addr, static_cast<uint64_t>(value), sizeof(T), queue);
 	}
 	blocked.Observed(static_cast<uint64_t>(value));
+	CpSeq::UnitCensus::NoteWait(op.addr, queue, census_path);
 	if (g_gpu_state != nullptr) {
 		g_gpu_state->NoteGuestWait(queue, passed ? 0 : op.addr);
 	}
@@ -1367,6 +1373,8 @@ void CommandProcessor::ExecWriteData(const CpSeq::WriteDataOp& op, const uint32_
 	const uint32_t write_control = op.write_control;
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
 	const bool     write_one_address = ((write_control >> 16u) & 0x1u) != 0;
+	CpSeq::UnitCensus::NoteCpWrite(op.dst, uint64_t {write_one_address ? 1u : dw_num} * 4u,
+	                               QueueIndex(), CpSeq::UnitCensus::CpWriter::WriteData);
 
 	switch (dst_sel) {
 		case 0:
@@ -1432,8 +1440,7 @@ void CommandProcessor::ExecWriteData(const CpSeq::WriteDataOp& op, const uint32_
 	Profiler::CountFrameEvent(Profiler::FrameEvent::WriteDataCpu);
 	TraceCpLabel("wd-cpu", dst, src[write_one_address ? dw_num - 1u : 0u], uint64_t {dw_num} * 4u);
 	LogCpAddress("write-data", op.dst, src[write_one_address ? dw_num - 1u : 0u],
-	             uint64_t {dw_num} * 4u,
-	             m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1));
+	             uint64_t {dw_num} * 4u, QueueIndex());
 
 	StreamCopyDefer::NoteGuestWrite(op.dst, write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * 4u);
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
@@ -1654,7 +1661,7 @@ void GuestGpu::ThreadRun(void* data) {
 	uint64_t   spin_deadline = 0; // 0: not spinning on blocked queues
 	for (;;) {
 		Submission                   submission;
-		Common::UniqueFunction<void> command;
+		ServiceCommand               command;
 		bool                         has_submission = false;
 		bool                         should_stop    = false;
 		{
@@ -1764,11 +1771,12 @@ void GuestGpu::ThreadRun(void* data) {
 			return;
 		}
 
-		if (command) {
+		if (command.run) {
 			EXIT_IF(g_current_processor != nullptr);
 			HangWatchdog::Scope service("cp-service-execute", reinterpret_cast<uint64_t>(gpu));
 			const CpGaps::Scope gap(CpGaps::Cat::Service);
-			command();
+			CpSeq::UnitCensus::NoteServiceBetween(command.kind);
+			command.run();
 			SyncEpoch::Advance();
 			// KYTY_DRAW_RUN: a service command is other command-processor work.
 			if (DrawRun::Enabled()) {
@@ -1797,6 +1805,7 @@ void GuestGpu::ThreadRun(void* data) {
 		HangWatchdog::NoteQueue(submission.queue_id, submission.sequence, "executing",
 		                        submission.frame_fence);
 		HangWatchdog::DebugDelay("queue", submission.queue_id);
+		CpSeq::UnitCensus::NoteQueueSlice(submission.queue_id);
 		Live::CpSliceBegin(); // CP busy time in the "Live:" lines (KYTY_LIVE_FILE only)
 		bool complete = false;
 		{
@@ -2228,8 +2237,7 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
 
 	EXIT_NOT_IMPLEMENTED(remaining_dw < 2);
 	if (HangWatchdog::Enabled() && !reference && !sequencer) {
-		const auto q =
-		    m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
+		const auto q    = QueueIndex();
 		const auto word = [&](uint32_t i) {
 			return i < std::min<uint32_t>(remaining_dw, KYTY_PM4_LEN(packet_header) + 2u)
 			           ? packet[i]
@@ -3360,14 +3368,12 @@ CpSeq::Result CommandProcessor::ExecWaitFlipDone(const CpSeq::WaitFlipDoneOp& op
 			Profiler::CountFrameEvent(Profiler::FrameEvent::FlipWaitSuspends);
 		}
 		m_flip_wait_suspended = true;
-		const auto queue =
-		    m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
+		const auto queue      = QueueIndex();
 		HangWatchdog::NoteQueueWait(queue, "WAIT_FLIP_DONE", handle, 0, 1, index, 0, 0);
 		return {true, 0};
 	}
 	m_flip_wait_suspended = false;
-	const auto queue =
-	    m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
+	const auto queue      = QueueIndex();
 	HangWatchdog::ClearQueueWait(queue);
 	return {};
 }
@@ -3478,11 +3484,11 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 	auto&      scheduler = GetScheduler();
 	const auto tick      = scheduler.CurrentTick();
 	gpu.AddDeferredLabel(address, size, tick, value, LabelSplitMode());
+	CpSeq::UnitCensus::NoteCpWrite(address, size, QueueIndex(), CpSeq::UnitCensus::CpWriter::Label);
 	HangWatchdog::NoteEvent(address, "deferred-label", tick, INT16_MIN, false, value, size);
 	TraceCpLabel(proxy ? "label-defer-proxy" : (ordered ? "label-defer-ordered" : "label-defer"),
 	             dst, value, size);
-	const int64_t trace_queue =
-	    m_interrupt_event_id == 0 ? 0 : static_cast<int64_t>(m_interrupt_event_id) - 0x20 + 1;
+	const int64_t trace_queue = static_cast<int64_t>(QueueIndex());
 	Profiler::CountFrameEvent(Profiler::FrameEvent::LabelWritesDeferred);
 	if (proxy) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::LabelWritesDeferredProxy);
@@ -3504,39 +3510,43 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 		    // The tick has completed, so a timestamp query's result is final.
 		    const uint64_t written =
 		        timestamps != nullptr ? timestamps->TakeDeferred(timestamp_slot, value) : value;
-		    const bool sent = gpu.TrySendCommand([renderer, &gpu, address, written, size, tick,
-		                                          interrupt, event_id, interrupt_context_id,
-		                                          trace_queue] {
-			    {
-				    KYTY_PROFILER_DETAIL_BLOCK("EndOfPipe::WriteDeferredLabel");
-				    HangWatchdog::Scope write("deferred-label-write", address, written, tick, size);
-				    HangWatchdog::DebugDelay("label", address);
-				    // KYTY_LABEL_MODE=split: a later CP write to the label (the CP passed a wait
-				    // on it at record time) stays; hardware would have written the label first.
-				    if (!gpu.DeferredLabelSuperseded(address, tick)) {
-					    StreamCopyDefer::NoteGpuOnlyWrite(address, size); // after its tick completed
-					    std::memcpy(reinterpret_cast<void*>(address), &written, size);
-				    }
-			    }
-			    ReadFaultDiag::NoteLabel("label-deferred-write", address, written);
-			    if (HangTrace::CpTraceEnabled()) {
-				    HangTrace::CpEvent event;
-				    event.event   = "label-deferred-write";
-				    event.address = address;
-				    event.value   = written;
-				    event.size    = size;
-				    event.aux     = static_cast<int64_t>(tick);
-				    event.queue   = trace_queue;
-				    HangTrace::RecordCp(event);
-			    }
-			    // Emulator write outside a fence position (draw-prep log certificate only).
-			    Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
-			    CpCapture::NoteEmulatorWrite(address, size);
-			    gpu.RemoveDeferredLabel(address, tick);
-			    if (interrupt) {
-				    renderer->TriggerInterrupt(event_id, interrupt_context_id);
-			    }
-		    });
+		    const bool sent =
+		        gpu.TrySendCommand(ServiceKind::DeferredLabel, [renderer, &gpu, address, written,
+		                                                        size, tick, interrupt, event_id,
+		                                                        interrupt_context_id, trace_queue] {
+			        {
+				        KYTY_PROFILER_DETAIL_BLOCK("EndOfPipe::WriteDeferredLabel");
+				        HangWatchdog::Scope write("deferred-label-write", address, written, tick,
+				                                  size);
+				        HangWatchdog::DebugDelay("label", address);
+				        // KYTY_LABEL_MODE=split: a later CP write to the label (the CP passed a
+				        // wait on it at record time) stays; hardware would have written the label
+				        // first.
+				        if (!gpu.DeferredLabelSuperseded(address, tick)) {
+					        StreamCopyDefer::NoteGpuOnlyWrite(address,
+					                                          size); // after its tick completed
+					        std::memcpy(reinterpret_cast<void*>(address), &written, size);
+				        }
+			        }
+			        ReadFaultDiag::NoteLabel("label-deferred-write", address, written);
+			        if (HangTrace::CpTraceEnabled()) {
+				        HangTrace::CpEvent event;
+				        event.event   = "label-deferred-write";
+				        event.address = address;
+				        event.value   = written;
+				        event.size    = size;
+				        event.aux     = static_cast<int64_t>(tick);
+				        event.queue   = trace_queue;
+				        HangTrace::RecordCp(event);
+			        }
+			        // Emulator write outside a fence position (draw-prep log certificate only).
+			        Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
+			        CpCapture::NoteEmulatorWrite(address, size);
+			        gpu.RemoveDeferredLabel(address, tick);
+			        if (interrupt) {
+				        renderer->TriggerInterrupt(event_id, interrupt_context_id);
+			        }
+		        });
 		    if (!sent) {
 			    // Shutdown: the GPU thread no longer runs commands. Best-effort direct write.
 			    (void)LibKernel::Memory::TryWriteBacking(address, &written, size);
@@ -3715,7 +3725,7 @@ bool CommandProcessor::TryDeferGdsRead(uint32_t* dst, uint32_t dw_offset, uint32
 			    }
 		    };
 		    auto shared = std::make_shared<decltype(write)>(std::move(write));
-		    if (!gpu.TrySendCommand([shared] { (*shared)(true); })) {
+		    if (!gpu.TrySendCommand(ServiceKind::GdsEopRead, [shared] { (*shared)(true); })) {
 			    (*shared)(false);
 		    }
 	    },
@@ -3803,9 +3813,10 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					const auto ctx     = interrupt_context_id;
 					GetScheduler().DeferPriorityOperation(
 					    [renderer, &gpu, event_id, ctx] {
-						    if (!gpu.TrySendCommand([renderer, event_id, ctx] {
-							        renderer->TriggerInterrupt(event_id, ctx);
-						        })) {
+						    if (!gpu.TrySendCommand(ServiceKind::OrderedInterrupt,
+						                            [renderer, event_id, ctx] {
+							                            renderer->TriggerInterrupt(event_id, ctx);
+						                            })) {
 							    renderer->TriggerInterrupt(event_id, ctx);
 						    }
 					    },
@@ -5905,7 +5916,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		CommandProcessor* previous_processor;
 		Pm4Execution*     previous_execution;
 	} scope(*this, execution);
-	const CpSeq::UnitCensus::SliceScope census_slice;
+	CpSeq::UnitCensus::SliceScope census_slice;
 	auto& sequencer = *m_sequencer;
 	for (;;) {
 		CommitStats::StepMark(CommitStats::Step::GapOpExit);
@@ -5913,7 +5924,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		// one has, the serial point (P3-SEQUENCER.md 2.4).
 		if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
 			CpSeq::UnitCensus::NoteBoundary(CpSeq::UnitCensus::Start::Service);
-			g_gpu_state->ProcessCommands();
+			CpSeq::UnitCensus::NoteServiceKinds(g_gpu_state->ProcessCommands());
 		}
 		CpSeq::OpView view;
 		if (!m_ops->Peek(view)) {
@@ -5953,6 +5964,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 					continue;
 				}
 				execution.m_yielded = true;
+				census_slice.Set(CpSeq::UnitCensus::SliceEnd::Starved);
 				return Pm4ProcessResult::Blocked;
 			}
 		}
@@ -6061,6 +6073,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			// in the next slice. Only lockstep ops suspend; they carry no snapshot.
 			EXIT_IF(snapshot != nullptr);
 			CpSeq::UnitCensus::NoteSuspended();
+			census_slice.Set(CpSeq::UnitCensus::SliceEnd::Suspended);
 			m_retry_op            = sequence + 1u;
 			execution.m_suspended = true;
 			return Pm4ProcessResult::Blocked;
@@ -6085,6 +6098,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		if (execution.m_yield) {
 			execution.m_yield   = false;
 			execution.m_yielded = true;
+			census_slice.Set(CpSeq::UnitCensus::SliceEnd::Yielded);
 			return Pm4ProcessResult::Blocked;
 		}
 	}

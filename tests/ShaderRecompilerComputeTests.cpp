@@ -3142,10 +3142,10 @@ public:
   static auto OnGpuThread(RenderContext &context, Work &&work) {
     using Result = std::invoke_result_t<Work &>;
     if constexpr (std::is_void_v<Result>) {
-      context.GetGpu().SendCommandSync([&work] { work(); });
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&work] { work(); });
     } else {
       std::optional<Result> result;
-      context.GetGpu().SendCommandSync(
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness,
           [&work, &result] { result.emplace(work()); });
       return std::move(*result);
     }
@@ -4026,7 +4026,7 @@ public:
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -5146,7 +5146,7 @@ public:
     });
     // The wait suspends the stream; the label is written on the GPU thread between slices.
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       Require(name, "wait holds", !drained.load() && suffix == 0 && ce_suffix == 0,
               "the stream passed its unsatisfied wait");
       label = 1;
@@ -5211,14 +5211,14 @@ public:
     std::thread::id gpu_thread;
     std::thread::id nested_thread;
     uint32_t order = 0;
-    gpu.SendCommand([&order] { order = 1; });
-    gpu.SendCommandSync([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&order] { order = 1; });
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       gpu_thread = std::this_thread::get_id();
       Require("GpuCommandLane", "FIFO", order == 1,
               "synchronous command overtook an older host command");
       Require("GpuCommandLane", "GPU context", GuestGpu::IsGpuThread(),
               "host command did not run on the GPU thread");
-      gpu.SendCommandSync(
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness,
           [&nested_thread] { nested_thread = std::this_thread::get_id(); });
       order = 2;
     });
@@ -5264,7 +5264,7 @@ public:
       constexpr uint64_t release_tick = 1;
       auto &gpu_scheduler = context.GetCommandScheduler();
       auto processor = std::make_unique<CommandProcessor>(context, 0);
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         processor->BufferInit();
         SubmitInfo blocked_submit;
         blocked_submit.AddWait(blocked_timeline, release_tick);
@@ -5276,7 +5276,7 @@ public:
       alignas(uint64_t) uint64_t cb_db_release_label = UINT64_MAX;
       bool parser_kept_nonblocking_boundaries = false;
       std::jthread no_gpu_wait([&] {
-        gpu.SendCommandSync([&] {
+        gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
           processor->BufferInit();
           const auto tick_before = gpu_scheduler.CurrentTick();
           processor->TriggerEvent(0x16u, 0u);
@@ -5345,7 +5345,7 @@ public:
                   vk::Result::eSuccess,
               "failed to release the blocked GPU timeline");
       no_gpu_wait.join();
-      gpu.SendCommandSync([&] { gpu_scheduler.Finish(); });
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] { gpu_scheduler.Finish(); });
       m_runtime_context.device.destroySemaphore(blocked_timeline, nullptr);
       Require("GpuCommandLane", "nonblocking GPU packets",
               parser_did_not_wait_gpu && parser_kept_nonblocking_boundaries,
@@ -5356,7 +5356,7 @@ public:
       alignas(uint64_t) uint64_t release_label = 0;
       alignas(uint64_t) uint64_t gds_label = UINT64_MAX;
       bool release_mem_submission_counts = false;
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         processor->BufferInit();
 
         const auto clock_before = Sync::ReadReferenceClock();
@@ -5426,7 +5426,7 @@ public:
             gds_interrupt_result == Pm4ProcessResult::Complete &&
             gds_interrupt_waited_once && batch_boundary_submits;
       });
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         gpu_scheduler.Finish();
         gpu_scheduler.WaitPriorityOperations(gpu_scheduler.CurrentTick() - 1);
       });
@@ -5461,7 +5461,7 @@ public:
       write_packet(live_graphics_commands.data(), &live_graphics_value, 11);
       std::binary_semaphore graphics_gate_entered{0};
       std::binary_semaphore graphics_gate_release{0};
-      gpu.SendCommand([&] {
+      gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
         graphics_gate_entered.release();
         graphics_gate_release.acquire();
       });
@@ -5488,7 +5488,7 @@ public:
       write_packet(ordered_commands.data() + 7, &ordered_value, 11);
       gpu.Submit(ordered_commands, {});
       ordered_commands[11] = 22;
-      gpu.SendCommandSync([&] { ordered_label = 1; });
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] { ordered_label = 1; });
       drain_submissions();
       Require("GpuCommandLane", "borrowed graphics commands after a wait",
               ordered_value == 22,
@@ -5501,7 +5501,7 @@ public:
     write_packet(live_compute_commands.data(), &live_compute_value, 33);
     std::binary_semaphore compute_gate_entered{0};
     std::binary_semaphore compute_gate_release{0};
-    gpu.SendCommand([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
       compute_gate_entered.release();
       compute_gate_release.acquire();
     });
@@ -5547,7 +5547,7 @@ public:
           return packet;
         };
     const auto finish_gpu = [&] {
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         scheduler.Finish();
         scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
@@ -5581,7 +5581,7 @@ public:
         make_interrupt_packet(0, 1, nullptr, 0, 0x234u);
     std::binary_semaphore interrupt_gate_entered{0};
     std::binary_semaphore interrupt_gate_release{0};
-    gpu.SendCommand([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
       interrupt_gate_entered.release();
       interrupt_gate_release.acquire();
     });
@@ -5630,7 +5630,7 @@ public:
         1, 0, &compute_interrupt_label, 0x55667788u, 0x456u);
     std::binary_semaphore compute_interrupt_gate_entered{0};
     std::binary_semaphore compute_interrupt_gate_release{0};
-    gpu.SendCommand([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
       compute_interrupt_gate_entered.release();
       compute_interrupt_gate_release.acquire();
     });
@@ -5723,7 +5723,7 @@ public:
     write_packet(polling_commands.data() + 9, &packet_marker_b, 22);
     std::binary_semaphore stream_gate_entered{0};
     std::binary_semaphore stream_gate_release{0};
-    gpu.SendCommand([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
       stream_gate_entered.release();
       stream_gate_release.acquire();
     });
@@ -5738,7 +5738,7 @@ public:
     const auto polling_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (bool patched = false; !patched;) {
       const bool last_attempt = std::chrono::steady_clock::now() > polling_deadline;
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         if ((packet_marker_a == 11 && packet_marker_b == 0) || last_attempt) {
           packet_marker_a_at_callback = packet_marker_a;
           packet_marker_b_at_callback = packet_marker_b;
@@ -5797,7 +5797,7 @@ public:
       ordered_finished = true;
     });
     ordered_started.acquire();
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       Require("GpuCommandLane", "submit done barrier", !ordered_finished.load(),
               "submit done returned before a queued submission");
       label = 1;
@@ -5853,13 +5853,13 @@ public:
           std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
       while (std::chrono::steady_clock::now() < deadline &&
              !(suspended && compute_overtook)) {
-        gpu.SendCommandSync([&] {
+        gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
           suspended = fence_prefix == 11 && fence_suffix == 0;
           compute_overtook |= fence_compute == 33 && fence_suffix == 0;
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
-      gpu.SendCommandSync([&] { fence_label = 1; });
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] { fence_label = 1; });
       drain_submissions();
       Require("GpuCommandLane", "frame fence",
               suspended && fence_suffix == 22 && fence_compute == 33 &&
@@ -5884,11 +5884,11 @@ public:
         const auto wait_deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         while (std::chrono::steady_clock::now() < wait_deadline && !waiting) {
-          gpu.SendCommandSync(
+          gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness,
               [&] { waiting = fence_prefix == 11 && fence_suffix == 0; });
         }
         // Frame N cannot complete before its label is set, so nothing has read these bytes.
-        gpu.SendCommandSync([&] {
+        gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
           frame_n1_graphics[4] = 22;
           fence_label = 1;
         });
@@ -5916,7 +5916,7 @@ public:
     });
     const bool unmap_returned =
         unmap_complete.try_acquire_for(std::chrono::seconds(2));
-    gpu.SendCommandSync([&] { label = 1; });
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] { label = 1; });
     if (!unmap_returned) {
       unmap_complete.acquire();
     }
@@ -5930,7 +5930,7 @@ public:
 
     auto &scheduler = context.GetCommandScheduler();
     std::atomic<bool> normal_completed{false};
-    gpu.SendCommandSync(
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness,
         [&] { scheduler.DeferOperation([&] { normal_completed = true; }); });
     resources.MapMemory(empty_unmap_base, empty_unmap_size);
     resources.UnmapMemory(empty_unmap_base, empty_unmap_size);
@@ -5941,7 +5941,7 @@ public:
 
     std::binary_semaphore priority_entered{0};
     std::binary_semaphore release_priority{0};
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       scheduler.DeferPriorityOperation([&] {
         priority_entered.release();
         release_priority.acquire();
@@ -5954,7 +5954,7 @@ public:
     std::binary_semaphore priority_unmap_entered{0};
     std::binary_semaphore priority_unmap_complete{0};
     std::jthread priority_unmap_thread([&] {
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         priority_unmap_entered.release();
         resources.UnmapMemory(empty_unmap_base, empty_unmap_size);
       });
@@ -6050,7 +6050,7 @@ public:
     gpu.Submit(dma_commands, {});
     drain_submissions();
     constexpr uint32_t clean_fill_value = 0xdecafbad;
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       auto &buffer_cache = resources.GetBufferCache();
       Require("GpuCommandLane", "clean cached setup",
               buffer_cache.IsRegionRegistered(clean_cached_fill,
@@ -6150,7 +6150,7 @@ public:
                                                           clean_copy_words[1]},
             "host-memory fill/copy did not update the clean cached mirror");
 
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       Require("GpuCommandLane", "GPU memory invalidation",
               resources.InvalidateMemory(fault_base, sizeof(uint32_t)),
               "GPU memory invalidation did not find its mapped range");
@@ -6167,7 +6167,7 @@ public:
     constexpr uint32_t dirty_fault_stale = 0x0ddba11u;
     std::memcpy(reinterpret_cast<void *>(dirty_fault_address),
                 &dirty_fault_stale, sizeof(dirty_fault_stale));
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       auto dirty = buffer_cache.ObtainBuffer(
           dirty_fault_address, sizeof(dirty_fault_value), true, false);
       Require("GpuCommandLane", "dirty tracked fault setup",
@@ -6185,7 +6185,7 @@ public:
     std::binary_semaphore block_release{0};
     std::binary_semaphore clean_fault_complete{0};
     bool clean_fault_handled = false;
-    gpu.SendCommand([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
       block_entered.release();
       block_release.acquire();
     });
@@ -6234,7 +6234,7 @@ public:
 
     constexpr uint64_t empty_copy_fault_address = fault_base + 0xe000;
     constexpr uint32_t empty_copy_fault_value = 0x6b28d1efu;
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       auto dirty = buffer_cache.ObtainBuffer(empty_copy_fault_address,
                                              sizeof(empty_copy_fault_value),
                                              true, false);
@@ -6289,7 +6289,7 @@ public:
     std::atomic<bool> submission_lane_entered{false};
     bool shutdown_owner_visible = false;
     resources.MapMemory(empty_unmap_base, empty_unmap_size);
-    gpu.SendCommand([&] {
+    gpu.SendCommand(Libs::Graphics::ServiceKind::Harness, [&] {
       command_entered.release();
       release_command.acquire();
       shutdown_owner_visible = &context.GetGpu() == &gpu;
@@ -10955,7 +10955,7 @@ public:
 
     // An unbounded (address) writer bound after the image write may have written its bytes
     // without taking the image's GPU ownership: the veto applies again.
-    gpu.SendCommandSync([&] { buffers.InvalidateContentRevisions(); });
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] { buffers.InvalidateContentRevisions(); });
     Require(name, "unbounded writer after the image write",
             !TextureCacheTestAccess::SafeToSyncIntoBuffer(textures, id) &&
                 !textures.FindImageFromRange(base, size, true, true),
@@ -10964,7 +10964,7 @@ public:
     // A content mark restored after the unbounded writer (a depth binding that did not write)
     // must not make the image look newer than that writer.
     const auto mark = textures.MarkContent(id);
-    gpu.SendCommandSync([&] { buffers.InvalidateContentRevisions(); });
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] { buffers.InvalidateContentRevisions(); });
     TextureCacheTestAccess::MarkGpuModified(textures, id);
     Require(name, "rewritten after the unbounded writer",
             TextureCacheTestAccess::SafeToSyncIntoBuffer(textures, id),
@@ -12586,7 +12586,7 @@ public:
       auto &buffer_cache = resources.GetBufferCache();
       std::pair<Libs::Graphics::Buffer *, uint64_t> mip_formatted;
       bool formatted_owner_was_absent = false;
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         formatted_owner_was_absent = !buffer_cache.IsRegionRegistered(
             mip_desc.info.data.address, mip_desc.info.data.size);
         mip_formatted = buffer_cache.ObtainBuffer(
@@ -17174,7 +17174,7 @@ public:
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       CommandProcessor processor(context, 0);
       processor.BufferInit();
       auto &scheduler = context.GetCommandScheduler();
@@ -17609,7 +17609,7 @@ public:
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       CommandProcessor processor(context, 0);
       processor.BufferInit();
       context.MapMemory(base, allocation_size);
@@ -17835,7 +17835,7 @@ public:
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -18128,7 +18128,7 @@ public:
       auto &context = *context_owner;
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         GraphicsInitJmpTables();
         CommandProcessor processor(context, 0);
         processor.Reset();
@@ -18307,7 +18307,7 @@ public:
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -18967,7 +18967,7 @@ public:
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -19280,7 +19280,7 @@ public:
     uint64_t mismatches = 0;
     uint64_t reused = 0;
     uint64_t partial = 0;
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -19679,7 +19679,7 @@ public:
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
     uint64_t continued = 0;
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -19901,7 +19901,7 @@ public:
     LibKernel::Memory::InstallGpuResources(&context);
     uint64_t committed = 0;
     uint64_t verified = 0;
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -20127,7 +20127,7 @@ public:
     uint64_t mismatches = 0;
     uint64_t write_continued = 0;
     uint64_t write_misses = 0;
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -20420,7 +20420,7 @@ public:
     uint64_t continued = 0;
     uint64_t late = 0;
     uint64_t mismatches = 0;
-    context.GetGpu().SendCommandSync([&] {
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
       processor.Reset();
@@ -20617,7 +20617,7 @@ public:
     };
     // Phase 1: two clock writes, their tick completed. Deferred writes are queued to this (GPU)
     // thread by the completion runner and run once the phase returns.
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       processor->Reset();
       processor->BufferInit();
@@ -20645,7 +20645,7 @@ public:
     // Phase 2: another clock write publishes the completed timestamps (not deferred ones, which
     // the queued deferred writes delivered before this phase).
     uint64_t after = 0;
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       after = Sync::ReadReferenceClock();
       Require(name, "trigger", process({&trigger}), "the trigger clock write did not complete");
     });
@@ -20678,7 +20678,7 @@ public:
               "record " + hex(begin_record) + "/" + hex(end_record) + ", GPU " + hex(begin) +
                   "/" + hex(end) + ", window [" + hex(before) + ", " + hex(after) + "]");
       // A slot the guest writes again before the rewrite keeps the guest's value.
-      gpu.SendCommandSync([&] {
+      gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         Require(name, "reused slot", process({&reused}), "the clock write did not complete");
         reused = 42;
@@ -20689,7 +20689,7 @@ public:
       Require(name, "guest write kept", reused == 42,
               "a slot the guest wrote again was rewritten: " + hex(reused));
     }
-    gpu.SendCommandSync([&] {
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       auto &scheduler = context.GetCommandScheduler();
       scheduler.Finish();
       scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
@@ -20697,7 +20697,7 @@ public:
     });
     // Deferred writes queued to the GPU thread by the last completions (into this function's
     // slots) run before this empty command.
-    gpu.SendCommandSync([] {});
+    gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [] {});
     Require(name, "verify", EopTimestamps::VerifyMismatches() == 0,
             "gpu-verify found " + std::to_string(EopTimestamps::VerifyMismatches()) +
                 " published timestamps before their recording or an earlier timestamp");
@@ -20782,7 +20782,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         scheduler.Begin(registers, user_config, shaders);
         context.MapMemory(base, allocation_size);
@@ -20923,7 +20923,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         scheduler.Begin(registers, user_config, shaders);
         context.MapMemory(base, allocation_size);
@@ -20944,7 +20944,7 @@ public:
       });
       const auto first = *reinterpret_cast<volatile u32 *>(output);
       const auto second = *reinterpret_cast<volatile u32 *>(output + 4);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
         context.UnmapMemory(base, allocation_size);
@@ -21046,7 +21046,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         registers.SetColorBase(0, {.addr = base});
         registers.SetColorInfo(
@@ -21268,7 +21268,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         registers.SetColorBase(0, {.addr = base});
         registers.SetColorInfo(
@@ -21549,7 +21549,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         registers.SetColorBase(0, {.addr = base});
         registers.SetColorInfo(0, {.dcc_compression_enable = true,
@@ -21723,7 +21723,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         scheduler.Begin(registers, user_config, shaders);
         auto &texture_cache = context.GetTextureCache();
@@ -21998,7 +21998,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         auto &executor = context.GetRenderExecutor();
         registers.SetColorBase(0, {.addr = color_address});
@@ -22223,7 +22223,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         scheduler.Begin(registers, user_config, shaders);
         auto &cache = context.GetBufferCache();
@@ -22262,7 +22262,7 @@ public:
               neighbour_word == 0x0badf00du && unbacked_word == unbacked_expected,
               "a page the dispatch did not write changed, or the logged store is missing: " +
                   Hex(neighbour_word) + " " + Hex(unbacked_word));
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
         context.UnmapMemory(base, allocation_size);
@@ -22448,7 +22448,7 @@ public:
       HW::Shader shaders{};
       context.InitializeGpu(nullptr);
       LibKernel::Memory::InstallGpuResources(&context);
-      context.GetGpu().SendCommandSync([&] {
+      context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         auto &scheduler = context.GetCommandScheduler();
         registers.SetColorBase(0, {.addr = base});
         registers.SetColorInfo(
