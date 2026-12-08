@@ -15,7 +15,7 @@ class Digest {
 public:
 	Digest() {
 		const char* value = std::getenv("KYTY_DRAW_RESOLVE_DIGEST");
-		Gate::s_on        = value != nullptr && std::strcmp(value, "1") == 0;
+		Gate::g_on        = value != nullptr && std::strcmp(value, "1") == 0;
 	}
 
 	void Begin() {
