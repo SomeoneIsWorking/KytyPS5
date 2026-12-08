@@ -11719,6 +11719,27 @@ unchanged prepass `vs:7c5921c7` 0.283 / 0.268 / 0.249 -> 0.213 / 0.212 / 0.213. 
 
 Tests: `--depth-feedback-only`.
 
+### 6. memory: 256 KiB fault-ahead windows on Linux
+
+Commit: `perf(memory): open 256 KiB fault-ahead windows on Linux` · **Guest memory tracking**
+
+`KYTY_FAULT_AHEAD_ADAPT=auto` gave Linux with mprotect tracking 1 MiB windows from the start (and
+the measured slow level reaches 2 on the Fedora PC anyway: tightening calls ~20 us beyond their
+pages). Every write fault then made up to 1 MiB CPU-dirty, and the BDA pass uploaded it: about
+32 MB a frame in Aerial Garden, 99.7 % of it fault-tracked pages, not hot pages. On Linux the
+window is now 256 KiB whatever the level; the startup floor for Linux mprotect and
+`SlowLevelTracker::Raise` are gone. The write faults land on idle guest workers.
+
+Game, Aerial Garden, `--gpu-time alternate`, three interleaved runs per arm (batch
+`gpu-faultahead-ab`): upload batches against the prepass 0.184 / 0.227 / 0.150 -> 0.115 / 0.111 /
+0.113 (0.166-0.223 -> 0.115-0.159 ms a frame); write faults ~30 -> 50-135 a frame, handler time
+21.7-29.8 -> 25.1-28.5 ms a frame on guest threads; CP instructions per present 142.2-143.1 ->
+143.1-145.9 M (inside the 1.9 % spread). This build by default (batch `gpu-fa256-prove`): upload
+ratio 0.118, 84 faults a frame, 141.9 M. `KYTY_UFFD_WP=1` works unprivileged on Fedora 45's kernel
+and cuts the handler time to 15-18 ms a frame, but adds nothing to the upload cut.
+
+Tests: `memory_tracker_tests`.
+
 ## Complete U59 file delta from shared base
 
 Added/modified/deleted paths are listed below. This includes implementation, tests,

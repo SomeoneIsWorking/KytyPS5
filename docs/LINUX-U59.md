@@ -49,10 +49,9 @@ so with many game threads writing at once the faults queue behind each other.
 A Linux user measured about 83 us per fault (Windows: a few us) and about 8 fps
 at the Astro Bot Sky Garden. Current main opens a larger window around each
 write fault, scaled automatically to the fault cost the emulator measures on
-the PC (`KYTY_FAULT_AHEAD_ADAPT`, on by default; Linux with `mprotect` starts at
-1 MiB windows). With a slow-fault simulation on Windows: about 9 -> 27 fps; in a
-WSL2 benchmark the writer threads' stalls fell from 35-44 ms to about 1 ms per
-frame. The log shows the measured costs in a `Kyty platform:` line and
+the PC (`KYTY_FAULT_AHEAD_ADAPT`, on by default; Linux always uses 256 KiB
+windows, since larger ones only added GPU upload bytes there). With a slow-fault
+simulation on Windows: about 9 -> 27 fps. The log shows the measured costs in a `Kyty platform:` line and
 `Kyty fault cost:` lines (at startup and every 60 s).
 
 1. Kernel 6.4 or newer is recommended (`uname -r`).
