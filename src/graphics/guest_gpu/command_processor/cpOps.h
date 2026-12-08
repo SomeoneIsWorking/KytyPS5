@@ -550,6 +550,8 @@ struct VerifyTotals {
 	std::atomic<uint64_t> lockstep_answers {0}; // lockstep results handed to the reference
 };
 [[nodiscard]] VerifyTotals& GetVerifyTotals();
+// One "CpSeqVerify:" totals line when KYTY_CP_SEQ_VERIFY is on.
+void ReportVerifyTotals();
 
 } // namespace Libs::Graphics::CpSeq
 

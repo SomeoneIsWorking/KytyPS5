@@ -67,7 +67,7 @@ the serial resolver's result depends on GPU progress, guest CPU timing or anothe
 | Lockstep ops: `WaitRegMem`, `WaitFlipDone`, `Predication`, `CondExec`, `Branch`, `LockstepRead` | `cp/cpOps.h` `IsLockstep`; `gfx/graphicsRun.cpp` `ExecWaitRegMemSized` | the result is read from guest memory at execution and can suspend the queue; the sequencer cannot parse past it before the answer (`cpSequencer.h`) |
 | `Flip` | `ExecFlip` | always flushes, writes a label, presents |
 | `Handoff` (constant-engine submission) | `ProcessSequenced` → `ProcessGraphicsDirect` | parsed and executed directly on the GPU thread |
-| Submission start with a frame fence | `Sequencer::NoteStarted` | the sequencer reads its bytes only after it starts |
+| Submission start with a frame fence | `Sequencer::NoteCompletedBelow` | the sequencer reads its bytes only once every submission up to the fence completed (`GuestGpu::FrameFencePassed`), not when the resolver starts it |
 | Service commands, other queues' slices | `GuestGpu::ThreadRun`, `ProcessCommands` | they run on the GPU thread between ops and mutate caches (mapping changes, readbacks) |
 | `SubmitFlipPreparation`, garbage collection at submission end | `ProcessSequenced`: `RunGarbageCollector` before `BufferFlush` | structural changes |
 

@@ -17,7 +17,8 @@
 // Ordering points: the sequencer stops until the resolver has executed the op at
 // - a lockstep op (waits, predication, COND_EXEC, branches, lockstep reads). The resolver hands
 //   the result back through Answer;
-// - the start of a submission admitted with a frame fence (NoteStarted);
+// - a submission admitted with a frame fence, until every submission up to the fence completed
+//   (NoteCompletedBelow) or the resolver started it past the fence's timeout (NoteStarted);
 // - a constant-engine submission, which the resolver parses and executes itself (Handoff op,
 //   NoteHandoffDone);
 // - command bytes under a pending CP write (NoteExecuted).
@@ -114,6 +115,8 @@ public:
 
 	// ---- Resolver (GPU thread) ----
 	void NoteStarted(uint64_t submission);
+	// Every submission (any queue) with a sequence below `sequence` has completed.
+	void NoteCompletedBelow(uint64_t sequence);
 	void Answer(uint64_t op_sequence, uint64_t value);
 	// Every op before `next_op` has executed (and released its snapshot and window slot).
 	void NoteExecuted(uint64_t next_op);
@@ -144,6 +147,9 @@ public:
 	}
 	[[nodiscard]] uint64_t Started() const noexcept {
 		return m_started.load(std::memory_order_seq_cst);
+	}
+	[[nodiscard]] uint64_t CompletedBelow() const noexcept {
+		return m_completed_below.load(std::memory_order_seq_cst);
 	}
 	[[nodiscard]] uint64_t HandoffsDone() const noexcept {
 		return m_handoff_done.load(std::memory_order_seq_cst);
@@ -190,6 +196,7 @@ private:
 	std::atomic<uint64_t> m_answered {0}; // lockstep op sequence + 1 of the last answer
 	uint64_t              m_answer_value = 0;
 	std::atomic<uint64_t> m_started {0};
+	std::atomic<uint64_t> m_completed_below {0};
 	std::atomic<uint64_t> m_handoff_done {0};
 };
 

@@ -117,6 +117,11 @@ void Sequencer::NoteStarted(uint64_t submission) {
 	Bump();
 }
 
+void Sequencer::NoteCompletedBelow(uint64_t sequence) {
+	m_completed_below.store(sequence, std::memory_order_seq_cst);
+	Bump();
+}
+
 void Sequencer::Answer(uint64_t op_sequence, uint64_t value) {
 	m_answer_value = value;
 	m_answered.store(op_sequence + 1u, std::memory_order_seq_cst);

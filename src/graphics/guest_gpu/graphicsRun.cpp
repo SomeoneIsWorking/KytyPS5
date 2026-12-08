@@ -1844,6 +1844,12 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 			gpu->m_in_flight.erase(submission.sequence);
 			gpu->m_completed_submissions.fetch_add(1, std::memory_order_release);
+			if (gpu->m_sequencer != nullptr) {
+				// The sequencer's frame fence (CommandProcessor::SequenceSubmission).
+				gpu->m_sequencer->NoteCompletedBelow(gpu->m_in_flight.empty()
+				                                         ? gpu->m_next_submission_sequence
+				                                         : *gpu->m_in_flight.begin());
+			}
 			if (gpu->m_done_waiters != 0) {
 				gpu->m_done_progress.SignalAll();
 			}
@@ -1998,8 +2004,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
 		submission.started = true;
 		PaceLog::NoteCpSubmission(submission.pace_enqueue_ns, submission.reset_processor);
 		cp.SetSubmitId(++m_submit_id);
-		// The frame fence's ordering point: the sequencer reads a fenced submission's command
-		// bytes only from here on.
+		// Releases a fenced submission's parse past a timed-out frame fence.
 		m_sequencer->NoteStarted(submission.sequence);
 		// KYTY_CP_COMMIT_STATS: a guest frame starts with the processor reset after
 		// sceAgcSuspendPoint.
@@ -5392,12 +5397,17 @@ bool CommandProcessor::SequenceSubmission(const CpSeq::Intake& intake) {
 	DrawPrep::t_worker_thread = true;
 	auto& sequencer = *m_sequencer;
 	if (intake.graphics && intake.frame_fence != 0) {
-		// Ordering point (the frame fence): the command bytes of a fenced submission are read only
-		// once the resolver has started it, i.e. once the work the fence orders has completed.
-		if (!sequencer.Wait([&] { return sequencer.Started() >= intake.sequence; })) {
+		// The frame fence: GuestGpu::FrameFencePassed's predicate, or a start past its timeout.
+		if (!sequencer.Wait([&] {
+			    return sequencer.CompletedBelow() > intake.frame_fence ||
+			           sequencer.Started() >= intake.sequence;
+		    })) {
 			return false;
 		}
-		m_pending_writes.clear();
+		// The previous submission may still execute: its pending writes stay.
+		const auto executed = sequencer.Executed();
+		std::erase_if(m_pending_writes,
+		              [executed](const PendingWrite& write) { return write.op < executed; });
 		m_barrier_epoch++;
 	}
 	// Diagnostics: a submission start is a stop of the sequencer when the resolver may have
