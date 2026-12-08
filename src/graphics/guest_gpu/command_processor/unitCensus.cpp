@@ -83,9 +83,6 @@ struct Totals {
 	std::array<uint64_t, KindCount> lockstep_kinds {};
 	LevelTotals                     resolver;
 	LevelTotals                     guest;
-	// Resolver units if only synchronous service commands still ended them (held: the rest wait
-	// for the next guest boundary, and so do slice yields).
-	LevelTotals                            held;
 	std::array<uint64_t, ServiceMaskCount> service_masks {}; // service boundaries by kinds that ran
 	std::array<uint64_t, ServiceKindCount> between {};       // commands run between slices
 	std::array<uint64_t, SliceEndCount>    slice_ends {};
@@ -169,8 +166,6 @@ public:
 		m_next_start = start;
 		m_guest.Close(m_totals.guest);
 		m_next_guest = start;
-		m_held.Close(m_totals.held);
-		m_next_held = start;
 		if (start == Start::Submission) {
 			m_totals.submissions++;
 			m_submission_work = false;
@@ -186,9 +181,6 @@ public:
 		if (!m_guest.open) {
 			m_guest.Open(m_next_guest);
 		}
-		if (!m_held.open) {
-			m_held.Open(m_next_held);
-		}
 		if (!m_unit.open) {
 			m_unit.Open(m_next_start);
 		}
@@ -200,7 +192,6 @@ public:
 			case OpKind::DrawIndirectMulti:
 				m_unit.draws++;
 				m_guest.draws++;
-				m_held.draws++;
 				m_totals.draws++;
 				m_submission_work = true;
 				break;
@@ -208,7 +199,6 @@ public:
 			case OpKind::DispatchIndirect:
 				m_unit.dispatches++;
 				m_guest.dispatches++;
-				m_held.dispatches++;
 				m_totals.dispatches++;
 				m_submission_work = true;
 				break;
@@ -233,9 +223,6 @@ public:
 
 	void ServiceKinds(uint32_t kinds) {
 		m_totals.service_masks[kinds & (ServiceMaskCount - 1u)]++;
-		if ((kinds & UrgentKinds) != 0) {
-			HeldBreak(Start::Service);
-		}
 	}
 
 	void ServiceBetween(ServiceKind kind) {
@@ -300,19 +287,10 @@ public:
 	void Report() {
 		Boundary(Start::Resume);
 		m_guest.Close(m_totals.guest);
-		m_held.Close(m_totals.held);
 		Print("total", Totals {});
 	}
 
 private:
-	void HeldBreak(Start start) {
-		ScanStructure();
-		if (m_held.open) {
-			m_held.Close(m_totals.held);
-			m_next_held = start;
-		}
-	}
-
 	void NoteResume() {
 		m_resume_pending = false;
 		const auto r     = static_cast<size_t>(m_resume_reason);
@@ -320,9 +298,6 @@ private:
 		m_totals.resumes_compute[r] += (m_foreign & ComputeSliceBit) != 0 ? 1u : 0u;
 		m_totals.resumes_held[r] += (m_foreign & ~ComputeSliceBit & ~UrgentKinds) != 0 ? 1u : 0u;
 		m_totals.resumes_urgent[r] += (m_foreign & UrgentKinds) != 0 ? 1u : 0u;
-		if ((m_foreign & UrgentKinds) != 0) {
-			HeldBreak(Start::Resume);
-		}
 	}
 
 	// Structure changes since the last scan: buffer (structure log) and image registrations.
@@ -359,9 +334,6 @@ private:
 			}
 			if (m_guest.open) {
 				m_guest.Structure();
-			}
-			if (m_held.open) {
-				m_held.Structure();
 			}
 		}
 	}
@@ -409,7 +381,6 @@ private:
 		std::printf("\n");
 		PrintLevel(label, "guest", t.guest, base.guest, draws, flips);
 		PrintLevel(label, "resolver", t.resolver, base.resolver, draws, flips);
-		PrintLevel(label, "held", t.held, base.held, draws, flips);
 		std::printf("UnitCensus %s services/f: boundaries by kinds", label);
 		for (size_t mask = 1; mask < ServiceMaskCount; mask++) {
 			if (t.service_masks[mask] == base.service_masks[mask]) {
@@ -461,8 +432,6 @@ private:
 	uint64_t m_interval_start  = 0;
 	Unit     m_unit;
 	Unit     m_guest;
-	Unit     m_held;
-	Start    m_next_held      = Start::Submission;
 	bool     m_resume_pending = false;
 	SliceEnd m_resume_reason  = SliceEnd::Complete;
 	uint32_t m_foreign        = 0;

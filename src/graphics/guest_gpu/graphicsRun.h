@@ -163,6 +163,10 @@ private:
 	[[nodiscard]] bool HasPendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire) != 0;
 	}
+	// Some pending command has a waiting caller (IsSyncService).
+	[[nodiscard]] bool HasSyncCommands() const noexcept {
+		return m_pending_sync_commands.load(std::memory_order_acquire) != 0;
+	}
 	bool              Process(Submission& submission);
 	// KYTY_CP_SEQ=1: a queue-0 submission, executed from the sequencer's ops.
 	bool              ProcessSequenced(Submission& submission);
@@ -187,6 +191,7 @@ private:
 	};
 	std::deque<ServiceCommand>                     m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
+	std::atomic_uint32_t                           m_pending_sync_commands {0};
 	std::deque<DeferredLabel>                      m_deferred_labels; // m_queue_mutex
 	std::atomic_uint32_t                           m_deferred_label_count {0};
 	std::atomic_bool                               m_cp_visible_labels {false}; // ever added

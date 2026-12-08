@@ -23,7 +23,8 @@ inline constexpr const char* ServiceKindNames[] = {"label", "gds-eop", "interrup
                                                    "fault", "unmap",   "harness"};
 static_assert(std::size(ServiceKindNames) == static_cast<size_t>(ServiceKind::Count));
 
-// A guest or host thread waits for the command.
+// A guest or host thread waits for the command: it runs at the resolver's next op. The others
+// wait for the end of the open guest unit (CommandProcessor::ResolveSubmission).
 [[nodiscard]] constexpr bool IsSyncService(ServiceKind kind) noexcept {
 	return kind == ServiceKind::FaultReadback || kind == ServiceKind::Unmap ||
 	       kind == ServiceKind::Harness;

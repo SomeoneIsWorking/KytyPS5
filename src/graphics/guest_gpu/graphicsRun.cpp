@@ -310,6 +310,9 @@ void GuestGpu::SendCommand(ServiceKind kind, Common::UniqueFunction<void>&& comm
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	m_commands.push_back({kind, std::move(command)});
+	if (IsSyncService(kind)) {
+		m_pending_sync_commands.fetch_add(1, std::memory_order_release);
+	}
 	m_pending_commands.fetch_add(1, std::memory_order_release);
 	m_work_available.Signal();
 }
@@ -324,6 +327,9 @@ uint32_t GuestGpu::ProcessCommands() {
 			EXIT_IF(m_commands.empty());
 			command = std::move(m_commands.front());
 			m_commands.pop_front();
+			if (IsSyncService(command.kind)) {
+				m_pending_sync_commands.fetch_sub(1, std::memory_order_acq_rel);
+			}
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
 		kinds |= 1u << static_cast<uint32_t>(command.kind);
@@ -403,6 +409,9 @@ bool GuestGpu::TrySendCommand(ServiceKind kind, Common::UniqueFunction<void>&& c
 		return false;
 	}
 	m_commands.push_back({kind, std::move(command)});
+	if (IsSyncService(kind)) {
+		m_pending_sync_commands.fetch_add(1, std::memory_order_release);
+	}
 	m_pending_commands.fetch_add(1, std::memory_order_release);
 	m_work_available.Signal();
 	return true;
@@ -1081,7 +1090,8 @@ void CommandProcessor::MaybeFlushIdleGpu() {
 // async compute queues round-robin, and a graphics slice used to run until it completed or
 // blocked (up to ~100 ms of CP time per frame), so compute submissions waited that long. Every
 // that many draws the graphics CP checks whether another queue has runnable (not suspended)
-// work and, only then, ends its slice after the current packet (a slice end flushes).
+// work and, only then, ends its slice after the current packet (a slice end flushes); with the
+// sequencer, after the open guest unit's ordering point (ResolveSubmission).
 static Live::Switch g_gfx_slice_draws("KYTY_GFX_SLICE_DRAWS", [](const char* value) -> int64_t {
 	const auto parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 128ul;
 	return static_cast<int64_t>(std::min(parsed, 1000000ul));
@@ -1681,6 +1691,9 @@ void GuestGpu::ThreadRun(void* data) {
 			} else if (!gpu->m_commands.empty()) {
 				command = std::move(gpu->m_commands.front());
 				gpu->m_commands.pop_front();
+				if (IsSyncService(command.kind)) {
+					gpu->m_pending_sync_commands.fetch_sub(1, std::memory_order_acq_rel);
+				}
 				EXIT_IF(gpu->m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 				gpu->m_processing = true;
 			} else {
@@ -5918,11 +5931,18 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 	} scope(*this, execution);
 	CpSeq::UnitCensus::SliceScope census_slice;
 	auto& sequencer = *m_sequencer;
+	// A guest unit (the ops between two ordering points) is open: only commands with a waiting
+	// caller run inside it; the others, and a slice yield, wait for its end.
+	bool       unit_open = false;
+	const auto services  = [&unit_open] {
+        return g_gpu_state != nullptr &&
+               (unit_open ? g_gpu_state->HasSyncCommands() : g_gpu_state->HasPendingCommands());
+	};
 	for (;;) {
 		CommitStats::StepMark(CommitStats::Step::GapOpExit);
 		// Service commands run between ops: every op before this one has executed and no later
 		// one has, the serial point (P3-SEQUENCER.md 2.4).
-		if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
+		if (services()) {
 			CpSeq::UnitCensus::NoteBoundary(CpSeq::UnitCensus::Start::Service);
 			CpSeq::UnitCensus::NoteServiceKinds(g_gpu_state->ProcessCommands());
 		}
@@ -5950,7 +5970,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 				if (elapsed < CpSeq::ResolverSpinNs()) {
 					continue;
 				}
-				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
+				if (services()) {
 					break;
 				}
 				if (elapsed > 2'000'000u ||
@@ -5960,7 +5980,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 				std::this_thread::yield();
 			}
 			if (!produced) {
-				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
+				if (services()) {
 					continue;
 				}
 				execution.m_yielded = true;
@@ -6090,12 +6110,13 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		if (CpSeq::IsLockstep(kind)) {
 			sequencer.Answer(sequence, result.value);
 		}
-		if (CpSeq::IsLockstep(kind) || kind == CpSeq::OpKind::Flip) {
+		unit_open = !CpSeq::IsLockstep(kind) && kind != CpSeq::OpKind::Flip;
+		if (!unit_open) {
 			CpSeq::UnitCensus::NoteOrderingOp(kind);
 		}
 		sequencer.NoteExecuted(sequence + 1u);
 		execution.m_made_progress = true;
-		if (execution.m_yield) {
+		if (execution.m_yield && !unit_open) {
 			execution.m_yield   = false;
 			execution.m_yielded = true;
 			census_slice.Set(CpSeq::UnitCensus::SliceEnd::Yielded);
