@@ -68,7 +68,8 @@ the serial resolver's result depends on GPU progress, guest CPU timing or anothe
 | `Flip` | `ExecFlip` | always flushes, writes a label, presents |
 | `Handoff` (constant-engine submission) | `ProcessSequenced` → `ProcessGraphicsDirect` | parsed and executed directly on the GPU thread |
 | Submission start with a frame fence | `Sequencer::NoteCompletedBelow` | the sequencer reads its bytes only once every submission up to the fence completed (`GuestGpu::FrameFencePassed`), not when the resolver starts it |
-| Service commands, other queues' slices | `GuestGpu::ThreadRun`, `ProcessCommands` | they run on the GPU thread between ops and mutate caches (mapping changes, readbacks) |
+| Sync service commands (`IsSyncService`: fault readbacks, unmaps) | `CommandProcessor::ResolveSubmission`, `ProcessCommands` | a guest thread waits for them; they run at the next op and mutate caches (mapping changes, readbacks). Asynchronous ones and slice yields wait for the end of the guest unit (stage 0 prerequisites) |
+| Starved slices | `ResolveSubmission`, `GuestGpu::ThreadRun` | the sequencer had no op ready; compute slices ran |
 | `SubmitFlipPreparation`, garbage collection at submission end | `ProcessSequenced`: `RunGarbageCollector` before `BufferFlush` | structural changes |
 
 Everything else stays inside a unit and is journaled: draws (direct, published or snapshotted),
@@ -698,6 +699,106 @@ waits (stage 5; every wait passed at its first execution, so a guess that it pas
 right here), and whether service commands and compute slices can be held to unit boundaries
 instead of ending units (they split 70 % of the draws). With both, about 97 % of draws are in clean
 guest units, most of them in units of 256 draws or more.
+
+#### Stage 0 prerequisites: service commands, slices and waits (2026-12-08)
+
+The census now also counts, per frame:
+- service boundaries, by the kinds of command that ran (`ServiceKind`, `guest_gpu/serviceKind.h`);
+- the commands that ran between slices;
+- why each slice ended, and what ran before it resumed;
+- for each graphics wait, the path it passed by and the last command-processor write to its address.
+
+Aerial Garden on the PC (`measure.py --on pc`, batch `resolver-census`, fork 6a8fc5a6, five
+in-level 10 s windows of 5,200-6,000 draws a frame), per frame:
+
+**1. Service commands and slice resumes.** Every service command is a `GuestGpu::SendCommand`
+closure that the GPU thread runs between two ops (`ResolveSubmission`) or between slices
+(`ThreadRun`). The kinds:
+
+| kind | issuer (owner) | why it runs on the GPU thread | boundaries/f | to the next guest boundary? |
+|---|---|---|---|---|
+| `DeferredLabel` | the completion runner, after the label's tick completed (`CommandProcessor::TryDeferLabel`) | a label page may be write-protected; only the GPU thread may take the fault and its readback | 18.6-41.4 | yes |
+| `GdsEopRead` | the same (`TryDeferGdsRead`) | the same | 0 | yes |
+| `OrderedInterrupt` | the same (`WriteAtEndOfPipe`, interrupt-only events) | it must follow the labels before it | 0 | yes |
+| `EagerReadNote` | a guest thread's served read fault (`BufferCache::ReadMemory`) | tracker state is the GPU thread's | 0 | yes |
+| `FaultReadback` | a guest thread's fault on GPU-owned bytes (`BufferCache::ReadMemory`, `SendCommandSync`) | it needs the scheduler and the tracker; the guest thread is stopped until it returns | 0.2-0.4, and 0.8-1.0 with labels | no |
+| `Unmap` | a guest unmap (`RenderContext::UnmapMemory`, `SendCommandSync`) | the same; the caller waits | 0 | no |
+| `Harness` | capture, replay, tests | | 0 | no |
+
+Between slices, 33-94 label writes and 0.1-0.3 fault readbacks a frame ran as well.
+
+Slices that end before their submission's end:
+- yields, 4.4-5.7 a frame (`CommandProcessor::MaybeYieldSlice`, `KYTY_GFX_SLICE_DRAWS=512`, only
+  when a compute queue is runnable). Every one resumed after a compute slice.
+- starved slices, 0.8-1.1 a frame: the sequencer had no op ready, and the slice ended after 2 ms or
+  because a compute queue was runnable. Of these, 0.6-0.8 resumed after a compute slice.
+- no suspended waits in the level.
+
+Moving label writes, GDS copies, ordered interrupts and eager notes to the end of the open guest
+unit keeps guest-visible order:
+- They already run after their tick completed, later than the op that issued them, and nobody
+  waits for them.
+- The queue is FIFO, so their order holds. The only change is when the guest sees them, as if the
+  GPU had finished later.
+- The CP's own waits see a pending label through the CP-visible overlay (`KYTY_LABEL_MODE=split`),
+  so holding a label never fails a wait.
+
+A yield moved to the unit's ordering point gives the compute queues an interleaving that a wait in
+the same place already allowed. Fault readbacks and unmaps stay at the next op: holding them
+would stop a guest thread for up to a unit (two units a frame hold 1,024 or more draws). Starved
+slices stay, because they run compute while the sequencer is behind.
+
+Landed (`perf(resolver): hold async service commands and slice yields`): `ResolveSubmission`
+runs only `IsSyncService` commands while a guest unit is open. It honours a yield only after a
+lockstep op or a flip. On the aerial-4 replay the resolver's units are then the guest units: 246
+a frame, the same starts, sizes and clean shares. The op digest is unchanged, and verify mode
+shows 0 mismatches.
+
+Not measured in the game: no game runs after this change (the user, 2026-12-08: "[quote removed]"
+). One `measure.py --on pc` run with `KYTY_CP_UNIT_CENSUS=1` would show whether the level's
+resolver units equal its guest units, and what yields and label latency do to fps.
+
+**2. Speculation past waits.** What the graphics waits read, per frame:
+- 239.2-239.6 pass on the CP-visible value of an end-of-pipe label that the graphics queue wrote
+  earlier in the same submission (`IsSelfLabelWait`: the stream's last CP write, with a passing
+  value);
+- about 1 passes on a compute queue's pending label, and about 1 on a compute label already in
+  memory;
+- under 0.1 on the queue's own label already in memory;
+- none on a value the command processors did not write (the guest CPU or a shader).
+
+The compute queues wait 20 times a frame; their waits are not resolver units.
+
+On hardware, a wait on the queue's own end-of-pipe label drains the pipeline. Kyty orders the GPU
+work itself, the label's value is known when its op is parsed, and `KYTY_CP_WAIT_JOURNAL=1` (in the
+preset) already lets the sequencer parse past such waits. For 99% of the graphics waits, the
+outcome follows from the op stream; it is not a guess. A runner starting a unit past one needs:
+- **the start state:** the sequencer's register snapshot after the wait, which exists because the
+  sequencer parsed past it;
+- **validation:** the committer executes the wait before it adopts the unit. The wait must pass
+  without suspending. A foreign write to the label, from another queue or the guest CPU, makes it
+  fail and the unit is dropped. Bytes the GPU wrote before the wait are readbacks (S, 5.4), where
+  the runner stops anyway;
+- **the open recording:** the unit continues the committer's command buffer (stage 5, second
+  part). This is the remaining cost of these units. Flushing at each of the 240 waits a frame
+  would add 240 submits, so stitching the per-recording shadows is the way, and stage 1 measures
+  its conforms.
+
+The two compute-label waits a frame guard the compute queue's output, which later draws read.
+They stay unit boundaries.
+
+**Shares of draws.** Clean draws in speculable units, per in-level window:
+- today: units that start at a submission start hold 4.6-12.5%;
+- with (1) alone: 17.0-25.6%;
+- with (1) and (2): units after self-label waits count too, which gives 79-98% (79.0, 87.9, 89.1,
+  81.3 and 98.2%), less the units after the two compute-label waits.
+
+Stage 1 is a go with both (1) and (2), above the 60% exit criterion. It covers units at
+submission starts and after self-label waits, and its first measurements are the open-recording
+conforms and the adoption rate. Without (2) it is not: 17-26% is under the criterion.
+
+The units are large: two a frame hold about 54% of the draws, which bounds stage 2's alternation,
+as its risks already say.
 
 ### Stage 1: shadow speculation with full serial validation (verify mode)
 
