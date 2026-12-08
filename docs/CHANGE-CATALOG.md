@@ -11699,6 +11699,26 @@ Tests: `--codegen-only LdsWideReadEnd` (DS_READ_B128 at addresses from memory in
 the end and past it), `--lds-limit-only`, `--wave64-only`, `--lds-device-buffer-only`,
 `--ds-ordered-count-only`.
 
+### 5. renderer: a sampled depth target takes both scopes in one transition
+
+Commit: `perf(renderer): a sampled depth target takes both scopes in one transition` · **Renderer barriers**
+
+A draw that both tests and samples its depth target (read-only depth layout) transitioned it with
+only the attachment access, and binding its descriptor then issued a second same-layout barrier
+for shader read. `AcquireRenderTargets` now asks for attachment and shader-read access in the one
+transition whenever the draw samples the depth aspect, as the feedback-keep path already did.
+
+Astro Bot, Aerial Garden: the 1920x1080 main depth buffer's same-layout read-only barriers per
+sampling draw are gone and its transitions fall about 42 % per unit of work; the remaining ones
+toggle between depth writes and sampling draws.
+
+Game, `--gpu-time alternate`, three interleaved runs per arm (batch `gpu-img-ab`): image barriers
+batched before draws 0.308 / 0.250 / 0.231 -> 0.197 / 0.197 / 0.203 ms a frame, against the
+unchanged prepass `vs:7c5921c7` 0.283 / 0.268 / 0.249 -> 0.213 / 0.212 / 0.213. fps p50 32.2 /
+33.7 / 34.1 -> 33.8 / 35.7 / 34.8; CP instructions per present unchanged. Pictures unchanged.
+
+Tests: `--depth-feedback-only`.
+
 ## Complete U59 file delta from shared base
 
 Added/modified/deleted paths are listed below. This includes implementation, tests,

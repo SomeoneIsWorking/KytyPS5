@@ -1077,6 +1077,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			buffer.NoteFeedbackKeep(ordering);
 			image.AdoptState(tracked.pl_stage, sampled, layout);
 			access = sampled;
+		} else if (sampled_aspects) {
+			// Take the shader-read scope here, not in a second barrier at descriptor binding.
+			access = sampled;
 		}
 		m_depth_feedback = {depth.image_id, static_cast<bool>(draw_writes), true};
 		image.binding.attachment_layout = layout;
