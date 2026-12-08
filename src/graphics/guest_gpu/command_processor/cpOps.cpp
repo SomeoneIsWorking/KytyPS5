@@ -1,5 +1,7 @@
 #include "graphics/guest_gpu/command_processor/cpOps.h"
 
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <xxhash.h>
@@ -79,6 +81,20 @@ uint32_t PrefetchDraws() {
 VerifyTotals& GetVerifyTotals() {
 	static VerifyTotals totals;
 	return totals;
+}
+
+void ReportVerifyTotals() {
+	if (VerifyMode() == 0) {
+		return;
+	}
+	const auto& t = GetVerifyTotals();
+	std::printf("CpSeqVerify: %" PRIu64 " streams, %" PRIu64 " ops checked, %" PRIu64
+	            " mismatches, %" PRIu64 " read divergences, %" PRIu64 " lockstep answers\n",
+	            t.streams.load(std::memory_order_relaxed), t.checks.load(std::memory_order_relaxed),
+	            t.mismatches.load(std::memory_order_relaxed),
+	            t.read_divergences.load(std::memory_order_relaxed),
+	            t.lockstep_answers.load(std::memory_order_relaxed));
+	std::fflush(stdout);
 }
 
 const char* OpKindName(OpKind kind) noexcept {

@@ -5868,6 +5868,36 @@ public:
                             "frame's suspended submission completed"
                           : "with KYTY_FRAME_FENCE=0 async compute did not run while the "
                             "previous frame was suspended");
+
+      // KYTY_CP_SEQ=1: a fenced submission's bytes are parsed only after the previous frame completed.
+      if (frame_fence && CpSeq::ConfiguredMode() == CpSeq::Mode::Thread) {
+        fence_label = 0;
+        fence_prefix = 0;
+        fence_suffix = 0;
+        uint32_t fenced_value = 0;
+        std::array<uint32_t, 5> frame_n1_graphics{};
+        write_packet(frame_n1_graphics.data(), &fenced_value, 11);
+        gpu.Submit(frame_n, {});
+        gpu.Done();
+        gpu.Submit(frame_n1_graphics, {});
+        bool waiting = false;
+        const auto wait_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (std::chrono::steady_clock::now() < wait_deadline && !waiting) {
+          gpu.SendCommandSync(
+              [&] { waiting = fence_prefix == 11 && fence_suffix == 0; });
+        }
+        // Frame N cannot complete before its label is set, so nothing has read these bytes.
+        gpu.SendCommandSync([&] {
+          frame_n1_graphics[4] = 22;
+          fence_label = 1;
+        });
+        drain_submissions();
+        Require("GpuCommandLane", "sequencer frame fence",
+                waiting && fence_suffix == 22 && fenced_value == 22,
+                "the sequencer read a fenced graphics submission before the previous frame "
+                "completed (value " + std::to_string(fenced_value) + ")");
+      }
     }
 
     auto &resources = context;
