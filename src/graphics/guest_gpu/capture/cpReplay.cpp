@@ -3,6 +3,7 @@
 #include "graphics/guest_gpu/capture/cpCaptureFile.h"
 #include "graphics/guest_gpu/capture/frameMeter.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
+#include "graphics/guest_gpu/command_processor/unitCensus.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/shader.h"
@@ -216,6 +217,7 @@ public:
 		DrawPrep::ReportResolveTotals();
 		CommitStats::Report();
 		CpSeq::ReportVerifyTotals();
+		CpSeq::UnitCensus::Report();
 		if (meter != nullptr) {
 			const char* const names[1] = {"replay"};
 			m_result.instructions      = meter->CountsInstructions();

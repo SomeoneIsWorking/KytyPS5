@@ -1,6 +1,6 @@
 # Parallel resolver: design
 
-Status: design only, nothing implemented. Code references are to `astrobot` at d644d781. Paths
+Status: design; only stage 0's unit counters exist (`KYTY_CP_UNIT_CENSUS`, section 9). Code references are to `astrobot` at d644d781. Paths
 are shortened: `cp/` is `src/graphics/guest_gpu/command_processor/`, `gfx/` is
 `src/graphics/guest_gpu/`, `r/` is `src/graphics/host_gpu/renderer/`, `hg/` is
 `src/graphics/host_gpu/`. "Guess" marks every number or claim not read from code or a profile.
@@ -43,16 +43,16 @@ From `docs/issues/0005` (PC frame budget, 2026-12-05) and `CP-PARALLEL-COMMIT.md
 | Resolver split | Commit + CommitHead 74.5 % (ExecutePreparedDraw 46 %, PrepareGraphicsBindings 17 %); dispatches 5 %; waiting for DrawPrep (`ReadyHead`) 6-10 % | CP-PARALLEL-COMMIT.md |
 | Recorder replay | ~45 % of the resolver's busy time (~13 ms) | CP-PARALLEL-COMMIT.md |
 | Sequencer | parse ~13-20 % busy, rest waiting for window space | both |
-| GPU | 83-87 % busy at 31-32 fps (~27 ms of GPU work per frame) | issue 0005, PC baseline table |
+| GPU | busy 19.6-22.8 ms per frame by timestamps (p50; p99 about 28 ms), idle 5-10 ms a frame waiting for the CP. The 83-87 % busy reading ("~27 ms") was the kernel's sampled busy share, not GPU work | astrobot-linux plan 0001 step 2 (`gpu-time`), plan 0007 batch `bound` |
 | Guest command buffers | 8 submits per frame: 3 compute ACBs, 5 flat graphics DCBs (no IB calls or chains); the ~50-55 counted before were host flushes | aerial-4 event decode, 2026-12-06 |
 
-**Ceiling.** Removing the CP bound entirely runs the PC into the GPU at about 1000/27 ≈ 37 fps:
-+8 to +15 % over 31.6-34 fps. Every stage below is capped there until the GPU frame shrinks
-(render scale 2/3 leaves ~24 ms of GPU work, a ceiling near 41 fps; GPU cuts from plan 0007 and the
-foliage work raise it further). The Ally is GPU bound (92 % GPU work, issue 0005), so it gains at
-most its 6.5 ms of idle gaps (~8 %). Per-draw cuts of 15-20 % in the resolver reach the same PC
-ceiling; this design pays off over them only once the GPU frame drops below ~20 ms, or on a faster
-GPU. Section 9 gives the per-stage gains under this cap.
+**Ceiling.** Removing the CP bound entirely runs the PC into the GPU at about 1000/21.6 ≈ 46 fps
+by the median GPU frame (21.6 ms, performance preset), about 36 fps on p99 frames (28 ms), against
+31-36 fps now: up to +30-45 % on typical frames. The GPU frame halves only slowly with render scale
+(1/2 scale: 18.8 ms; the G-buffer is geometry-bound). The Ally is not a target (plan 0006 dropped).
+Per-draw cuts of 15-20 % in the resolver take the CP to about 23-26 ms, still above the GPU's 20-22
+ms, so this design and per-draw cuts both pay on the PC today; the design stops paying once the CP
+falls under about 21 ms.
 
 ## 3. Unit of parallelism
 
@@ -639,7 +639,7 @@ validates while the streams mismatch is a design bug: it is counted and logged, 
 
 ## 9. Staged plan
 
-D = 5,000 draws per frame; c = 5.8 us serial cost per draw; G = ~27 ms GPU frame on the PC.
+D = 5,000 draws per frame; c = 5.8 us serial cost per draw; G = ~21.6 ms GPU frame on the PC (p50, timestamps; section 2).
 h = share of draws adopted; a = committer cost per adopted draw (guess 0.5-1.2 us);
 o = runner overhead over serial (journal, overlay, cold memos; guess 20-40 %).
 
@@ -659,6 +659,45 @@ o = runner overhead over serial (journal, overlay, cold memos; guess 20-40 %).
 - Exit criterion: at least 60 % of draws sit in units that start at a submission start, are not
   behind a lockstep op, and need no S operation (guess at the threshold). If far fewer, go to
   stage 5's question first, or stop and spend the effort on per-draw cuts.
+
+#### Stage 0 unit counters (2026-12-08)
+
+`KYTY_CP_UNIT_CENSUS=1` (`cp/unitCensus.h`, default off, one branch per op when off) counts units
+at two levels from the resolver's op loop (`ResolveSubmission`): guest units end at `StreamBegin`,
+lockstep ops and flips; resolver units also end where service commands ran between two ops and
+where a slice ended (other queues ran). A unit is structured once a buffer registration (the
+structure log) or an image registration (the coherence log) lands while it is open; "prefix" draws
+are those before the first one. Lines `UnitCensus 10s:` in the game, `UnitCensus total:` at the
+end of a replay. Not counted: native-path uses, hot-page touches, occlusion use, CP-written ranges
+read in the same unit; the restructure items above are not done.
+
+Aerial Garden on the PC (`measure.py --on pc`, batch `unit-census`, `level-measure.json`, three
+in-level 10 s windows), per frame:
+
+- 5 graphics submissions, ~7,000 ops, ~5,000 draws, 208 dispatches; 241 lockstep ops: 240
+  `WaitRegMem` and one `WaitFlipDone`, all but one after the submission's first draw or dispatch.
+- Every lockstep op passed when first executed (no unit started after a suspended wait), in the
+  game and in the aerial-4 replay.
+- Guest units: 30-31 % of draws in units that start at a submission start, 69-70 % in units that
+  start after a wait. Structure changes are rare once warm (0.2-0.7 structured units a frame;
+  clean draws 23.5-29.8 % and 63.2-67.1 %). 87-88 % of draws sit in units of 256 draws or more
+  (2 units of 1,024+ hold 54 %); 184 units a frame hold no draw (wait, dispatch, wait).
+- Resolver units: 55-60 service-command breaks and 6.5-7.4 slice resumes a frame split them;
+  units that start at a submission start hold 1.6-2.7 % of draws, after a wait 22-27 %, after
+  service commands 39-40 %, after a resume 31-37 %.
+- The aerial-4 replay (30 frames from a restored state) agrees on units and waits but has more
+  structure changes (10.6 structured guest units a frame; clean 31.7 %, 44.2 % with prefixes).
+- Cost: replay GPU-thread instructions per frame with the census compiled in and off 162.1-162.3
+  M against 162.0-163.5 M without it; with it on, the game's CP ran 164.7 M per present against
+  about 157 M.
+
+Exit criterion: not met. Units that start at a submission start, behind no lockstep op, with no
+structure change hold about 30 % of draws as guest units and under 3 % as the resolver splits
+them today, against the 60 % asked. Two things decide whether the design can pay: speculation past
+waits (stage 5; every wait passed at its first execution, so a guess that it passes was always
+right here), and whether service commands and compute slices can be held to unit boundaries
+instead of ending units (they split 70 % of the draws). With both, about 97 % of draws are in clean
+guest units, most of them in units of 256 draws or more.
 
 ### Stage 1: shadow speculation with full serial validation (verify mode)
 
@@ -683,9 +722,9 @@ o = runner overhead over serial (journal, overlay, cold memos; guess 20-40 %).
   - h' = 0.7, a = 1 us, f = 25 us: 14.5 + 6.1 + 1.3 ≈ 22 ms.
   - h' = 0.3: ≈ 26 ms.
   - The runner's own path is D/2·c·(1+o) ≈ 17-20 ms, below either.
-- Gain on the PC: the CP path falls under the GPU frame (27 ms) for h' ≳ 0.3, so fps goes to the
-  GPU ceiling: about 34 → 36-37 fps (+8-15 %, issue 0005's ceiling, section 2). With render scale
-  2/3 (GPU ~24 ms) about 35 → 38-41 fps, if h' ≥ 0.5.
+- Gain on the PC: the CP path falls under the GPU frame (21.6 ms) only for h' ≳ 0.7, so fps goes
+  to the GPU ceiling of about 46 fps only then; at h' = 0.3 the CP path stays near 26 ms (about
+  38 fps).
 - Measure: fps on the PC (`tools/measure.py --on pc`, base against `KYTY_PARALLEL_RESOLVER=1`, two
   runs each); CP thread busy share; GPU busy %; the gap between command buffers (issue 0005: 0.7
   to 8.5 ms at 2/3 scale) should shrink.

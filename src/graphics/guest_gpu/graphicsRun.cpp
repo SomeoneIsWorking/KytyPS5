@@ -17,6 +17,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
 #include "graphics/guest_gpu/command_processor/cpSequencer.h"
+#include "graphics/guest_gpu/command_processor/unitCensus.h"
 #include "graphics/guest_gpu/command_processor/cpVerify.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/gpuTimestampScale.h"
@@ -5904,12 +5905,14 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		CommandProcessor* previous_processor;
 		Pm4Execution*     previous_execution;
 	} scope(*this, execution);
+	const CpSeq::UnitCensus::SliceScope census_slice;
 	auto& sequencer = *m_sequencer;
 	for (;;) {
 		CommitStats::StepMark(CommitStats::Step::GapOpExit);
 		// Service commands run between ops: every op before this one has executed and no later
 		// one has, the serial point (P3-SEQUENCER.md 2.4).
 		if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
+			CpSeq::UnitCensus::NoteBoundary(CpSeq::UnitCensus::Start::Service);
 			g_gpu_state->ProcessCommands();
 		}
 		CpSeq::OpView view;
@@ -5962,6 +5965,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			EXIT_IF(begin.submission != submission);
 			m_resolver_packets = 0;
 			m_retry_op         = 0;
+			CpSeq::UnitCensus::NoteBoundary(CpSeq::UnitCensus::Start::Submission);
 			if (begin.state != 0) {
 				auto* state = reinterpret_cast<CommandProcessor*>(begin.state);
 				if (begin.verify != 0) {
@@ -6046,6 +6050,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			                         diagnostic_args[3], CpSeq::OpKindName(kind));
 		}
 		CommitStats::StepMark(CommitStats::Step::GapLoop);
+		CpSeq::UnitCensus::NoteOp(kind);
 		const auto result = ExecuteOp(kind, view.payload, view.data);
 		m_executing       = false;
 		if (snapshot != nullptr) {
@@ -6055,6 +6060,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			// A wait that has not passed: the op stays at the ring's head and is executed again
 			// in the next slice. Only lockstep ops suspend; they carry no snapshot.
 			EXIT_IF(snapshot != nullptr);
+			CpSeq::UnitCensus::NoteSuspended();
 			m_retry_op            = sequence + 1u;
 			execution.m_suspended = true;
 			return Pm4ProcessResult::Blocked;
@@ -6070,6 +6076,9 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		m_ops->Pop();
 		if (CpSeq::IsLockstep(kind)) {
 			sequencer.Answer(sequence, result.value);
+		}
+		if (CpSeq::IsLockstep(kind) || kind == CpSeq::OpKind::Flip) {
+			CpSeq::UnitCensus::NoteOrderingOp(kind);
 		}
 		sequencer.NoteExecuted(sequence + 1u);
 		execution.m_made_progress = true;
