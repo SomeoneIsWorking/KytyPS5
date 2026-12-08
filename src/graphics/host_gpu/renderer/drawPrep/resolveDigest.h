@@ -26,11 +26,11 @@ namespace Libs::Graphics::DrawPrep::ResolveDigest {
 
 class Gate {
 public:
-	[[nodiscard]] static bool On() noexcept { return s_on; }
+	[[nodiscard]] static bool On() noexcept { return g_on; }
 
 private:
 	friend class Digest;
-	inline static bool s_on = false;
+	inline static bool g_on = false;
 };
 
 enum class Kind : uint8_t {

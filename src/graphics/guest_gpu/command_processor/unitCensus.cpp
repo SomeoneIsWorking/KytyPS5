@@ -104,7 +104,7 @@ class Census {
 public:
 	Census() {
 		const char* value = std::getenv("KYTY_CP_UNIT_CENSUS");
-		Gate::s_on        = value != nullptr && std::strcmp(value, "1") == 0;
+		Gate::g_on        = value != nullptr && std::strcmp(value, "1") == 0;
 	}
 
 	void Boundary(Start start) {

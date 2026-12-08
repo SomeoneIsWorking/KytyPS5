@@ -64,7 +64,7 @@ class Census {
 public:
 	Census() {
 		const char* value = std::getenv("KYTY_DRAW_RESOLVE_CENSUS");
-		Gate::s_on        = value != nullptr && std::strcmp(value, "1") == 0;
+		Gate::g_on        = value != nullptr && std::strcmp(value, "1") == 0;
 	}
 
 	void Begin(uint64_t prep_generation, uint64_t prep_structure, uint64_t fault_generation) {

@@ -43,11 +43,11 @@ enum class Action : uint8_t {
 // Whether the census is on (read once from the environment).
 class Gate {
 public:
-	[[nodiscard]] static bool On() noexcept { return s_on; }
+	[[nodiscard]] static bool On() noexcept { return g_on; }
 
 private:
 	friend class Census;
-	inline static bool s_on = false;
+	inline static bool g_on = false;
 };
 
 namespace Detail {
