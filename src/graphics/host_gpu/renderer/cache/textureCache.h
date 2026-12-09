@@ -756,24 +756,24 @@ private:
 	// list or of an image's registered flag, i.e. whenever FindImage's first-page lookup on that
 	// page may answer differently) and when a stencil association is attached. Changing a
 	// registered image's SameBacking fields (address, size, extent, resources, samples, block
-	// size, tile mode, format, type) in place must call it too. Caller holds m_lock.
-	std::unique_ptr<uint64_t[]> m_page_versions;
+	// size, tile mode, format, type) in place must call it too. Caller holds m_lock. Atomic so a
+	// runner reads a version without m_lock (docs/PARALLEL-RESOLVER.md 5.5).
+	std::unique_ptr<std::atomic<uint64_t>[]> m_page_versions =
+	    std::make_unique<std::atomic<uint64_t>[]>(
+	        size_t {1} << (ImagePageTable::kAddressSpaceBits - ImagePageTable::kPageBits));
 	void NoteStructureChange(const Image& image) {
 		ImagePageTable::PageRange pages {};
 		if (!ImagePageTable::TryGetPageRange(image.live.address, image.live.size, pages)) {
 			return;
 		}
-		if (!m_page_versions) {
-			m_page_versions = std::make_unique<uint64_t[]>(
-			    size_t {1} << (ImagePageTable::kAddressSpaceBits - ImagePageTable::kPageBits));
-		}
 		for (auto page = pages.first; page < pages.last_exclusive; ++page) {
-			++m_page_versions[page];
+			auto& version = m_page_versions[page];
+			version.store(version.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 		}
 		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCacheStructureChanges);
 	}
 	[[nodiscard]] uint64_t PageVersion(uint64_t page) const noexcept {
-		return m_page_versions ? m_page_versions[page] : 0;
+		return m_page_versions[page].load(std::memory_order_relaxed);
 	}
 
 	friend struct TextureCacheTestAccess;
