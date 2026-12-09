@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/image/dccClear.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/recordTarget.h"
 
 #include <array>
 #include <atomic>
@@ -122,15 +123,15 @@ public:
 	KYTY_CLASS_NO_COPY(TextureCache);
 
 	// `record` (optional): filled as described at RepeatLookup.
-	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false,
-	                                      RepeatLookup* record = nullptr);
+	[[nodiscard]] ImageId FindImage(RecordTarget target, ImageDesc& desc, bool exact_format = false,
+	                                RepeatLookup* record = nullptr);
 	// The lookup `record` describes, repeated for the same `desc` and `exact_format` (the caller
 	// guarantees the description is equal to the recorded lookup's): true when every recorded proof
 	// still holds, so FindImage would return record.image and do nothing else but its access
 	// bookkeeping; with `apply` that bookkeeping (and the metadata bookkeeping of a DCC
 	// description) is performed as FindImage performs it. `apply` false only checks.
-	[[nodiscard]] bool          TryRepeatLookup(const ImageDesc& desc, bool exact_format,
-	                                            const RepeatLookup& record, bool apply);
+	[[nodiscard]] bool TryRepeatLookup(RecordTarget target, const ImageDesc& desc,
+	                                   bool exact_format, const RepeatLookup& record, bool apply);
 	// Diagnostics (KYTY_DRAW_SEQUENCE_VERIFY): residency extensions and alias synchronizations
 	// FindImage has performed; a repeat must add none.
 	[[nodiscard]] uint64_t      LookupSideEffects() const noexcept { return m_lookup_side_effects; }

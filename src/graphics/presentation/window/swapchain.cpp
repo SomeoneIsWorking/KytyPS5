@@ -386,7 +386,8 @@ struct Presenter::Impl {
 		desc.type                  = TextureCache::BindingType::VideoOut;
 
 		auto&      cache      = renderer.GetTextureCache();
-		const auto image_id   = cache.FindImage(desc);
+		const auto image_id =
+		    cache.FindImage(renderer.GetCommandScheduler().CommitterTarget(), desc);
 		auto&      image      = cache.GetImage(image_id);
 		image.usage.video_out = true;
 		cache.UpdateImage(image_id);

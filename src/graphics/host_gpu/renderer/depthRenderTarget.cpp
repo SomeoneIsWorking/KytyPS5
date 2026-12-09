@@ -430,7 +430,8 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		r.stencil_back  = vk::StencilOpState {};
 	}
 	// r.desc is the memo's description (KYTY_DRAW_SEQUENCE_FAST: its last lookup may repeat).
-	r.image_id = FindTargetImage(r.desc, false, TargetDescMemoEnabled() ? &memo.lookup : nullptr);
+	r.image_id = FindTargetImage(RecordTarget {buffer}, r.desc, false,
+	                             TargetDescMemoEnabled() ? &memo.lookup : nullptr);
 	BindRenderTarget(r.image_id);
 }
 
@@ -457,9 +458,9 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	auto  read_desc  = MakeDepthTargetDesc(buffer, z);
 	auto  write_desc = MakeDepthTargetDesc(buffer, z, true);
 	auto& cache      = m_context.GetTextureCache();
-	const auto read_id = cache.FindImage(read_desc);
+	const auto read_id    = cache.FindImage(RecordTarget {buffer}, read_desc);
 	BindRenderTarget(read_id);
-	const auto write_id = cache.FindImage(write_desc);
+	const auto write_id = cache.FindImage(RecordTarget {buffer}, write_desc);
 	BindRenderTarget(write_id);
 	cache.UpdateImage(read_id);
 	cache.UpdateImage(write_id);

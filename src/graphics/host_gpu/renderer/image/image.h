@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/image/keptRanges.h"
+#include "graphics/host_gpu/renderer/recordTarget.h"
 
 #include <algorithm>
 #include <atomic>
@@ -97,6 +98,11 @@ public:
 	// KYTY_IMAGE_TRANSIT_SKIP_VERIFY=1|exit runs GetBarriers after such a decision and records
 	// what it returns: a barrier there is a mismatch (counted, logged; exit stops). FrameEvents
 	// ImageTransitSkips, ImageTransitVerify{Checks,Mismatches}.
+	// Into the resolver's recording `target`: batched through target's barrier batch.
+	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	             std::optional<ImageSubresourceRange> range, RecordTarget target,
+	             bool deferrable = false);
+	// Into a native buffer: batched only when it is the committer's open recording.
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
 	             bool deferrable = false);
@@ -572,6 +578,10 @@ private:
 
 	[[nodiscard]] static vk::ImageAspectFlags FullAspectMask(vk::Format format) noexcept;
 	void                                      CopyImageRegions(Image& source);
+	// Transit's body. `target` null: batched through the scheduler's open recording, if any.
+	void RecordTransit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	                   std::optional<ImageSubresourceRange> range, CommandBuffer* target,
+	                   vk::CommandBuffer command_buffer, bool deferrable);
 	[[nodiscard]] static uint32_t             CopyRows(uint64_t row_size, uint32_t rows,
 	                                                   uint64_t capacity) noexcept;
 	[[nodiscard]] static std::pair<uint32_t, uint32_t>

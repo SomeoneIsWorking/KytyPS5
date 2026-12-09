@@ -192,16 +192,16 @@ bool SameRenderColorInfo(const RenderColorInfo& a, const RenderColorInfo& b) {
 	       a_mip == b_mip && a_layer == b_layer && a_mapping == b_mapping;
 }
 
-ImageId RenderExecutor::FindTargetImage(TextureCache::ImageDesc& desc, bool exact_format,
-                                        TextureCache::RepeatLookup* record) {
+ImageId RenderExecutor::FindTargetImage(RecordTarget target, TextureCache::ImageDesc& desc,
+                                        bool exact_format, TextureCache::RepeatLookup* record) {
 	auto& cache = m_context.GetTextureCache();
 	if (record == nullptr || !DrawSequenceEnabled(DrawSequencePart::Targets)) {
-		return cache.FindImage(desc, exact_format);
+		return cache.FindImage(target, desc, exact_format);
 	}
 	auto&      totals = m_draw_sequence_totals;
 	const auto full   = [&] {
 		CommitStats::AddItems(CommitStats::Item::TargetLookup, 1);
-		const auto id = cache.FindImage(desc, exact_format, record);
+		const auto id = cache.FindImage(target, desc, exact_format, record);
 		if (record->valid) {
 			totals.target_records++;
 			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawSequenceTargetRecords);
@@ -215,7 +215,7 @@ ImageId RenderExecutor::FindTargetImage(TextureCache::ImageDesc& desc, bool exac
 	// Read before the check: a guest write fault changing the recorded fills after it (on another
 	// thread) races the lookup (verify below).
 	const auto foreign = m_context.GetBufferCache().ForeignKnownFillChanges();
-	if (!cache.TryRepeatLookup(desc, exact_format, *record, !verify)) {
+	if (!cache.TryRepeatLookup(target, desc, exact_format, *record, !verify)) {
 		totals.target_misses++;
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawSequenceTargetMisses);
 		return full();
@@ -322,7 +322,8 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 			r.guest_mip_level   = memo->guest_mip_level;
 			r.guest_array_layer = memo->guest_array_layer;
 			r.export_mapping    = memo->export_mapping;
-			r.image_id          = FindTargetImage(r.desc, exact_format, &memo->lookup);
+			r.image_id =
+			    FindTargetImage(RecordTarget {buffer}, r.desc, exact_format, &memo->lookup);
 			BindRenderTarget(r.image_id);
 			return;
 		}
@@ -642,7 +643,8 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	r.desc                     = std::move(desc);
 	r.guest_mip_level          = rt.view.current_mip_level;
 	r.guest_array_layer        = view.base_layer;
-	r.image_id = FindTargetImage(r.desc, exact_format, memo != nullptr ? &memo->lookup : nullptr);
+	r.image_id                 = FindTargetImage(RecordTarget {buffer}, r.desc, exact_format,
+	                                             memo != nullptr ? &memo->lookup : nullptr);
 	r.export_mapping           = target_format.export_mapping;
 	BindRenderTarget(r.image_id);
 }
