@@ -1,6 +1,6 @@
 # Parallel resolver: design
 
-Status: design; only stage 0's unit counters exist (`KYTY_CP_UNIT_CENSUS`, section 9). Code references are to `astrobot` at d644d781. Paths
+Status: design; stage 0's unit counters (`KYTY_CP_UNIT_CENSUS`) and its restructure exist; per-page buffer structure versions do not (section 9). Code references are to `astrobot` at d644d781. Paths
 are shortened: `cp/` is `src/graphics/guest_gpu/command_processor/`, `gfx/` is
 `src/graphics/guest_gpu/`, `r/` is `src/graphics/host_gpu/renderer/`, `hg/` is
 `src/graphics/host_gpu/`. "Guess" marks every number or claim not read from code or a profile.
@@ -167,7 +167,9 @@ traps any recording off the GPU thread (`r/commandScheduler.cpp`). Every resolve
 `BufferCache::ObtainBuffer*`/`SynchronizeBuffer`, `Image::Transit`, uploads, the tiler) must take
 an explicit recording context (`RecordTarget`: command buffer, rings, memos, overlay, journal).
 On the committer the context is the live state with journaling off. This is one mechanical change
-per call chain; it lands alone, with no behaviour change, before anything else.
+per call chain; it lands alone, with no behaviour change, before anything else. Done for the
+command buffer (section 9, "Stage 0 restructure"); rings, memos, overlay and journal join
+`RecordTarget` with the runner state in stage 1.
 
 **Native recording paths.** `CommandBuffer::Handle()`/`StateHandle()` drain the recorder and
 record natively into the open `VkCommandBuffer` (`r/context.cpp`). A runner has no native buffer.
@@ -300,8 +302,8 @@ except the metadata materialization after the lock.
   (`alias_owner` set): the committer applies it as logged. When it does not own them, the runner
   stops speculating at that binding, because the claim disowns other images, which other
   decisions read.
-- `m_page_versions` is a plain `uint64_t` array written under `m_lock`; runner reads take the lock
-  or the array becomes `std::atomic<uint64_t>` (relaxed, written under the lock).
+- `m_page_versions` is an array of `std::atomic<uint64_t>`, written relaxed under `m_lock`
+  (`NoteStructureChange`) and read relaxed without it (`PageVersion`).
 - `g_image_state_epoch` moves on every transition (`image.h`). It cannot be a cross-unit key. It
   only ends draw-run continuations, which are unit-local here.
 
@@ -314,8 +316,8 @@ up in descriptors (`descriptors.cpp`: `binding.layout = image.backing.state.layo
 depth attachment choice (`depth_stable_attachment_layout`, `AdoptState` in
 `AcquireRenderTargets`).
 
-- Runner: at the first touch of an image in the unit, it copies the image's live state (a
-  per-image seqlock around `backing.state` writes, bumped by `Transit` on the committer) into the
+- Runner: at the first touch of an image in the unit, it copies the image's live state
+  (`Image::TryReadState`, a per-image seqlock held by `GetBarriers` and `AdoptState`) into the
   overlay as the **assumed start state**, and journals it. Later reads and writes in the unit use
   the overlay. The runner records barriers exactly as the serial code would from the assumed state.
 - Never invalid: the committer conforms the actual state to the assumed one at the boundary
@@ -465,7 +467,9 @@ The committer takes `RenderMutex` around each adoption as it does around each dr
 (`renderContext.h`). Runners never take it. Other threads that mutate caches under it
 (presentation, captures) do so through the same functions, so their changes move the same
 versions and log entries the journal checks. `CheckActive` gains a runner role that may encode
-into a private `CommandBuffer` and must not touch `Current()`.
+into a private `CommandBuffer` and must not touch `Current()`: a thread inside
+`CommandScheduler::RunnerScope` stops the emulator in `CheckActive`, `Current` and
+`CommitterTarget`.
 
 ## 6. Commit protocol
 
@@ -670,7 +674,7 @@ where a slice ended (other queues ran). A unit is structured once a buffer regis
 structure log) or an image registration (the coherence log) lands while it is open; "prefix" draws
 are those before the first one. Lines `UnitCensus 10s:` in the game, `UnitCensus total:` at the
 end of a replay. Not counted: native-path uses, hot-page touches, occlusion use, CP-written ranges
-read in the same unit; the restructure items above are not done.
+read in the same unit. The restructure items are below ("Stage 0 restructure").
 
 Aerial Garden on the PC (`measure.py --on pc`, batch `unit-census`, `level-measure.json`, three
 in-level 10 s windows), per frame:
@@ -801,15 +805,37 @@ They stay unit boundaries.
 - with (1) and (2): units after self-label waits count too, which gives 79-98% (79.0, 87.9, 89.1,
   81.3 and 98.2%), less the units after the two compute-label waits.
 
-Stage 1 is a go with both (1) and (2), above the 60% exit criterion. It needs stage 0's restructure first:
-recording goes through `scheduler.Current()` from 82 call sites, `CommandScheduler::CheckActive`
-stops any other thread that records, and image state (`backing.state`,
-`TextureCache::m_page_versions`) has no reads safe off the GPU thread. It covers units at
-submission starts and after self-label waits, and its first measurements are the open-recording
-conforms and the adoption rate. Without (2) it is not: 17-26% is under the criterion.
+Stage 1 is a go with both (1) and (2), above the 60% exit criterion. It needed stage 0's
+restructure first (below). It covers units at submission starts and after self-label waits, and
+its first measurements are the open-recording conforms and the adoption rate.
+Without (2) it is not: 17-26% is under the criterion.
 
 The units are large: two a frame hold about 54% of the draws, which bounds stage 2's alternation,
 as its risks already say.
+
+#### Stage 0 restructure (2026-12-09)
+
+No behaviour change: aerial-4 replay op digest `3f6b09863474f605` and resolution digest
+`4486fe6a394e5209` at every step, verify mode 0 mismatches, CP bench instructions per draw within
+run-to-run spread.
+
+- `RecordTarget` (`r/recordTarget.h`) names the command buffer a resolver path records into. It
+  is a parameter of the buffer cache's lookups and uploads (`ObtainBuffer*`, `SynchronizeBuffer`,
+  `UploadBatch`), `TextureCache::FindImage`/`TryRepeatLookup`, `Image::Transit`, the executor's
+  binding chain (`PrepareBindings`, `RebindBuffers`, `RebindImages`, `ResolveTexture*`,
+  `PrepareGraphicsBindings`) and shader-data uploads. Draw and dispatch roots pass the buffer they
+  were given; committer-only callers pass `CommandScheduler::CommitterTarget()`.
+- S paths (5.1) keep `Current()`: BDA sync, readbacks, structure changes, CP writes and copies,
+  DCC, blits, the fault manager, occlusion and LOD stats. So does the tiler: its callers are
+  uploads on `RefreshImage`, downloads and alias copies, all S, so the planned tiler commit has
+  nothing to carry. A runner never reaches them; the runner role traps it if it does.
+- `Image::TryReadState`: a seqlock (`m_state_sequence`, odd while `GetBarriers` or `AdoptState`
+  writes) copies `backing.state` and whether per-subresource states exist on any thread (5.6).
+- `TextureCache::m_page_versions` is atomic and allocated with the cache (5.5).
+- `CommandScheduler::RunnerScope` marks a runner thread (5.14).
+
+Not done: per-page buffer structure versions (5.2), and the census items the unit counters do not
+count (native-path uses, hot-page touches, occlusion use, CP-written ranges read in the same unit).
 
 ### Stage 1: shadow speculation with full serial validation (verify mode)
 
