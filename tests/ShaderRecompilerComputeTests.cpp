@@ -712,6 +712,9 @@ struct TextureCacheTestAccess {
 };
 
 struct RenderExecutorTestAccess {
+  static RecordTarget Target(RenderExecutor &executor) {
+    return executor.m_context.GetCommandScheduler().CommitterTarget();
+  }
   static void SnapshotRunCommand(RenderExecutor &executor, const CommandBuffer &command, ImageId id) {
     executor.m_run.command = command.Identity();
     executor.m_run.tick = executor.m_context.GetCommandScheduler().CurrentTick();
@@ -793,7 +796,7 @@ struct RenderExecutorTestAccess {
   ResolveTexture(RenderExecutor &executor,
                  const ShaderRecompiler::IR::ImageResource &resource,
                  const ShaderRecompiler::IR::DescriptorValue &value) {
-    return executor.ResolveTexture(resource, value);
+    return executor.ResolveTexture(RenderExecutorTestAccess::Target(executor), resource, value);
   }
 
   // The full resolution without the texture binding memo (neither looked up nor recorded).
@@ -804,7 +807,7 @@ struct RenderExecutorTestAccess {
     const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
     const auto key = TextureBindingMemo::MakeKey(resource, descriptor.fields);
     TextureBinding binding;
-    executor.ResolveTextureFull(resource, descriptor, key, TextureBindingMemo::Hash(key), false,
+    executor.ResolveTextureFull(RenderExecutorTestAccess::Target(executor), resource, descriptor, key, TextureBindingMemo::Hash(key), false,
                                 binding);
     return binding;
   }
@@ -825,7 +828,7 @@ struct RenderExecutorTestAccess {
   static ImageId FindTargetImage(RenderExecutor &executor, TextureCache::ImageDesc &desc,
                                  TextureCache::RepeatLookup &record) {
     return executor.FindTargetImage(
-        executor.m_context.GetCommandScheduler().CommitterTarget(), desc, false,
+        RenderExecutorTestAccess::Target(executor), desc, false,
         &record);
   }
 
@@ -844,14 +847,14 @@ struct RenderExecutorTestAccess {
                                       const ShaderStageRuntime &pixel,
                                       bool pixel_active) {
     RenderExecutor::GraphicsBindings result;
-    executor.PrepareBindings(vertex, result.vertex[0]);
+    executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), vertex, result.vertex[0]);
     std::array<PreparedBindings *, 2> stages{&result.vertex[0], nullptr};
     if (pixel_active) {
       result.pixel.emplace();
-      executor.PrepareBindings(pixel, *result.pixel);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), pixel, *result.pixel);
       stages[1] = &*result.pixel;
     }
-    executor.PrepareGraphicsBindings(
+    executor.PrepareGraphicsBindings(RenderExecutorTestAccess::Target(executor),
         std::span{stages.data(), pixel_active ? 2u : 1u}, {});
     return result;
   }
@@ -859,7 +862,7 @@ struct RenderExecutorTestAccess {
   static void PrepareGraphicsBindings(RenderExecutor &executor,
                                       std::span<PreparedBindings *const> stages,
                                       std::span<RenderColorInfo> colors) {
-    executor.PrepareGraphicsBindings(stages, colors);
+    executor.PrepareGraphicsBindings(RenderExecutorTestAccess::Target(executor), stages, colors);
   }
 
   static PipelineCache::Pipeline
@@ -3630,8 +3633,8 @@ public:
     PreparedBindings vertex;
     PreparedBindings pixel;
     auto &executor = context.GetRenderExecutor();
-    executor.PrepareBindings(vertex_runtime, vertex);
-    executor.PrepareBindings(pixel_runtime, pixel);
+    executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), vertex_runtime, vertex);
+    executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), pixel_runtime, pixel);
     const auto *vertex_storage = vertex.shader_data.data();
     const auto *pixel_storage = pixel.shader_data.data();
     vertex.buffer_sources.push_back({});
@@ -3641,8 +3644,8 @@ public:
     vertex.shader_data_buffer.offset = 1;
     vertex_snapshot.user_data = {0x55555555u, 0x66666666u};
     pixel_snapshot.user_data = {0x77777777u, 0x88888888u};
-    executor.PrepareBindings(vertex_runtime, vertex);
-    executor.PrepareBindings(pixel_runtime, pixel);
+    executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), vertex_runtime, vertex);
+    executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), pixel_runtime, pixel);
     std::array<PreparedBindings *, 2> stages{&vertex, &pixel};
     RenderExecutorTestAccess::PrepareGraphicsBindings(executor, stages, {});
     Require(name, "prepared binding scratch",
@@ -21420,8 +21423,8 @@ public:
         PreparedBindings prepared;
         const auto bind_stage = [&] {
           RenderExecutorTestAccess::ResetBindings(executor);
-          executor.PrepareBindings(runtime, prepared);
-          executor.RebindImages(prepared);
+          executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), runtime, prepared);
+          executor.RebindImages(RenderExecutorTestAccess::Target(executor), prepared);
         };
         bind_stage();
         const auto view = prepared.images[0].image_view;
@@ -25135,7 +25138,7 @@ public:
                     sizeof(buffer_descriptor.fields));
         value.dword_count = 4;
         PreparedBindings buffer_bindings;
-        executor.PrepareBindings(buffer_runtime, buffer_bindings);
+        executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), buffer_runtime, buffer_bindings);
         std::array<PreparedBindings *, 1> buffer_stages{&buffer_bindings};
         executor.FindBuffers(buffer_stages);
         const auto original_id = buffer_bindings.buffer_sources[0].id;
@@ -25145,7 +25148,7 @@ public:
             buffer_cache.FindBuffer(base + allocation_size - 0x10000, 0x10000);
         Require(name, "buffer discovery invalidation", merged_id != original_id,
                 "overlapping buffer discovery did not replace its smaller owner");
-        executor.RebindBuffers(buffer_bindings);
+        executor.RebindBuffers(RenderExecutorTestAccess::Target(executor), buffer_bindings);
         const auto &binding = buffer_bindings.buffers[0];
         const auto &owner = buffer_cache.GetBuffer(merged_id);
         Require(name, "clamped buffer rebind",
@@ -25169,10 +25172,10 @@ public:
         value.dword_count = 4;
         ShaderStageRuntime runtime{&buffer_program, &snapshot};
         PreparedBindings bindings;
-        executor.PrepareBindings(runtime, bindings);
+        executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), runtime, bindings);
         std::array<PreparedBindings *, 1> stages{&bindings};
         executor.FindBuffers(stages);
-        executor.RebindBuffers(bindings);
+        executor.RebindBuffers(RenderExecutorTestAccess::Target(executor), bindings);
         const auto &owner = resources.GetBufferCache().GetBuffer(bindings.buffer_sources[0].id);
         // Upstream binds the exact 14 bytes. We bind whole dwords (12): plain dword loads leave
         // their bounds check to robustBufferAccess2, and NVIDIA returns data for a dword that is
@@ -25203,10 +25206,10 @@ public:
         ShaderStageRuntime reader_runtime{&reader, &reader_snapshot};
         PreparedBindings reader_bindings;
         const auto check_range = [&](uint64_t expected, const char *description) {
-          executor.PrepareBindings(reader_runtime, reader_bindings);
+          executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), reader_runtime, reader_bindings);
           std::array<PreparedBindings *, 1> stages{&reader_bindings};
           executor.FindBuffers(stages);
-          executor.RebindBuffers(reader_bindings);
+          executor.RebindBuffers(RenderExecutorTestAccess::Target(executor), reader_bindings);
           const auto &source = reader_bindings.buffer_sources[0];
           const auto &binding = reader_bindings.buffers[0];
           const auto &owner = resources.GetBufferCache().GetBuffer(source.id);
@@ -25287,11 +25290,11 @@ public:
         }
         ShaderStageRuntime runtime{&program, &snapshot};
         PreparedBindings bindings;
-        executor.PrepareBindings(runtime, bindings);
+        executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), runtime, bindings);
         // Upstream expects the 2D discovery to unregister the 3D image. Our texture cache keeps one
         // alias per interpretation alive (AliasAgeByFrames); the rebind and the read below check
         // that the 2D view still sees the current contents.
-        executor.RebindImages(bindings);
+        executor.RebindImages(RenderExecutorTestAccess::Target(executor), bindings);
         auto output = CreateHostBuffer(name, 8, vk::BufferUsageFlagBits::eTransferDst, {0, 0});
         constexpr std::array image_types{vk::ImageType::e3D, vk::ImageType::e2D};
         for (u32 i = 0; i < bindings.images.size(); ++i) {
@@ -25423,8 +25426,8 @@ public:
       null_info.bindings = std::move(null_program.bindings);
       ShaderStageRuntime null_runtime{&null_info, &null_snapshot};
       PreparedBindings null_bindings;
-      executor.PrepareBindings(null_runtime, null_bindings);
-      executor.RebindImages(null_bindings);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), null_runtime, null_bindings);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), null_bindings);
       Require(name, "null descriptor count",
               null_bindings.images.size() == 3,
               "null descriptor preparation lost an image binding");
@@ -25688,7 +25691,7 @@ public:
           std::move(overwide_mipped_storage_binding));
       mipped_prepared.images.push_back(
           std::move(sampled_overwide_resolved));
-      executor.RebindImages(mipped_prepared);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), mipped_prepared);
       auto &plain_mipped_binding = mipped_prepared.images[0];
       auto &mipped_binding = mipped_prepared.images[1];
       auto &overwide_mipped_binding = mipped_prepared.images[2];
@@ -25744,13 +25747,13 @@ public:
               "sampled view lost addressable mips in the allocated tail");
       const auto *image_storage = mipped_prepared.images.data();
       const auto *mip_storage = mipped_prepared.images[1].mip_views.data();
-      executor.PrepareBindings(mipped_runtime, mipped_prepared);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), mipped_runtime, mipped_prepared);
       Require(name, "prepared mip scratch",
               mipped_prepared.images.data() == image_storage &&
                   mipped_prepared.images[1].mip_views.empty() &&
                   mipped_prepared.images[1].mip_views.capacity() >= 3,
               "repeated image preparation retained stale mip views or reallocated scratch");
-      executor.RebindImages(mipped_prepared);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), mipped_prepared);
       Require(name, "prepared mip views rebound",
               mipped_prepared.images[1].mip_views.size() == 3 &&
                   mipped_prepared.images[1].mip_views.data() == mip_storage,
@@ -25869,8 +25872,8 @@ public:
         gather_snapshot.images[0] = lod_descriptor;
         ShaderStageRuntime gather_runtime{&gather_info, &gather_snapshot};
         PreparedBindings gather_bindings;
-        executor.PrepareBindings(gather_runtime, gather_bindings);
-        executor.RebindImages(gather_bindings);
+        executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), gather_runtime, gather_bindings);
+        executor.RebindImages(RenderExecutorTestAccess::Target(executor), gather_bindings);
         const auto &gather_binding = gather_bindings.images[0];
         Require(lod_test.name, "dynamic sampled mip views",
                 gather_binding.desc.view_info.min_lod == 256u &&
@@ -26030,7 +26033,7 @@ public:
       storage_info.bindings = std::move(storage_program.bindings);
       ShaderStageRuntime storage_runtime{&storage_info, &storage_snapshot};
       PreparedBindings storage_discovery;
-      executor.PrepareBindings(storage_runtime, storage_discovery);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), storage_runtime, storage_discovery);
       const auto storage_id = storage_discovery.images[0].image_id;
       Require(name, "storage prefetch purity",
               storage_discovery.images[0].image_view == nullptr &&
@@ -27176,8 +27179,8 @@ public:
       ShaderStageRuntime array_runtime{&array_program, &array_snapshot};
 
       PreparedBindings array_binding;
-      executor.PrepareBindings(array_runtime, array_binding);
-      executor.RebindImages(array_binding);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), array_runtime, array_binding);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), array_binding);
       const auto expanded_array_id = array_binding.images[0].image_id;
       const auto &expanded_array = texture_cache.GetImage(expanded_array_id);
       Require(
@@ -27262,7 +27265,7 @@ public:
         std::memcpy(value.dwords.data(), descriptor.fields, sizeof(descriptor.fields));
         value.dword_count = 4;
         PreparedBindings buffer_bindings;
-        executor.PrepareBindings(buffer_runtime, buffer_bindings);
+        executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), buffer_runtime, buffer_bindings);
         std::array stages{&buffer_bindings};
         RenderColorInfo target{};
         target.desc = array_target;
@@ -27351,8 +27354,8 @@ public:
       ShaderStageRuntime colliding_msaa_runtime{
           &colliding_msaa_program, &colliding_msaa_snapshot};
       PreparedBindings colliding_msaa_binding;
-      executor.PrepareBindings(colliding_msaa_runtime, colliding_msaa_binding);
-      executor.RebindImages(colliding_msaa_binding);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), colliding_msaa_runtime, colliding_msaa_binding);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), colliding_msaa_binding);
       const auto &resolved_colliding_msaa =
           colliding_msaa_binding.images[0];
       Require(
@@ -27410,8 +27413,8 @@ public:
       msaa_snapshot.images.push_back(msaa_descriptor);
       ShaderStageRuntime msaa_runtime{&msaa_program, &msaa_snapshot};
       PreparedBindings msaa_binding;
-      executor.PrepareBindings(msaa_runtime, msaa_binding);
-      executor.RebindImages(msaa_binding);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), msaa_runtime, msaa_binding);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), msaa_binding);
       const auto &resolved_msaa = msaa_binding.images[0];
       Require(
           name, "MSAA descriptor backing reuse",
@@ -27450,8 +27453,8 @@ public:
       msaa_array_snapshot.images.push_back(msaa_array_descriptor);
       ShaderStageRuntime msaa_array_runtime{&msaa_array_program, &msaa_array_snapshot};
       PreparedBindings msaa_array_binding;
-      executor.PrepareBindings(msaa_array_runtime, msaa_array_binding);
-      executor.RebindImages(msaa_array_binding);
+      executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), msaa_array_runtime, msaa_array_binding);
+      executor.RebindImages(RenderExecutorTestAccess::Target(executor), msaa_array_binding);
       const auto &resolved_msaa_array = msaa_array_binding.images[0];
       Require(name, "MSAA array backing expansion",
               resolved_msaa_array.image_id != msaa_target_id &&
@@ -27715,7 +27718,7 @@ public:
       ShaderStageRuntime runtime{&program, &snapshot};
 
       PreparedBindings prepared;
-      context.GetRenderExecutor().PrepareBindings(runtime, prepared);
+      context.GetRenderExecutor().PrepareBindings(RenderExecutorTestAccess::Target(context.GetRenderExecutor()), runtime, prepared);
       const auto sampled_stencil_id = prepared.images[0].image_id;
       Require(name, "first stencil discovery",
               prepared.images.size() == 1 &&
@@ -27727,7 +27730,7 @@ public:
               "the first sampled-stencil lookup did not remain an ordinary "
               "discovery before final depth acquisition");
 
-      context.GetRenderExecutor().RebindImages(prepared);
+      context.GetRenderExecutor().RebindImages(RenderExecutorTestAccess::Target(context.GetRenderExecutor()), prepared);
       Require(name, "first stencil acquisition",
               prepared.images[0].image_id == sampled_stencil_id &&
                   prepared.images[0].image_view != nullptr &&
@@ -27748,7 +27751,7 @@ public:
       RenderExecutorTestAccess::ResetBindings(executor);
 
       PreparedBindings redirected;
-      context.GetRenderExecutor().PrepareBindings(runtime, redirected);
+      context.GetRenderExecutor().PrepareBindings(RenderExecutorTestAccess::Target(context.GetRenderExecutor()), runtime, redirected);
       Require(name, "redirected owner discovery",
               redirected.images.size() == 1 &&
                   redirected.images[0].image_id == depth_id &&
@@ -27757,7 +27760,7 @@ public:
                   !texture_cache.GetImage(sampled_stencil_id).binding.is_bound,
               "the established stencil association did not redirect the next "
               "discovery to the depth owner");
-      context.GetRenderExecutor().RebindImages(redirected);
+      context.GetRenderExecutor().RebindImages(RenderExecutorTestAccess::Target(context.GetRenderExecutor()), redirected);
       Require(name, "second-pass stencil acquisition",
               redirected.images[0].image_id == depth_id &&
                   redirected.images[0].image_view != nullptr &&
@@ -27939,7 +27942,7 @@ public:
         plane_value.dword_count = 4;
         const ShaderStageRuntime plane_runtime{&plane_program, &plane_snapshot};
         PreparedBindings plane_bindings;
-        executor.PrepareBindings(plane_runtime, plane_bindings);
+        executor.PrepareBindings(RenderExecutorTestAccess::Target(executor), plane_runtime, plane_bindings);
         vk::MemoryBarrier2 plane_barrier{};
         plane_barrier.srcStageMask = plane_barrier.dstStageMask =
             vk::PipelineStageFlagBits2::eAllCommands;
@@ -27951,7 +27954,7 @@ public:
         const auto write_plane = [&] {
           std::array<PreparedBindings *, 1> stages{&plane_bindings};
           executor.FindBuffers(stages);
-          executor.RebindBuffers(plane_bindings);
+          executor.RebindBuffers(RenderExecutorTestAccess::Target(executor), plane_bindings);
           const auto &plane_buffer = plane_bindings.buffers[0];
           const vk::BufferCopy plane_copy{0, plane_buffer.offset, plane_size};
           scheduler.Current().Handle().pipelineBarrier2(plane_dependency);

@@ -299,7 +299,8 @@ bool ReadBindingDescriptor(const GraphicContext& graphics, const Buffer& buffer,
 }
 
 static vk::DescriptorBufferInfo
-NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+NativeStorageBuffer(RecordTarget record_target, RenderContext& context,
+                    const PreparedBindings::BufferSource&       source,
                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
                     uint32_t slot, uint32_t& buffer_offset,
                     const std::vector<GuestRange>* written_ranges, bool uniform_view) {
@@ -320,12 +321,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const bool narrowed = resource.written && written_ranges != nullptr;
 	const bool sync_images = SyncsImageAliases(resource);
 	const auto lookup_start = BufferLookupStats::Now();
-	auto [buffer, offset] = narrowed ? context.GetBufferCache().ObtainWrittenBuffer(
-	                                       context.GetCommandScheduler().CommitterTarget(), address,
-	                                       size, *written_ranges, id)
-	                                 : context.GetBufferCache().ObtainBuffer(
-	                                       context.GetCommandScheduler().CommitterTarget(), address,
-	                                       size, resource.written, sync_images, id);
+	auto [buffer, offset] =
+	    narrowed ? context.GetBufferCache().ObtainWrittenBuffer(record_target, address, size,
+		                                                        *written_ranges, id)
+		         : context.GetBufferCache().ObtainBuffer(record_target, address, size,
+		                                                 resource.written, sync_images, id);
 	if (lookup_start != 0) {
 		// KYTY_BUFFER_LOOKUP_STATS.
 		const auto outcome = BufferLookupStats::TakeOutcome();
@@ -1057,14 +1057,16 @@ static TextureCache::ImageDesc SkipTextureDescriptor(const ShaderRecompiler::IR:
 	                                                  : TextureCache::BindingType::Texture);
 }
 
-TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+TextureBinding RenderExecutor::ResolveTexture(RecordTarget record_target,
+                                              const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value) {
 	TextureBinding binding;
-	ResolveTexture(resource, value, binding);
+	ResolveTexture(record_target, resource, value, binding);
 	return binding;
 }
 
-void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+void RenderExecutor::ResolveTexture(RecordTarget                                 record_target,
+                                    const ShaderRecompiler::IR::ImageResource&   resource,
                                     const ShaderRecompiler::IR::DescriptorValue& value,
                                     TextureBinding& binding, const uint64_t* hash_hint,
                                     uint64_t tag_hint) {
@@ -1110,7 +1112,7 @@ void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&  
 			// its DCC decision must also do nothing (it would clear what the hit did not).
 			const auto     effects = texture_cache.DccDecisionEffects();
 			TextureBinding full;
-			ResolveTextureFull(resource, descriptor, memo_key, hash, false, full);
+			ResolveTextureFull(record_target, resource, descriptor, memo_key, hash, false, full);
 			const bool dcc_differs = dcc_hit && texture_cache.DccDecisionEffects() != effects;
 			if (full.image_id != binding.image_id || full.desc.type != binding.desc.type ||
 			    !(full.desc.view_info == binding.desc.view_info) ||
@@ -1126,10 +1128,11 @@ void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&  
 		}
 		return;
 	}
-	ResolveTextureFull(resource, descriptor, memo_key, hash, memo, binding);
+	ResolveTextureFull(record_target, resource, descriptor, memo_key, hash, memo, binding);
 }
 
-void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResource& resource,
+void RenderExecutor::ResolveTextureFull(RecordTarget                               record_target,
+                                        const ShaderRecompiler::IR::ImageResource& resource,
                                         const ShaderTextureResource&               descriptor,
                                         const TextureBindingMemo::Key& memo_key, uint64_t hash,
                                         bool memo, TextureBinding& binding) {
@@ -1156,8 +1159,7 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 	if (descriptor.IsNull() || unsupported_sampled_format) {
 		desc = NullTextureDesc(resource, storage ? TextureCache::BindingType::Storage
 		                                         : TextureCache::BindingType::Texture);
-		binding.image_id =
-		    texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc);
+		binding.image_id = texture_cache.FindImage(record_target, desc);
 		if (memo) {
 			m_texture_memo.Record(texture_cache, memo_key, hash, binding, binding.image_id, false,
 			                      false);
@@ -1196,8 +1198,7 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 	}
 	if (desc.info.data.Empty()) {
 		// Bound as null (an invalid footprint; KYTY_SKIP_INVALID): as a null descriptor above.
-		binding.image_id =
-		    texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc);
+		binding.image_id = texture_cache.FindImage(record_target, desc);
 		if (memo) {
 			m_texture_memo.Record(texture_cache, memo_key, hash, binding, binding.image_id, false,
 			                      false);
@@ -1219,8 +1220,8 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 	const bool dcc_memo = memo && desc.info.metadata.kind == ImageMetadataKind::Dcc &&
 	                      CpCommit::Enabled(CpCommit::Part::TexDcc);
 	TextureCache::RepeatLookup dcc_record;
-	auto       id = texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc,
-	                                        shader_conversion, dcc_memo ? &dcc_record : nullptr);
+	auto                       id = texture_cache.FindImage(record_target, desc, shader_conversion,
+	                                                        dcc_memo ? &dcc_record : nullptr);
 	const auto found               = id;
 	auto*      image               = &texture_cache.GetImage(id);
 	const bool stencil_association = static_cast<bool>(image->depth_id);
@@ -1233,8 +1234,7 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 		}
 		if (!ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format, byte_size)) {
 			desc = NullTextureDesc(resource, TextureCache::BindingType::Texture);
-			binding.image_id =
-			    texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc);
+			binding.image_id = texture_cache.FindImage(record_target, desc);
 			return;
 		}
 	} else if (storage) {
@@ -1547,7 +1547,8 @@ static void NoteGdsProgram(const ShaderRecompiler::IR::CompiledShaderInfo& progr
 	     static_cast<uint32_t>(program.stage), program.shader_hash, values.c_str());
 }
 
-bool RenderExecutor::RepeatStageTextures(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+bool RenderExecutor::RepeatStageTextures(RecordTarget record_target,
+                                         const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                          const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
                                          PreparedBindings&                               prepared) {
 	if (!DrawSequenceEnabled(DrawSequencePart::Textures) || !TextureBindingMemo::Enabled()) {
@@ -1635,7 +1636,7 @@ bool RenderExecutor::RepeatStageTextures(const ShaderRecompiler::IR::CompiledSha
 			auto&      binding       = prepared.images[i];
 			const auto claimed_image = binding.image_id;
 			const auto claimed_tag   = binding.memo_tag;
-			ResolveTexture(program.info.images[i], snapshot.images[i], binding);
+			ResolveTexture(record_target, program.info.images[i], snapshot.images[i], binding);
 			if (xframe_verify) {
 				XFrameReuse::GetTotals().verify_checks.fetch_add(1, std::memory_order_relaxed);
 				if (binding.image_id != claimed_image || binding.memo_tag != claimed_tag) {
@@ -1692,7 +1693,7 @@ bool RenderExecutor::TakeStoredTextureSet(const ShaderRecompiler::IR::CompiledSh
 	return found;
 }
 
-void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+void RenderExecutor::PrepareBindings(RecordTarget record_target, const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared, DrawPrep::StagePlan* plan,
                                      bool keep_images) {
 	KYTY_PROFILER_FUNCTION();
@@ -1717,7 +1718,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	// KYTY_DRAW_RUN continuation: the texture and sampler bindings are the previous draw's (the
 	// same program, T# and S# words; RenderExecutor::DrawRunCandidate).
 	CommitStats::SubScope texture_scope(CommitStats::Sub::Textures);
-	if (!keep_images && !RepeatStageTextures(program, snapshot, prepared)) {
+	if (!keep_images && !RepeatStageTextures(record_target, program, snapshot, prepared)) {
 		// KYTY_DRAW_PREP_BINDINGS textures: the memo hashes the preparing worker computed.
 		const auto count  = static_cast<uint32_t>(program.info.images.size());
 		const bool hashes = plan != nullptr && plan->texture_hashes_valid &&
@@ -1773,7 +1774,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				}
 			}
 			auto& binding = prepared.images[i];
-			ResolveTexture(program.info.images[i], snapshot.images[i], binding,
+			ResolveTexture(record_target, program.info.images[i], snapshot.images[i], binding,
 			               hashes ? &plan->texture_hashes[i] : nullptr,
 			               tags ? plan->texture_tags[i] : 0);
 			if (verify && i < run_end) {
@@ -2379,7 +2380,7 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	}
 }
 
-void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	auto* pass = CpGaps::CurrentDrawPassSample();
 	const auto start = pass != nullptr ? CpGaps::Tsc() : 0;
@@ -2419,8 +2420,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	auto& write_scratch = ThreadWriteRangeScratch();
 	bool  write_ranges_evaluated = false;
 	// All bindings' uploads share one barrier pair (KYTY_UPLOAD_BATCH).
-	const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache(),
-	                                            m_context.GetCommandScheduler().CommitterTarget());
+	const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache(), record_target);
 	// KYTY_CP_BINDING_BATCH_PREFETCH: the memo slots of every read binding first, so their cache
 	// misses overlap (a hint only; the lookups below are unchanged).
 	BufferLookupStats::PartScope prefetch_scope(BufferLookupStats::Part::Prefetch);
@@ -2486,9 +2486,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				                           BufferLookupStats::Now() - ranges_start);
 			}
 		}
-		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
-		                                               program.info.buffers[i], program.stage, i,
-		                                               buffer_offset, written, uniform_view));
+		prepared.buffers.push_back(NativeStorageBuffer(
+		    record_target, m_context, prepared.buffer_sources[i], program.info.buffers[i],
+		    program.stage, i, buffer_offset, written, uniform_view));
 		if (compare) [[unlikely]] {
 			const auto dword  = layout.memory_offset_dword + i / 4u;
 			const auto packed = ((packed_reads >> i) & 1u) != 0
@@ -2533,7 +2533,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	}
 }
 
-void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+void RenderExecutor::RebindImages(RecordTarget record_target, PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
 	const auto& program  = *prepared.runtime->program;
@@ -2586,7 +2586,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		    old_image != nullptr) {
 			old_image->binding = {};
 		}
-		ResolveTexture(program.info.images[i], snapshot.images[i], images[i]);
+		ResolveTexture(record_target, program.info.images[i], snapshot.images[i], images[i]);
 		BindImage(images[i].image_id, images[i].desc.type == TextureCache::BindingType::Storage);
 	};
 	const auto acquire_view = [&](uint32_t i) {
@@ -2732,7 +2732,8 @@ void NoteRebindAfterJoin(const char* kind, const char* name) {
 	}
 }
 
-void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
+void RenderExecutor::PrepareGraphicsBindings(RecordTarget                       record_target,
+                                             std::span<PreparedBindings* const> stages,
                                              std::span<RenderColorInfo> colors, bool keep_images) {
 	bool uses_dma = false;
 	bool uses_bvh = false;
@@ -2760,7 +2761,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			if (keep_images) {
 				break;
 			}
-			RebindImages(*stage);
+			RebindImages(record_target, *stage);
 		}
 	}
 	auto& cache = m_context.GetTextureCache();
@@ -2777,8 +2778,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			}
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
-			target.image_id =
-			    cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), target.desc);
+			target.image_id                  = cache.FindImage(record_target, target.desc);
 			BindRenderTarget(target.image_id);
 		}
 	}
@@ -2791,12 +2791,11 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	// after image identities are final; attachment layout transitions follow buffer alias copies.
 	// The uploads of every stage share one barrier pair (KYTY_UPLOAD_BATCH).
 	{
-		const BufferCache::UploadBatch upload_batch(
-		    m_context.GetBufferCache(), m_context.GetCommandScheduler().CommitterTarget());
+		const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache(), record_target);
 		// KYTY_REBIND_AFTER_JOIN: the count the draw checks after its per-draw ranges.
 		m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
 		for (auto* stage: stages) {
-			RebindBuffers(*stage);
+			RebindBuffers(record_target, *stage);
 		}
 	}
 	CommitStats::StepMark(CommitStats::Step::RbBatchEnd);

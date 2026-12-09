@@ -1069,13 +1069,14 @@ public:
 	// plan: the committed draw's binding plan for this stage (KYTY_DRAW_PREP_BINDINGS), or null.
 	// keep_images (KYTY_DRAW_RUN continuation): the stage's texture and sampler bindings are the
 	// previous draw's, kept as they are; only the per-draw data is prepared.
-	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared,
-	                     DrawPrep::StagePlan* plan = nullptr, bool keep_images = false);
+	void PrepareBindings(RecordTarget record_target, const ShaderStageRuntime& runtime,
+	                     PreparedBindings& prepared, DrawPrep::StagePlan* plan = nullptr,
+	                     bool keep_images = false);
 	void                           FindBuffers(PreparedBindings& bindings);
 	// Each stage's FindBuffers in order (upstream's form of the call).
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
-	void                           RebindBuffers(PreparedBindings& bindings);
-	void                           RebindImages(PreparedBindings& bindings);
+	void RebindBuffers(RecordTarget record_target, PreparedBindings& bindings);
+	void RebindImages(RecordTarget record_target, PreparedBindings& bindings);
 	// keep_images (KYTY_DRAW_RUN continuation): no image transition is recorded; the images are in
 	// the states the previous draw left them in (DrawRunImagesUnchanged).
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
@@ -1118,23 +1119,27 @@ private:
 	// for RebindImages. Writing in place avoids copying the ~0.5 KB description twice.
 	// hash_hint: TextureBindingMemo::Hash of the binding's key, computed by a draw-prep worker;
 	// tag_hint: the memo entry tag it found for the key (TextureBindingMemo::FindHint, 0: none).
-	void ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+	void ResolveTexture(RecordTarget                                 record_target,
+	                    const ShaderRecompiler::IR::ImageResource&   resource,
 	                    const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& binding,
 	                    const uint64_t* hash_hint = nullptr, uint64_t tag_hint = 0);
-	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource& resource,
+	[[nodiscard]] TextureBinding ResolveTexture(RecordTarget record_target,
+	                                            const ShaderRecompiler::IR::ImageResource& resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
 	// ResolveTexture's full resolution (no memo lookup); `memo` records the answer.
-	void ResolveTextureFull(const ShaderRecompiler::IR::ImageResource& resource,
-	                        const ShaderTextureResource& descriptor,
+	void ResolveTextureFull(RecordTarget                               record_target,
+	                        const ShaderRecompiler::IR::ImageResource& resource,
+	                        const ShaderTextureResource&               descriptor,
 	                        const TextureBindingMemo::Key& memo_key, uint64_t hash, bool memo,
 	                        TextureBinding& binding);
 	// KYTY_DRAW_SEQUENCE_FAST (textures): PrepareBindings' texture resolution of a stage whose
 	// program and T# words are those its bindings were last resolved from, when
 	// TextureBindingMemo::TryRepeatResolve proves each ResolveTexture would give the same answer:
 	// performs what those resolutions would do (their bookkeeping, BindImage) and returns true.
-	[[nodiscard]] bool RepeatStageTextures(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+	[[nodiscard]] bool RepeatStageTextures(RecordTarget record_target,
+	                                       const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                       const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
-	                                       PreparedBindings&                               prepared);
+	                                       PreparedBindings& prepared);
 	// KYTY_XFRAME_REUSE (drawPrep/xframeReuse.h), RepeatStageTextures for new words: moves the set
 	// in `prepared` (the one that fell out of the stage's history; none: null program) into the
 	// cross-frame store and, when the store holds a set of `program` with these T# words, makes it
@@ -1150,7 +1155,8 @@ private:
 	                                        const ShaderRecompiler::IR::DescriptorValue&    value);
 	// keep_images (KYTY_DRAW_RUN continuation): the image rebinding and target rediscovery are
 	// skipped (the previous draw's bindings are kept).
-	void PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
+	void PrepareGraphicsBindings(RecordTarget                       record_target,
+	                             std::span<PreparedBindings* const> stages,
 	                             std::span<RenderColorInfo> colors, bool keep_images = false);
 	void ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& target,
 	                              uint32_t render_target_slice_offset, uint32_t render_target_slot,
