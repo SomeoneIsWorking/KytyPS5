@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <source_location>
 #include <thread>
 #include <vector>
 
@@ -130,10 +131,12 @@ public:
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
-	CommandBuffer&                 Current();
+	// `site`: where a committer-only path asks (ResolverProbe, KYTY_PARALLEL_RESOLVER=verify).
+	CommandBuffer& Current(const std::source_location& site = std::source_location::current());
 	// The committer's recording, for callers outside a resolver op. Unlike Current() it does not
 	// check that a recording is open: the wrapper is the same one across recordings.
-	[[nodiscard]] RecordTarget     CommitterTarget();
+	[[nodiscard]] RecordTarget
+	CommitterTarget(const std::source_location& site = std::source_location::current());
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	// KYTY_EOP_TIMESTAMPS=gpu: the guest timestamp query ring; null in record mode.
 	[[nodiscard]] EopTimestampRing* GuestTimestamps() const noexcept { return m_eop_timestamps.get(); }
