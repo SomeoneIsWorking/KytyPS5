@@ -873,8 +873,9 @@ count (native-path uses, hot-page touches, occlusion use, CP-written ranges read
   structure-log or coherence-log entry over the journaled ranges since the runner read them, other
   than the unit's own (`Coherence::AppendSink` records what the committer appends while it executes
   the unit's adopted prefix; the overlay of section 4 would hold them); unchanged signatures and
-  pipeline generation. Then it arms `ResolverProbe` around the serial resolution (from the draw root,
-  `DrawPrep::Engine::Commit`) and fails the draw if it called `CommandScheduler::Current` or
+  pipeline generation. Then it watches the serial resolution (`CommandScheduler::WatchScope` from
+  the draw root, `DrawPrep::Engine::Commit`; `ResolverProbe` keeps the hits) and fails the draw if
+  it called `CommandScheduler::Current` or
   `CommitterTarget` (the S paths), registered or unregistered a buffer or image, had texture-lookup
   side effects, a stale texture memo entry or a preparation fallback. The first failure ends the
   unit's adoptable prefix; later draws are still validated on their own (the `per draw` counts),
@@ -923,6 +924,13 @@ image-lookup 12, structure 5, own-structure 1. Per draw, past the first failure:
 image-lookup 1057, coherence 679 (cpu writes 625). With the longer lead the per-draw failures
 move to state the committer changed meanwhile: structure 20642, coherence 9804, signature 12436,
 buffer-miss 17969. `KYTY_CP_WAIT_JOURNAL=1` changes nothing here (one self-label wait passed).
+
+CP bench (`KYTY_CP_RECORDER_BENCH_SHAPE=game`, release preset, mode off), CP instructions per
+draw, lowest per run, five interleaved runs against 5383b4f9: 14012-14034 against 13973-13991,
+about 40 (0.3 %) more and outside spread. With `KYTY_DRAW_PREP=inline`, where the CP thread does
+all the preparation and never waits for a worker, 33841-33864 against 33824-33850, within
+spread: the resolver's own work is unchanged, and the difference is in the parallel path, where
+the CP's instructions include its waits for prepared slots. Not attributed further.
 
 Verdict: h is about 0.05 and h' 0.003, far under the 0.3 checkpoint (issue 0005), so the work
 stops at stage 1. Most units fail at their first draw; at a lead that stage 2 needs, fewer than
