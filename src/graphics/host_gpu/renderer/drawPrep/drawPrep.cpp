@@ -29,6 +29,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/workerGate.h"
 #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -1511,6 +1512,9 @@ void Engine::CommitPublished(uint64_t position, uint64_t submit_id, uint32_t ins
 }
 
 void Engine::CommitHead(const std::function<void(Slot&)>* patch) {
+	if (m_runner_reads) [[unlikely]] {
+		m_workers->window.EnterCommit();
+	}
 	auto& slot = ReadyHead();
 	// A dispatch slot is only ever taken by its own op (ExecuteDispatch).
 	EXIT_IF(slot.kind == DrawKind::Dispatch);
@@ -1520,6 +1524,48 @@ void Engine::CommitHead(const std::function<void(Slot&)>* patch) {
 	}
 	Commit(slot);
 	m_workers->window.Retire();
+}
+
+AheadRead Engine::ReadAhead(uint64_t position, AheadDraw& draw) const {
+	EXIT_IF(m_workers == nullptr);
+	auto&       window  = m_workers->window;
+	const Slot* payload = nullptr;
+	switch (window.BeginRead(position, payload)) {
+		case Window<Slot>::ReadResult::NotYet: return AheadRead::NotYet;
+		case Window<Slot>::ReadResult::Gone: return AheadRead::Gone;
+		case Window<Slot>::ReadResult::Ready: break;
+	}
+	const auto& slot = *payload;
+	const auto& plan = slot.plan;
+	draw.prepared            = slot.prepared.ok;
+	draw.planned             = slot.prepared.ok && plan.valid;
+	draw.pipeline            = draw.planned && plan.pipeline != nullptr;
+	draw.pipeline_generation = plan.pipeline_generation;
+	draw.texture_misses      = 0;
+	draw.ranges.clear();
+	if (draw.planned) {
+		const auto read_limit = UnboundedReadLimit(m_renderer.GetGraphics());
+		const auto stage      = [&](const StagePlan& plan_stage) {
+			if (plan_stage.ranges_valid) {
+				for (const auto& range: plan_stage.ranges) {
+					if (range.address != 0 && range.size != 0 && range.size <= read_limit) {
+						draw.ranges.push_back(Coherence::MakeRange(range.address, range.size));
+					}
+				}
+			}
+			if (plan_stage.texture_tags_valid) {
+				for (const auto tag: plan_stage.texture_tags) {
+					draw.texture_misses += tag == 0 ? 1u : 0u;
+				}
+			}
+		};
+		stage(plan.vertex);
+		if (plan.pixel_active) {
+			stage(plan.pixel);
+		}
+	}
+	window.EndRead();
+	return AheadRead::Ready;
 }
 
 Engine::Slot& Engine::ReadyHead() {

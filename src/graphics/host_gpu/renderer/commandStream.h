@@ -556,6 +556,17 @@ public:
 		return m_consumed.load(std::memory_order_acquire);
 	}
 
+	// ---- Follower (any thread; CpSeq::OpFollower) ----
+
+	// A follower reads published packets ahead of the consumer without releasing them; a copy it
+	// made is valid only while Consumed() has not passed the packet's position.
+	[[nodiscard]] uint64_t Published() const noexcept {
+		return m_published.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] const uint8_t* At(uint64_t position) const noexcept {
+		return m_data + (position & m_mask);
+	}
+
 	// ---- Consumer (one thread) ----
 
 	// The next packet (Wrap packets included), or nullptr when nothing more is published.
