@@ -4070,13 +4070,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		KYTY_PROFILER_DETAIL_BLOCK("Draw::PrepareBindings");
 		// KYTY_DRAW_RUN continuation: the stages keep the previous draw's textures and samplers.
 		for (uint32_t i = 0; i < vertex_stages.size(); i++) {
-			PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i],
+			PrepareBindings(RecordTarget {buffer}, state.vertex_info[i].stage, bindings.vertex[i],
 			                plan_stages ? &plan->vertex : nullptr, m_run_active);
 			descriptor_stages[stage_count++] = &bindings.vertex[i];
 		}
 		if (state.ps_active) {
 			if (!bindings.pixel) bindings.pixel.emplace();
-			PrepareBindings(state.ps_input_info.stage, *bindings.pixel,
+			PrepareBindings(RecordTarget {buffer}, state.ps_input_info.stage, *bindings.pixel,
 			                plan_stages && plan->pixel_active ? &plan->pixel : nullptr,
 			                m_run_active);
 			descriptor_stages[stage_count++] = &*bindings.pixel;
@@ -4087,8 +4087,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	{
 		KYTY_PROFILER_DETAIL_BLOCK("Draw::PrepareGraphicsBindings");
-		PrepareGraphicsBindings(stages, std::span {state.color_info, state.color_count},
-		                        m_run_active);
+		PrepareGraphicsBindings(RecordTarget {buffer}, stages,
+		                        std::span {state.color_info, state.color_count}, m_run_active);
 	}
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
@@ -4161,12 +4161,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		DrawRunTargets(buffer, draw, m_run_slice_offset, state);
 		// No plan: its shader data was taken by the first preparation above.
 		for (uint32_t i = 0; i < vertex_stages.size(); i++) {
-			PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i], nullptr);
+			PrepareBindings(RecordTarget {buffer}, state.vertex_info[i].stage, bindings.vertex[i],
+			                nullptr);
 		}
 		if (state.ps_active) {
-			PrepareBindings(state.ps_input_info.stage, *bindings.pixel, nullptr);
+			PrepareBindings(RecordTarget {buffer}, state.ps_input_info.stage, *bindings.pixel,
+			                nullptr);
 		}
-		PrepareGraphicsBindings(stages, std::span {state.color_info, state.color_count});
+		PrepareGraphicsBindings(RecordTarget {buffer}, stages,
+		                        std::span {state.color_info, state.color_count});
 		// The repeated binding work may merge/retire cache buffers or restart the command buffer.
 		// Reacquire the per-draw vertex/index reservations after it, just as on the normal path,
 		// into fresh bindings: the first acquisition above filled them (AcquireVertexBuffersInto
@@ -4197,7 +4200,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			{
 				const BufferCache::UploadBatch upload_batch(cache, RecordTarget {buffer});
 				for (auto* stage: stages) {
-					RebindBuffers(*stage);
+					RebindBuffers(RecordTarget {buffer}, *stage);
 				}
 			}
 			if (!mesh_active) {

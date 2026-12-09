@@ -231,7 +231,7 @@ bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& i
 			    groups[axis] != (extents[axis] + threads - 1) / threads ||
 			    groups[axis] * threads > UINT32_MAX) return false;
 		}
-		const auto  binding     = ResolveTexture(resource, resources.images[0]);
+		const auto  binding = ResolveTexture(RecordTarget {command}, resource, resources.images[0]);
 		const auto& destination = binding.desc.info.data;
 		if (!FillSourcesDisjoint(resources.buffers, destination)) return false;
 		std::scoped_lock lock {cache.m_lock};
@@ -510,7 +510,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto& pipeline = *pipeline_or_null;
 	auto& bindings = m_compute_bindings;
 	CpGaps::Phase(CpGaps::Cat::DispatchBind);
-	PrepareBindings(input_info.stage, bindings);
+	PrepareBindings(RecordTarget {buffer}, input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		// The requested thread extents initialize EXEC (upstream e4aca7a60).
 		std::copy(std::begin(input_info.dispatch_threads_num),
@@ -535,21 +535,21 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		m_context.GetBufferCache().PrepareBdaWrites();
 	}
 	CpGaps::Phase(CpGaps::Cat::DispatchRebind);
-	RebindImages(bindings);
+	RebindImages(RecordTarget {buffer}, bindings);
 	if (PassTrace::Active()) [[unlikely]] {
 		PreparedBindings* traced = &bindings;
 		TracePass(m_context.GetTextureCache(), "dispatch", std::span<PreparedBindings* const>(&traced, 1), {});
 	}
 	BindComputeLds(input_info, bindings, input_info.workgroup_counts);
 	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
-	RebindBuffers(bindings);
+	RebindBuffers(RecordTarget {buffer}, bindings);
 	// KYTY_REBIND_AFTER_JOIN: a later binding's lookup joined a buffer an earlier one resolved.
 	if (RebindAfterJoinEnabled()) {
 		auto& cache = m_context.GetBufferCache();
 		for (uint32_t pass = 0; pass < 4 && cache.UnregisterEpoch() != m_rebind_epoch; pass++) {
 			NoteRebindAfterJoin("dispatch", nullptr);
 			m_rebind_epoch = cache.UnregisterEpoch();
-			RebindBuffers(bindings);
+			RebindBuffers(RecordTarget {buffer}, bindings);
 		}
 	}
 	CpGaps::Phase(CpGaps::Cat::DispatchEmit);
@@ -802,7 +802,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto& pipeline = *pipeline_or_null;
 	auto& bindings = m_compute_bindings;
 	CpGaps::Phase(CpGaps::Cat::DispatchBind);
-	PrepareBindings(input_info.stage, bindings);
+	PrepareBindings(RecordTarget {buffer}, input_info.stage, bindings);
 	// GPU-produced dispatch arguments: workgroup ids stay unbounded for write-range proofs.
 	bindings.has_dispatch_groups = false;
 	FindBuffers(bindings);
@@ -822,7 +822,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	CpGaps::Phase(CpGaps::Cat::DispatchRebind);
 	BindComputeLds(input_info, bindings, nullptr);
-	RebindImages(bindings);
+	RebindImages(RecordTarget {buffer}, bindings);
 	if (PassTrace::Active()) [[unlikely]] {
 		PreparedBindings* traced = &bindings;
 		TracePass(m_context.GetTextureCache(), "dispatch", std::span<PreparedBindings* const>(&traced, 1), {});
@@ -832,7 +832,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    RecordTarget {buffer}, args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
-	RebindBuffers(bindings);
+	RebindBuffers(RecordTarget {buffer}, bindings);
 	// KYTY_REBIND_AFTER_JOIN: the bindings' lookups joined the argument buffer (or one another's).
 	if (RebindAfterJoinEnabled()) {
 		auto& cache = m_context.GetBufferCache();
@@ -842,7 +842,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			std::tie(args_buffer, args_offset) = cache.ObtainBuffer(
 			    RecordTarget {buffer}, args_addr, sizeof(vk::DispatchIndirectCommand), false);
 			EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
-			RebindBuffers(bindings);
+			RebindBuffers(RecordTarget {buffer}, bindings);
 		}
 	}
 	CpGaps::Phase(CpGaps::Cat::DispatchEmit);
