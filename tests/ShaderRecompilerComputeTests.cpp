@@ -355,6 +355,9 @@ struct TileManagerTestAccess {
 };
 
 struct TextureCacheTestAccess {
+  static RecordTarget Target(TextureCache &cache) {
+    return cache.m_scheduler.CommitterTarget();
+  }
   static_assert(std::same_as<decltype(TextureCache::m_slot_images),
                              Common::SlotVector<Image>>);
   static_assert(TextureCache::ImagePageTable::kPageBits == 20);
@@ -821,7 +824,9 @@ struct RenderExecutorTestAccess {
   // KYTY_DRAW_SEQUENCE_FAST: a target lookup through `record`, as a target slot makes it.
   static ImageId FindTargetImage(RenderExecutor &executor, TextureCache::ImageDesc &desc,
                                  TextureCache::RepeatLookup &record) {
-    return executor.FindTargetImage(desc, false, &record);
+    return executor.FindTargetImage(
+        executor.m_context.GetCommandScheduler().CommitterTarget(), desc, false,
+        &record);
   }
 
   static RenderExecutor::DrawSequenceTotals DrawSequenceTotals(const RenderExecutor &executor) {
@@ -9945,7 +9950,7 @@ public:
       }
       gpu_fill(metadata_address, 0x1000, 0x40404040u);
       gpu_fill(metadata_address + 0x1000, 0x1000, 0x12121212u);
-      const auto id = OnGpuThread(context, [&] { return cache.FindImage(desc); });
+      const auto id = OnGpuThread(context, [&] { return cache.FindImage(TextureCacheTestAccess::Target(cache), desc); });
       Outcome outcome;
       outcome.helper = TextureCacheTestAccess::DccHelperAvailable(cache);
       outcome.layer0 = ReadCachedTexel(name, context, id, {5, 7, 0}, {1, 1, 1}, 0);
@@ -11199,7 +11204,7 @@ public:
       auto &scheduler = context.GetCommandScheduler();
       RenderColorInfo color{};
       color.desc = AliasDesc(surface, TextureCache::BindingType::RenderTarget);
-      color.image_id = cache.FindImage(color.desc);
+      color.image_id = cache.FindImage(TextureCacheTestAccess::Target(cache), color.desc);
       RenderExecutorTestAccess::BindRenderTarget(executor, color.image_id);
       heap.registers.SetScreenScissor(
           rect.offset.x, rect.offset.y, rect.offset.x + static_cast<int>(rect.extent.width),
@@ -11258,7 +11263,7 @@ public:
     OnGpuThread(context, [&] {
       auto &cache = context.GetTextureCache();
       auto desc = AliasDesc(surface, TextureCache::BindingType::Texture);
-      id = cache.FindImage(desc);
+      id = cache.FindImage(TextureCacheTestAccess::Target(cache), desc);
       (void)cache.FindTexture(id, desc);
     });
     return ReadCachedTexel(AliasTestName, context, id, {0, 0, 0},
@@ -11570,7 +11575,7 @@ public:
         OnGpuThread(context, [&] {
           auto &cache = context.GetTextureCache();
           auto desc = AliasDesc(surface, TextureCache::BindingType::RenderTarget);
-          const auto id = cache.FindImage(desc);
+          const auto id = cache.FindImage(TextureCacheTestAccess::Target(cache), desc);
           for (int round = 0; round < 5; ++round) {
             const auto start = std::chrono::steady_clock::now();
             for (int i = 0; i < iterations; ++i) {
@@ -11755,7 +11760,7 @@ public:
       desc.view_info.type = vk::ImageViewType::e2D;
       desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
       desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-      images[index] = cache.FindImage(desc);
+      images[index] = cache.FindImage(TextureCacheTestAccess::Target(cache), desc);
       (void)cache.FindTexture(images[index], desc);
       cache.MarkGpuWritten(images[index]);
       LibKernel::Memory::WriteBacking(address, &stale[index], sizeof(uint32_t));
@@ -11933,15 +11938,15 @@ public:
 
       auto &command = scheduler.Current();
       auto first_desc = sampled;
-      const auto first = texture_cache.FindImage(first_desc);
+      const auto first = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), first_desc);
       const auto exact_query_epoch = TextureCacheTestAccess::QueryEpoch(texture_cache);
       auto repeated_desc = sampled;
-      const auto repeated = texture_cache.FindImage(repeated_desc);
+      const auto repeated = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), repeated_desc);
       auto compatible_desc = sampled;
       compatible_desc.info.pixel_format = vk::Format::eR8G8B8A8Uint;
       compatible_desc.info.guest_format = Prospero::BufferFormat::k8_8_8_8UInt;
       compatible_desc.view_info.format = compatible_desc.info.pixel_format;
-      const auto compatible = texture_cache.FindImage(compatible_desc);
+      const auto compatible = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), compatible_desc);
       // A first-page hit resolves without a region query. Every FindImage then runs
       // SyncAliasFromOwner, which scans the region once for a stale-alias owner while
       // aliases age by frames (5acad01d; KYTY_IMAGE_ALIAS_AGE=ticks disables it), so the
@@ -12121,14 +12126,14 @@ public:
       underspecified.info.mip_layout[1] = {8, 4, 1, 1};
       underspecified.view_info.format = underspecified.info.pixel_format;
       underspecified.view_info.level_count = 1;
-      const auto underspecified_id = texture_cache.FindImage(underspecified);
+      const auto underspecified_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), underspecified);
       (void)texture_cache.FindTexture(underspecified_id, underspecified);
       texture_cache.MarkGpuWritten(underspecified_id);
 
       auto complete = underspecified;
       complete.info.resources = {2, 1};
       complete.view_info.level_count = 2;
-      const auto complete_id = texture_cache.FindImage(complete);
+      const auto complete_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), complete);
       const auto complete_owner =
           TextureCacheTestAccess::Owner(texture_cache, complete_id);
       Require(name, "insufficient-resource replacement",
@@ -12166,7 +12171,7 @@ public:
               "captured PS5 atlas mip/slice overlap did not resolve");
 
       auto exact_desc = compatible_desc;
-      const auto exact = texture_cache.FindImage(exact_desc, true);
+      const auto exact = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), exact_desc, true);
       Require(name, "exact-format coexistence",
               exact && exact != first &&
                   TextureCacheTestAccess::Contains(texture_cache, first) &&
@@ -12178,7 +12183,7 @@ public:
               "cache record");
       auto compatible_after_exact_desc = compatible_desc;
       const auto compatible_after_exact =
-          texture_cache.FindImage(compatible_after_exact_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), compatible_after_exact_desc);
       Require(name, "last compatible format winner",
               compatible_after_exact == exact,
               "non-exact lookup did not retain the last compatible "
@@ -12187,8 +12192,8 @@ public:
       auto null_desc = sampled;
       null_desc.info.data = {};
       auto null_repeat_desc = null_desc;
-      const auto null_image = texture_cache.FindImage(null_desc);
-      const auto null_repeat = texture_cache.FindImage(null_repeat_desc);
+      const auto null_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), null_desc);
+      const auto null_repeat = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), null_repeat_desc);
       Require(name, "null image",
               null_image && null_repeat == null_image && null_image != exact,
               "typed null-image lookup was not stable");
@@ -12207,13 +12212,13 @@ public:
       narrow_target.info.mip_layout[0] = {0, 0x10000, 128, 1};
       narrow_target.view_info.format = narrow_target.info.pixel_format;
       narrow_target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
-      const auto narrow_target_id = texture_cache.FindImage(narrow_target);
+      const auto narrow_target_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), narrow_target);
       const auto narrow_target_view =
           texture_cache.FindRenderTarget(narrow_target_id, narrow_target);
 
       auto wide_target = narrow_target;
       wide_target.info.extent.width = 9;
-      const auto wide_target_id = texture_cache.FindImage(wide_target);
+      const auto wide_target_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), wide_target);
       const auto wide_target_view =
           texture_cache.FindRenderTarget(wide_target_id, wide_target);
       const auto wide_owner =
@@ -12229,7 +12234,7 @@ public:
               "a 9x1 render target reused its equal-size 1x1 native backing");
 
       auto narrow_again = narrow_target;
-      const auto narrow_again_id = texture_cache.FindImage(narrow_again);
+      const auto narrow_again_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), narrow_again);
       Require(name, "larger render-target backing reuse",
               narrow_again_id == wide_target_id &&
                   texture_cache.GetImage(narrow_again_id).backing.extent ==
@@ -12332,7 +12337,7 @@ public:
             }
           }
         }
-        const auto id = texture_cache.FindImage(desc);
+        const auto id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), desc);
         Require(name, "distinct mip-layout backing", id && id != previous,
                 "different guest mip layouts reused the same native image");
         (void)texture_cache.FindTexture(id, desc);
@@ -12376,7 +12381,7 @@ public:
       raw_alias.type = BindingType::RenderTarget;
       raw_alias.info.tile_mode = Prospero::TileMode::kRenderTarget;
       raw_alias.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
-      const auto raw_alias_id = texture_cache.FindImage(raw_alias);
+      const auto raw_alias_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), raw_alias);
       (void)texture_cache.FindRenderTarget(raw_alias_id, raw_alias);
       vk::ClearValue raw_alias_clear{};
       std::fill_n(raw_alias_clear.color.float32.data(), 4, 1.0f);
@@ -12419,7 +12424,7 @@ public:
         bc5_expected.insert(bc5_expected.end(), bc5_guest.begin() + word,
                             bc5_guest.begin() + word + 4);
       }
-      const auto bc5_alias_id = texture_cache.FindImage(bc5_alias);
+      const auto bc5_alias_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), bc5_alias);
       Require(name, "BC5 alias owner separation",
               bc5_alias_id != raw_alias_id &&
                   TextureCacheTestAccess::Contains(texture_cache, raw_alias_id) &&
@@ -12467,7 +12472,7 @@ public:
               mip.offset, mip.size * tiled_layers, mip.padded_width, mip.padded_height};
         }
         std::memset(memory + tiled_array_offset, 0, surface.total_size);
-        const auto tiled_array_id = texture_cache.FindImage(tiled_array);
+        const auto tiled_array_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), tiled_array);
         (void)texture_cache.FindTexture(tiled_array_id, tiled_array);
         constexpr uint32_t all_mips = 0x12345678u, last_mip = 0x89abcdefu;
         vk::ClearValue clear{};
@@ -12561,7 +12566,7 @@ public:
             mip_sizes[level].offset, mip_sizes[level].size,
             mip_padded[level].width, mip_padded[level].height};
       }
-      const auto mip_image = texture_cache.FindImage(mip_desc);
+      const auto mip_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), mip_desc);
       (void)texture_cache.FindTexture(mip_image, mip_desc);
       texture_cache.MarkGpuWritten(mip_image);
       std::vector<uint32_t> mip_stale(mip_native.size(), 0xdeadbeefu);
@@ -12642,7 +12647,7 @@ public:
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 2, 4, 1);
       array_desc.info.pitch = volume_pitch;
       array_desc.info.mip_layout[0].pitch = volume_pitch;
-      const auto array_image = texture_cache.FindImage(array_desc);
+      const auto array_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), array_desc);
       (void)texture_cache.FindTexture(array_image, array_desc);
       texture_cache.MarkGpuWritten(array_image);
       auto volume_desc = array_desc;
@@ -12651,7 +12656,7 @@ public:
       volume_desc.info.resources.layers = 1;
       volume_desc.view_info.type = vk::ImageViewType::e3D;
       volume_desc.view_info.layer_count = 1;
-      const auto volume_image = texture_cache.FindImage(volume_desc);
+      const auto volume_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), volume_desc);
       Require(name, "2D-array/3D overlap copy",
               volume_image && volume_image != array_image &&
                   texture_cache.GetImage(volume_image).backing.image_type ==
@@ -12666,7 +12671,7 @@ public:
       auto unique_volume_desc = volume_desc;
       unique_volume_desc.info.data.address = base + unique_volume_offset;
       const auto unique_volume_image =
-          texture_cache.FindImage(unique_volume_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), unique_volume_desc);
       (void)texture_cache.FindTexture(unique_volume_image, unique_volume_desc);
       texture_cache.MarkGpuWritten(unique_volume_image);
       Libs::Graphics::Buffer partial_volume(
@@ -12722,7 +12727,7 @@ public:
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
       depth_containment.view_info.level_count = 2;
       const auto depth_containment_image =
-          texture_cache.FindImage(depth_containment);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth_containment);
       (void)texture_cache.FindDepthTarget(depth_containment_image,
                                           depth_containment);
       texture_cache.MarkGpuWritten(depth_containment_image);
@@ -12752,7 +12757,7 @@ public:
       raw_d16.view_info.format = vk::Format::eD16Unorm;
       raw_d16.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       raw_d16.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto raw_d16_image = texture_cache.FindImage(raw_d16);
+      const auto raw_d16_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), raw_d16);
       (void)texture_cache.FindDepthTarget(raw_d16_image, raw_d16);
 
       auto raw_d16_uint = raw_d16;
@@ -12762,7 +12767,7 @@ public:
       raw_d16_uint.view_info.format = vk::Format::eR16Uint;
       raw_d16_uint.view_info.aspect = vk::ImageAspectFlagBits::eColor;
       raw_d16_uint.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-      const auto raw_d16_uint_image = texture_cache.FindImage(raw_d16_uint);
+      const auto raw_d16_uint_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), raw_d16_uint);
       // While aliases age by frames (5acad01d) a depth/color switch keeps the previous
       // interpretation registered as a superseded, non-owner alias for the next switch
       // back; KYTY_IMAGE_ALIAS_AGE=ticks frees it as before.
@@ -12793,7 +12798,7 @@ public:
           vk::Format::eR16Unorm, Prospero::BufferFormat::k16UNorm,
           Prospero::ImageType::kColor2D, {2, 1, 1}, 6, sizeof(uint16_t), 1);
       const auto layered_d16_color_image =
-          texture_cache.FindImage(layered_d16_color);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), layered_d16_color);
       (void)texture_cache.FindTexture(layered_d16_color_image,
                                       layered_d16_color);
       auto &layered_d16_color_native =
@@ -12826,7 +12831,7 @@ public:
       layered_raw_d16_depth.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
       const auto layered_raw_d16_depth_image =
-          texture_cache.FindImage(layered_raw_d16_depth);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), layered_raw_d16_depth);
       const auto &layered_depth_owner =
           texture_cache.GetImage(layered_raw_d16_depth_image);
       Require(name, "layered raw D16 owner layout",
@@ -12854,7 +12859,7 @@ public:
           Prospero::BufferFormat::k16UInt;
       reacquired_layered_raw_d16_uint.view_info.format = vk::Format::eR16Uint;
       const auto reacquired_layered_raw_d16_uint_image =
-          texture_cache.FindImage(reacquired_layered_raw_d16_uint);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), reacquired_layered_raw_d16_uint);
       const auto reacquired_layered_raw_d16_uint_view =
           texture_cache.FindTexture(reacquired_layered_raw_d16_uint_image,
                                     reacquired_layered_raw_d16_uint);
@@ -12929,7 +12934,7 @@ public:
       htile_depth.info.metadata.range = {base + 0x2a00000, htile_layers * 0x8000};
       htile_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       htile_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto htile_depth_image = texture_cache.FindImage(htile_depth);
+      const auto htile_depth_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), htile_depth);
       vk::ClearValue htile_clear{};
       htile_clear.depthStencil.depth = 0.25f;
       TextureCacheTestAccess::ClearImage(
@@ -12949,7 +12954,7 @@ public:
         htile_storage.info.resources.layers = layers;
         htile_storage.info.mip_layout[0].size = htile_storage.info.data.size;
         htile_storage.view_info.layer_count = layers;
-        const auto id = texture_cache.FindImage(htile_storage);
+        const auto id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), htile_storage);
         const auto &owner = texture_cache.GetImage(id);
         Require(name, "HTile depth storage prefix layout",
                 id != htile_depth_image &&
@@ -13005,7 +13010,7 @@ public:
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
       layered_stencil_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto layered_stencil_id = texture_cache.FindImage(layered_stencil_desc);
+      const auto layered_stencil_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), layered_stencil_desc);
       auto &layered_stencil_native = texture_cache.GetImage(layered_stencil_id);
       layered_stencil_native.Transit(vk::ImageLayout::eTransferDstOptimal,
           vk::AccessFlagBits2::eTransferWrite, {}, scheduler.Current().Handle());
@@ -13040,7 +13045,7 @@ public:
           (void)resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()), stencil.address, stencil.size, true);
           resources.GetBufferCache().FillBuffer(
               stencil.address, stencil.size, stencil_word, false);
-          const auto partial_stencil_id = texture_cache.FindImage(partial_stencil_desc);
+          const auto partial_stencil_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), partial_stencil_desc);
           Require(name, "partial stencil retains depth owner",
                   partial_stencil_id == layered_stencil_id &&
                       texture_cache.GetImage(partial_stencil_id).info.resources.layers == 6 &&
@@ -13054,7 +13059,7 @@ public:
                   texture_cache.ClearImageFromBuffer(scheduler.Current(),
                       stencil.address, stencil.size, stencil_word),
                   "the existing partial stencil association could not be cleared");
-          const auto rebound = texture_cache.FindImage(partial_stencil_desc);
+          const auto rebound = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), partial_stencil_desc);
           Require(name, "rebind cleared stencil association",
                   rebound == layered_stencil_id &&
                       texture_cache.FindDepthTarget(rebound, partial_stencil_desc) != nullptr,
@@ -13153,7 +13158,7 @@ public:
           base + 0x2000, sizeof(multisample_source), vk::Format::eR16G16Unorm,
           Prospero::BufferFormat::k16_16UNorm, Prospero::ImageType::kColor2D,
           {1, 1, 1}, 1, 4, 1);
-      const auto color_image = texture_cache.FindImage(color_desc);
+      const auto color_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), color_desc);
       (void)texture_cache.FindTexture(color_image, color_desc);
       texture_cache.MarkGpuWritten(color_image);
       const std::array<uint16_t, 2> refreshed_multisample_source{0x2000u,
@@ -13186,12 +13191,12 @@ public:
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
       ms_depth_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto ms_depth_image = texture_cache.FindImage(ms_depth_desc);
+      const auto ms_depth_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), ms_depth_desc);
       constexpr uint64_t ms_htile_address = base + 0x2600000;
       constexpr uint64_t ms_htile_size = 0x10000;
       ms_depth_desc.info.metadata.range = {ms_htile_address, ms_htile_size};
       ms_depth_desc.info.metadata.kind = ImageMetadataKind::Htile;
-      const auto ms_depth_with_htile = texture_cache.FindImage(ms_depth_desc);
+      const auto ms_depth_with_htile = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), ms_depth_desc);
       const auto ms_depth_view =
           texture_cache.FindDepthTarget(ms_depth_with_htile, ms_depth_desc);
       auto sampled_ms_depth = ms_depth_desc;
@@ -13199,7 +13204,7 @@ public:
       sampled_ms_depth.info.metadata = {};
       sampled_ms_depth.view_info.usage = vk::ImageUsageFlagBits::eSampled;
       const auto sampled_ms_depth_image =
-          texture_cache.FindImage(sampled_ms_depth);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), sampled_ms_depth);
       const auto ms_stencil_alias = texture_cache.FindImageFromRange(
           base + ms_stencil_offset, ms_stencil_size, false);
       Require(
@@ -13246,7 +13251,7 @@ public:
                          vk::Format::eR16G16B16A16Unorm,
                          Prospero::BufferFormat::k16_16_16_16UNorm,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 8, 1);
-      const auto color_image_4x = texture_cache.FindImage(color_desc_4x);
+      const auto color_image_4x = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), color_desc_4x);
       auto ms_depth_desc_4x = color_desc_4x;
       ms_depth_desc_4x.type = BindingType::DepthTarget;
       ms_depth_desc_4x.info.pixel_format = vk::Format::eD16Unorm;
@@ -13258,7 +13263,7 @@ public:
       ms_depth_desc_4x.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       ms_depth_desc_4x.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto ms_depth_image_4x = texture_cache.FindImage(ms_depth_desc_4x);
+      const auto ms_depth_image_4x = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), ms_depth_desc_4x);
       Require(name, "four-sample depth overlap",
               ms_depth_image_4x && ms_depth_image_4x != color_image_4x &&
                   texture_cache.GetImage(ms_depth_image_4x).backing.samples ==
@@ -13296,7 +13301,7 @@ public:
       exact_ms_depth_alias.view_info.aspect = vk::ImageAspectFlagBits::eColor;
       exact_ms_depth_alias.view_info.usage = vk::ImageUsageFlagBits::eSampled;
       const auto exact_ms_depth_image =
-          texture_cache.FindImage(exact_ms_depth_alias, true);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), exact_ms_depth_alias, true);
       Require(
           name, "exact multisample depth/stencil coexistence",
           exact_ms_depth_image && exact_ms_depth_image != ms_depth_image &&
@@ -13316,14 +13321,14 @@ public:
       stencil_storage_desc.type = BindingType::Storage;
       stencil_storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
       const auto stencil_storage_image =
-          texture_cache.FindImage(stencil_storage_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), stencil_storage_desc);
       (void)texture_cache.FindTexture(stencil_storage_image,
                                       stencil_storage_desc);
       auto switched_ms_depth = ms_depth_desc;
       switched_ms_depth.info.stencil = {base + second_stencil_offset,
                                         ms_stencil_size};
       const auto switched_ms_depth_id =
-          texture_cache.FindImage(switched_ms_depth);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), switched_ms_depth);
       TextureCacheTestAccess::AssociateStencil(
           texture_cache, switched_ms_depth_id, switched_ms_depth.info.stencil);
       const auto second_stencil_association = texture_cache.FindImageFromRange(
@@ -13371,7 +13376,7 @@ public:
       depth_only_source.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
       const auto depth_only_source_image =
-          texture_cache.FindImage(depth_only_source);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth_only_source);
 
       auto combined_destination = depth_only_source;
       combined_destination.info.stencil = {base + added_stencil_offset,
@@ -13381,7 +13386,7 @@ public:
       combined_destination.view_info.aspect =
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
       const auto combined_destination_image =
-          texture_cache.FindImage(combined_destination);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), combined_destination);
       TextureCacheTestAccess::AssociateStencil(
           texture_cache, combined_destination_image,
           combined_destination.info.stencil);
@@ -13405,7 +13410,7 @@ public:
           MakeLinearDesc(base + 0x5000, sizeof(mirror_value),
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
-      const auto mirror_image = texture_cache.FindImage(mirror_desc);
+      const auto mirror_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), mirror_desc);
       (void)texture_cache.FindTexture(mirror_image, mirror_desc);
       texture_cache.MarkGpuWritten(mirror_image);
       constexpr uint32_t mirror_cpu_value = 0x0f1e2d3cu;
@@ -13432,7 +13437,7 @@ public:
                       vk::PipelineStageFlagBits::eTransfer,
                       vk::AccessFlagBits::eTransferWrite);
       auto mirror_refresh_desc = mirror_desc;
-      const auto mirror_refresh = texture_cache.FindImage(mirror_refresh_desc);
+      const auto mirror_refresh = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), mirror_refresh_desc);
       (void)texture_cache.FindTexture(mirror_refresh, mirror_refresh_desc);
       Require(name, "buffer-to-image ownership",
               mirror_refresh == mirror_image &&
@@ -13451,7 +13456,7 @@ public:
           base + buffer_alias_offset, 4 * sizeof(uint32_t), vk::Format::eR32Uint,
           Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
           {4, 1, 1}, 1, 4, 1);
-      const auto buffer_alias_image = texture_cache.FindImage(buffer_alias_desc);
+      const auto buffer_alias_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), buffer_alias_desc);
       for (const uint32_t write_offset : {0u, 12u}) {
         vk::ClearValue painted{};
         painted.color.uint32 = std::array{buffer_alias_image_value, 0u, 0u, 0u};
@@ -13487,7 +13492,7 @@ public:
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
       const auto exact_buffer_image =
-          texture_cache.FindImage(exact_buffer_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), exact_buffer_desc);
       (void)texture_cache.FindTexture(exact_buffer_image, exact_buffer_desc);
       texture_cache.MarkGpuWritten(exact_buffer_image);
       auto exact_buffer_binding = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
@@ -13504,7 +13509,7 @@ public:
       exact_float_desc.info.guest_format = Prospero::BufferFormat::k32Float;
       exact_float_desc.view_info.format = vk::Format::eR32Sfloat;
       const auto exact_float_image =
-          texture_cache.FindImage(exact_float_desc, true);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), exact_float_desc, true);
       (void)texture_cache.FindTexture(exact_float_image, exact_float_desc);
       // Both interpretations stay registered and neither takes Buffer ownership. With kept
       // aliases the new FLOAT alias copies the GPU owner's contents (SyncAliasFromOwner) and
@@ -13549,7 +13554,7 @@ public:
           base + 0x6000, sizeof(clear_source), vk::Format::eR8G8B8A8Unorm,
           Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
           {1, 1, 1}, 1, 4, 1);
-      const auto clear_image = texture_cache.FindImage(clear_desc);
+      const auto clear_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), clear_desc);
       auto buffer_write = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + 0x6000, sizeof(clear_source), true, true);
       texture_cache.InvalidateMemoryFromGPU(base + 0x6000,
@@ -13567,7 +13572,7 @@ public:
       texture_cache.MarkGpuWritten(clear_image);
       auto clear_read_desc = clear_desc;
       Require(name, "post-clear image reuse",
-              texture_cache.FindImage(clear_read_desc) == clear_image,
+              texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), clear_read_desc) == clear_image,
               "cleared image could not be read or written after ownership "
               "transfer");
 
@@ -13581,7 +13586,7 @@ public:
       stencil_clear_desc.info.mip_layout[1] = {0x800, 0x800, 6, 5};
       stencil_clear_desc.view_info.aspect =
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
-      const auto stencil_clear_id = texture_cache.FindImage(stencil_clear_desc);
+      const auto stencil_clear_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), stencil_clear_desc);
       auto &stencil_clear_image = texture_cache.GetImage(stencil_clear_id);
       stencil_clear_image.Transit(vk::ImageLayout::eTransferDstOptimal,
           vk::AccessFlagBits2::eTransferWrite, {}, command.Handle());
@@ -13664,7 +13669,7 @@ public:
           base + partial_image_offset, sizeof(partial_image_value),
           vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
           Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
-      const auto partial_image = texture_cache.FindImage(partial_desc);
+      const auto partial_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), partial_desc);
       Require(name, "partial-page image upload",
               !texture_cache.GetImage(partial_image).IsGpuModified(),
               "image upload incorrectly consumed buffer dirty ownership");
@@ -13752,8 +13757,8 @@ public:
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
       auto fault_b_desc = fault_a_desc;
       fault_b_desc.info.data.address = base + 0x8010;
-      const auto fault_a_image = texture_cache.FindImage(fault_a_desc);
-      const auto fault_b_image = texture_cache.FindImage(fault_b_desc);
+      const auto fault_a_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), fault_a_desc);
+      const auto fault_b_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), fault_b_desc);
       (void)texture_cache.FindTexture(fault_a_image, fault_a_desc);
       (void)texture_cache.FindTexture(fault_b_image, fault_b_desc);
       texture_cache.MarkGpuWritten(fault_a_image);
@@ -13787,8 +13792,8 @@ public:
                   !texture_cache.GetImage(fault_a_image).IsDefinitelyCpuDirty() &&
                   !texture_cache.GetImage(fault_b_image).IsDefinitelyCpuDirty(),
               "a byte-disjoint CPU write discarded authoritative images");
-      const auto retracked_a = texture_cache.FindImage(fault_a_desc);
-      const auto retracked_b = texture_cache.FindImage(fault_b_desc);
+      const auto retracked_a = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), fault_a_desc);
+      const auto retracked_b = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), fault_b_desc);
       (void)texture_cache.FindTexture(retracked_a, fault_a_desc);
       (void)texture_cache.FindTexture(retracked_b, fault_b_desc);
       auto fault_a_mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
@@ -13812,7 +13817,7 @@ public:
               "the surviving image was not protected after its alias retired");
       constexpr uint32_t fault_b_cpu = 0xa5a6a7a8u;
       std::memcpy(memory + 0x8010, &fault_b_cpu, sizeof(fault_b_cpu));
-      const auto refreshed_b = texture_cache.FindImage(fault_b_desc);
+      const auto refreshed_b = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), fault_b_desc);
       (void)texture_cache.FindTexture(refreshed_b, fault_b_desc);
       Require(
           name, "same-page survivor refresh",
@@ -13831,7 +13836,7 @@ public:
           base + publish_image_offset, sizeof(publish_image_value),
           vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
           Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
-      const auto publish_image = texture_cache.FindImage(publish_image_desc);
+      const auto publish_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), publish_image_desc);
       (void)texture_cache.FindTexture(publish_image, publish_image_desc);
       texture_cache.MarkGpuWritten(publish_image);
       resources.GetBufferCache().FillBuffer(base + publish_buffer_offset,
@@ -13843,7 +13848,7 @@ public:
           Prospero::BufferFormat::k32Float;
       publish_replacement_desc.view_info.format = vk::Format::eR32Sfloat;
       const auto publish_replacement =
-          texture_cache.FindImage(publish_replacement_desc, true);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), publish_replacement_desc, true);
       Require(name, "exact-disjoint image replacement",
               publish_replacement && publish_replacement != publish_image,
               "exact-format lookup did not replace the image");
@@ -13874,7 +13879,7 @@ public:
         standalone_ms.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
         standalone_ms.view_info.usage =
             vk::ImageUsageFlagBits::eDepthStencilAttachment;
-        const auto image = texture_cache.FindImage(standalone_ms);
+        const auto image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), standalone_ms);
         (void)texture_cache.FindDepthTarget(image, standalone_ms);
         texture_cache.MarkGpuWritten(image);
         uint16_t standalone_cpu_read = 1;
@@ -13906,7 +13911,7 @@ public:
       dcc_array.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
       WriteMetadata(context, alias_dcc_address, 0x2000, UINT32_MAX);
       WriteMetadata(context, alias_dcc_address + 0x2000, 0x1000, 0x5a5a5a5au);
-      const auto dcc_array_id = texture_cache.FindImage(dcc_array);
+      const auto dcc_array_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), dcc_array);
       vk::ClearValue array_paint{};
       array_paint.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
       TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), dcc_array_id,
@@ -13920,7 +13925,7 @@ public:
       dcc_alias.view_info.layer_count = 1;
       WriteMetadata(context, dcc_alias.info.metadata.range.address, 0x1000, 0x40404040u);
       Require(name, "DCC alias host layer",
-              texture_cache.FindImage(dcc_alias) == dcc_array_id &&
+              texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), dcc_alias) == dcc_array_id &&
                   dcc_alias.view_info.base_layer == 1 &&
                   ReadCachedTexel(name, context, dcc_array_id) ==
                       std::vector<u32>{0x00003c00u, 0x3c003c00u} &&
@@ -13991,9 +13996,9 @@ public:
       auto metadata_depth_b = MakeMetadataDepth(metadata_data_b, metadata_b);
       metadata_depth_a.info.htile_initial_clear = false;
       const auto metadata_depth_a_id =
-          texture_cache.FindImage(metadata_depth_a);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), metadata_depth_a);
       const auto metadata_depth_b_id =
-          texture_cache.FindImage(metadata_depth_b);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), metadata_depth_b);
       WriteMetadata(context, base + metadata_a, 0x80, 0);
       Require(
           name, "unbound metadata separation",
@@ -14019,7 +14024,7 @@ public:
       metadata_alias.type = BindingType::RenderTarget;
       metadata_alias.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
       const auto metadata_alias_id =
-          texture_cache.FindImage(metadata_alias, true);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), metadata_alias, true);
       const auto metadata_alias_view =
           texture_cache.FindRenderTarget(metadata_alias_id, metadata_alias);
       Require(
@@ -14095,7 +14100,7 @@ public:
       reused_color.info.metadata.kind = ImageMetadataKind::Dcc;
       reused_color.info.metadata.range = {base + 0x28000, 0x1000};
       reused_color.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
-      const auto reused_color_id = texture_cache.FindImage(reused_color);
+      const auto reused_color_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), reused_color);
       (void)texture_cache.FindRenderTarget(reused_color_id, reused_color);
       // Repeated CPU stores must remain visible through ordinary buffer ownership.
       for (uint32_t repeat = 0; repeat < 2; repeat++) {
@@ -14106,7 +14111,7 @@ public:
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
         std::memset(memory + 0x28000, 0, 0x1000);
         Require(name, "CPU metadata rediscovery",
-                texture_cache.FindImage(reused_color) == reused_color_id,
+                texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), reused_color) == reused_color_id,
                 "metadata writes replaced the live expanded image");
         (void)texture_cache.FindRenderTarget(reused_color_id, reused_color);
         Require(name, "repeated CPU metadata clear",
@@ -14114,7 +14119,7 @@ public:
                 "a same-value CPU metadata write lost its clear after rendering");
       }
       WriteMetadata(context, base + 0x28000, 0x1000, 0);
-      const auto reused_depth_id = texture_cache.FindImage(reused_depth);
+      const auto reused_depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), reused_depth);
       (void)texture_cache.FindDepthTarget(reused_depth_id, reused_depth);
       Require(
           name, "DCC allocation reused as HTile",
@@ -14145,7 +14150,7 @@ public:
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {2048, 1, 1}, 1, 4, 1);
       const auto partial_unmap_image_id =
-          texture_cache.FindImage(partial_unmap_image);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), partial_unmap_image);
       const auto image_address = partial_unmap_image.info.data.address;
       Require(name, "registered image boundaries",
               texture_cache.IsRegionRegistered(image_address, 1) &&
@@ -14166,7 +14171,7 @@ public:
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
       const auto unformatted_alias_image =
-          texture_cache.FindImage(unformatted_alias);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), unformatted_alias);
       (void)texture_cache.FindTexture(unformatted_alias_image,
                                       unformatted_alias);
       texture_cache.MarkGpuWritten(unformatted_alias_image);
@@ -14223,7 +14228,7 @@ public:
       layered_color.info.mip_layout[0] = {0, 32, 2, 2};
       layered_color.info.mip_layout[1] = {32, 8, 1, 1};
       layered_color.view_info.level_count = 2;
-      const auto layered_color_image = texture_cache.FindImage(layered_color);
+      const auto layered_color_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), layered_color);
       (void)texture_cache.FindTexture(layered_color_image, layered_color);
       texture_cache.MarkGpuWritten(layered_color_image);
       auto layered_depth = layered_color;
@@ -14238,7 +14243,7 @@ public:
       layered_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       layered_depth.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto layered_depth_image = texture_cache.FindImage(layered_depth);
+      const auto layered_depth_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), layered_depth);
       const auto &layered_native = texture_cache.GetImage(layered_depth_image);
       Require(name, "layered mipped depth alias",
               layered_depth_image != layered_color_image &&
@@ -14271,7 +14276,7 @@ public:
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
       const auto replacement_source_image =
-          texture_cache.FindImage(replacement_source);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), replacement_source);
       (void)texture_cache.FindTexture(replacement_source_image,
                                       replacement_source);
       texture_cache.MarkGpuWritten(replacement_source_image);
@@ -14279,7 +14284,7 @@ public:
           MakeLinearDesc(base + replacement_offset, replacement_size,
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 2, 4, 1);
-      const auto replacement = texture_cache.FindImage(replacement_desc);
+      const auto replacement = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), replacement_desc);
       const bool replacement_changed = replacement != replacement_source_image;
       const bool replacement_gpu_before =
           texture_cache.GetImage(replacement).IsGpuModified();
@@ -14317,7 +14322,7 @@ public:
           VideoOutCompression::Dcc256_256_0;
       compressed_desc.view_info.usage =
           vk::ImageUsageFlagBits::eColorAttachment;
-      const auto compressed_image = texture_cache.FindImage(compressed_desc);
+      const auto compressed_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), compressed_desc);
       (void)texture_cache.FindRenderTarget(compressed_image, compressed_desc);
       uint32_t compressed_cpu_read = 0;
       std::memcpy(&compressed_cpu_read, memory + 0xc000,
@@ -14335,7 +14340,7 @@ public:
       compressed_video_desc.type = BindingType::VideoOut;
       compressed_video_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
       const auto compressed_video =
-          texture_cache.FindImage(compressed_video_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), compressed_video_desc);
       const auto &compressed_video_image =
           texture_cache.GetImage(compressed_video);
       Require(
@@ -14371,7 +14376,7 @@ public:
           Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
           {mixed_source_width, 1, 1}, 1, 4, 1);
       const auto mixed_source_image =
-          texture_cache.FindImage(mixed_source_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), mixed_source_desc);
       (void)texture_cache.FindTexture(mixed_source_image, mixed_source_desc);
       Require(name, "mixed-page image upload",
               !texture_cache.GetImage(mixed_source_image).IsGpuModified(),
@@ -14459,7 +14464,7 @@ public:
           Prospero::ImageType::kColor2D, {bridged_source_width, 1, 1}, 1,
           bridged_texel_size, 1);
       const auto bridged_source_image =
-          texture_cache.FindImage(bridged_source_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), bridged_source_desc);
       (void)texture_cache.FindTexture(bridged_source_image,
                                       bridged_source_desc);
       auto bridged_source_readback = CreateHostBuffer(
@@ -14495,7 +14500,7 @@ public:
           MakeLinearDesc(base + byte_mirror_offset, 1, vk::Format::eR8Unorm,
                          Prospero::BufferFormat::k8UNorm,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 1, 1);
-      const auto byte_mirror_image = texture_cache.FindImage(byte_mirror_desc);
+      const auto byte_mirror_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), byte_mirror_desc);
       (void)texture_cache.FindTexture(byte_mirror_image, byte_mirror_desc);
       texture_cache.MarkGpuWritten(byte_mirror_image);
       auto byte_mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
@@ -14517,7 +14522,7 @@ public:
       bgra16_desc.type = BindingType::RenderTarget;
       bgra16_desc.info.bgra16 = true;
       bgra16_desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
-      const auto bgra16_image = texture_cache.FindImage(bgra16_desc);
+      const auto bgra16_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), bgra16_desc);
       (void)texture_cache.FindRenderTarget(bgra16_image, bgra16_desc);
       auto bgra16_readback =
           CreateHostBuffer(name, sizeof(bgra16_guest),
@@ -14802,7 +14807,7 @@ public:
           {static_cast<uint32_t>(ms_stencil_size / sizeof(uint32_t)), 1, 1}, 1,
           4, 1);
       const auto unrelated_stencil_image =
-          texture_cache.FindImage(unrelated_stencil_alias);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), unrelated_stencil_alias);
       Require(name, "stencil association filtering",
               unrelated_stencil_image &&
                   unrelated_stencil_image != ms_depth_image &&
@@ -14818,7 +14823,7 @@ public:
                       ms_depth_backing,
               "stencil unmap removed the depth backing or retained its proxy");
       const auto reassociated_depth =
-          texture_cache.FindImage(switched_ms_depth);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), switched_ms_depth);
       TextureCacheTestAccess::AssociateStencil(
           texture_cache, reassociated_depth, switched_ms_depth.info.stencil);
       const auto reassociated_proxy = texture_cache.FindImageFromRange(
@@ -14842,7 +14847,7 @@ public:
           Prospero::BufferFormat::k8UNorm, Prospero::ImageType::kColor2D,
           {480, 408, 1}, 1, 1, 1);
       const auto reused_stencil_color_id =
-          texture_cache.FindImage(reused_stencil_color);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), reused_stencil_color);
       auto reused_stencil_depth = MakeLinearDesc(
           base + 0x2240000, 0x10000, vk::Format::eD32SfloatS8Uint,
           Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
@@ -14855,7 +14860,7 @@ public:
       reused_stencil_depth.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
       const auto reused_stencil_depth_id =
-          texture_cache.FindImage(reused_stencil_depth);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), reused_stencil_depth);
       TextureCacheTestAccess::AssociateStencil(
           texture_cache, reused_stencil_depth_id,
           reused_stencil_depth.info.stencil);
@@ -14892,7 +14897,7 @@ public:
               "stencil address reuse changed the native R8 clear contents");
       auto successor_depth = reused_stencil_depth;
       successor_depth.info.data.address += successor_depth.info.data.size;
-      const auto successor_depth_id = texture_cache.FindImage(successor_depth);
+      const auto successor_depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), successor_depth);
       TextureCacheTestAccess::AssociateStencil(
           texture_cache, successor_depth_id, successor_depth.info.stencil);
       texture_cache.UnmapMemory(reused_stencil_depth.info.data.address,
@@ -14933,7 +14938,7 @@ public:
           MakeLinearDesc(base + exact_image_offset, sizeof(uint32_t),
                          vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
-      const auto exact_image = texture_cache.FindImage(exact_image_desc);
+      const auto exact_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), exact_image_desc);
       (void)texture_cache.FindTexture(exact_image, exact_image_desc);
       texture_cache.MarkGpuWritten(exact_image);
       Require(name, "same-page exact alias ownership",
@@ -14994,9 +14999,9 @@ public:
               outer_address, 0x1000, vk::Format::eR32Uint,
               Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
               {32, 32, 1}, 1, 4, 1);
-          const auto inner = texture_cache.FindImage(inner_desc);
+          const auto inner = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), inner_desc);
           (void)texture_cache.FindTexture(inner, inner_desc);
-          const auto outer = texture_cache.FindImage(outer_desc);
+          const auto outer = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), outer_desc);
           (void)texture_cache.FindTexture(outer, outer_desc);
           texture_cache.MarkGpuWritten(outer);
           Require(name, "exact-range fixture",
@@ -15060,8 +15065,8 @@ public:
               "failed to create the clean cached Buffer alias");
       resources.GetBufferCache().ReadMemory(gc_image_desc_a.info.data.address,
                                             gc_image_desc_a.info.data.size);
-      const std::array gc_images{texture_cache.FindImage(gc_image_desc_a),
-                                 texture_cache.FindImage(gc_image_desc_b)};
+      const std::array gc_images{texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), gc_image_desc_a),
+                                 texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), gc_image_desc_b)};
       Require(
           name, "non-GPU image range validity",
           !texture_cache.FindImageFromRange(gc_image_desc_a.info.data.address,
@@ -15176,7 +15181,7 @@ public:
       submit_readback_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
       TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
       const auto submit_readback_image =
-          texture_cache.FindImage(submit_readback_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), submit_readback_desc);
       Require(name, "linear submit image clear",
               texture_cache.ClearImageFromBuffer(
                   command, submit_readback_desc.info.data.address,
@@ -15249,7 +15254,7 @@ public:
       linear_depth_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
       const auto linear_depth_image =
-          texture_cache.FindImage(linear_depth_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), linear_depth_desc);
       Require(name, "linear depth native clear",
               texture_cache.ClearImageFromBuffer(
                   command, linear_depth_desc.info.data.address,
@@ -15345,7 +15350,7 @@ public:
       tiled_depth_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       tiled_depth_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto tiled_depth_image = texture_cache.FindImage(tiled_depth_desc);
+      const auto tiled_depth_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), tiled_depth_desc);
       Require(name, "tiled depth native clear",
               texture_cache.ClearImageFromBuffer(
                   command, tiled_depth_desc.info.data.address,
@@ -15479,7 +15484,7 @@ public:
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
       tiled_d16_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto tiled_d16_image = texture_cache.FindImage(tiled_d16_desc);
+      const auto tiled_d16_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), tiled_d16_desc);
       Require(name, "tiled D16 native clear",
               texture_cache.ClearImageFromBuffer(
                   command, tiled_d16_desc.info.data.address,
@@ -15590,7 +15595,7 @@ public:
           vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
       d16_depth_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto d16_depth_image = texture_cache.FindImage(d16_depth_desc);
+      const auto d16_depth_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), d16_depth_desc);
       (void)texture_cache.FindDepthTarget(d16_depth_image, d16_depth_desc);
       texture_cache.MarkGpuWritten(d16_depth_image);
       auto d16_storage_desc = d16_depth_desc;
@@ -15601,7 +15606,7 @@ public:
       d16_storage_desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
       d16_storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
       const auto d16_storage_image =
-          texture_cache.FindImage(d16_storage_desc, true);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), d16_storage_desc, true);
       auto d16_storage_readback = CreateHostBuffer(
           name, sizeof(d16_fallback_values),
           vk::BufferUsageFlagBits::eTransferDst, std::vector<u32>(2, 0));
@@ -15695,7 +15700,7 @@ public:
         depth.view_info.aspect =
             vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
         depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-        gc_depth_images[index] = texture_cache.FindImage(depth);
+        gc_depth_images[index] = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth);
         TextureCacheTestAccess::AssociateStencil(
             texture_cache, gc_depth_images[index], depth.info.stencil);
         gc_stencil_images[index] = texture_cache.FindImageFromRange(
@@ -15744,7 +15749,7 @@ public:
         depth.view_info.aspect =
             vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
         depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-        gc_filter_depth[index] = texture_cache.FindImage(depth);
+        gc_filter_depth[index] = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth);
         TextureCacheTestAccess::AssociateStencil(texture_cache, gc_filter_depth[index],
                                                  depth.info.stencil);
         gc_filter_stencil[index] = texture_cache.FindImageFromRange(
@@ -15778,7 +15783,7 @@ public:
           Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
           {large_width, large_height, 1}, 1, 4, 1);
       const auto RunLargeReadback = [&](uint32_t clear_value) {
-        const auto image = texture_cache.FindImage(large_desc);
+        const auto image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), large_desc);
         Require(name, "near-capacity image clear",
                 texture_cache.ClearImageFromBuffer(
                     command, large_desc.info.data.address,
@@ -15831,7 +15836,7 @@ public:
         // (KYTY_IMAGE_WRITEBACK_GUARD=0: the write-back overwrites it, as before.)
         const char *guard_env = std::getenv("KYTY_IMAGE_WRITEBACK_GUARD");
         const bool guard_enabled = guard_env == nullptr || std::strcmp(guard_env, "0") != 0;
-        const auto image = texture_cache.FindImage(large_desc);
+        const auto image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), large_desc);
         Require(name, "write-back guard clear",
                 texture_cache.ClearImageFromBuffer(command, large_desc.info.data.address,
                                                    large_desc.info.data.size, gpu_value),
@@ -15876,17 +15881,17 @@ public:
       render_target_alias.info.tile_mode = Prospero::TileMode::kRenderTarget;
       render_target_alias.view_info.usage = vk::ImageUsageFlagBits::eStorage;
       const auto render_target_alias_image =
-          texture_cache.FindImage(render_target_alias);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), render_target_alias);
 
       auto standard_4kb_alias = render_target_alias;
       standard_4kb_alias.type = BindingType::Texture;
       standard_4kb_alias.info.tile_mode = Prospero::TileMode::kStandard4KB;
       standard_4kb_alias.view_info.usage = vk::ImageUsageFlagBits::eSampled;
       const auto standard_4kb_alias_image =
-          texture_cache.FindImage(standard_4kb_alias);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), standard_4kb_alias);
       auto repeated_standard_4kb_alias = standard_4kb_alias;
       const auto repeated_standard_4kb_alias_image =
-          texture_cache.FindImage(repeated_standard_4kb_alias);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), repeated_standard_4kb_alias);
       Require(
           name, "equal-size tile-mode alias",
           render_target_alias_image && standard_4kb_alias_image &&
@@ -15935,7 +15940,7 @@ public:
           final_word_address, sizeof(uint32_t), vk::Format::eR32Uint,
           Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
           {1, 1, 1}, 1, 4, 1);
-      const auto final_word_image = texture_cache.FindImage(final_word_desc);
+      const auto final_word_image = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), final_word_desc);
       (void)texture_cache.FindTexture(final_word_image, final_word_desc);
       Require(name, "fault boundary image tracking",
               texture_cache.GetImage(final_word_image).IsTracked() &&
@@ -16043,7 +16048,7 @@ public:
       desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
 
       auto &cache = resources.GetTextureCache();
-      const auto id = cache.FindImage(desc);
+      const auto id = cache.FindImage(TextureCacheTestAccess::Target(cache), desc);
       (void)cache.FindRenderTarget(id, desc);
       Require(name, "tiled BGRA16 upload",
               ReadCachedTexel(name, context, id) ==
@@ -16557,7 +16562,7 @@ public:
       other.view_info.type = vk::ImageViewType::e2D;
       other.view_info.aspect = vk::ImageAspectFlagBits::eColor;
       other.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-      const auto other_id = texture_cache.FindImage(other);
+      const auto other_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), other);
       Require(name, "second image", other_id && other_id != first.image_id,
               "the disjoint image was not created");
 
@@ -16746,7 +16751,7 @@ public:
       storage_desc.info.guest_format = Prospero::BufferFormat::k10_10_10_2UNorm;
       storage_desc.view_info.type = vk::ImageViewType::e3D;
       storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
-      const auto storage_id = texture_cache.FindImage(storage_desc);
+      const auto storage_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), storage_desc);
       const auto storage_view =
           texture_cache.FindTexture(storage_id, storage_desc);
       const auto &shared_image = texture_cache.GetImage(storage_id);
@@ -16795,7 +16800,7 @@ public:
           texture_cache, scheduler.Current(), color.image_id,
           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
       WriteMetadata(context, dcc_address, metadata_size, 0xffffffffu);
-      color.image_id = texture_cache.FindImage(color.desc);
+      color.image_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), color.desc);
       (void)texture_cache.FindRenderTarget(color.image_id, color.desc);
       resources.GetBufferCache().ReadMemory(dcc_address, metadata_size);
       Require(name, "expanded volume metadata preserves rendering",
@@ -16807,7 +16812,7 @@ public:
                               [](uint8_t byte) { return byte == 0xff; }),
               "uncompressed native keys reapplied an old volume clear");
       WriteMetadata(context, dcc_address, metadata_size, 0);
-      color.image_id = texture_cache.FindImage(color.desc);
+      color.image_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), color.desc);
       (void)texture_cache.FindRenderTarget(color.image_id, color.desc);
       resources.GetBufferCache().ReadMemory(dcc_address, metadata_size);
       Require(name, "native volume re-clear",
@@ -16858,7 +16863,7 @@ public:
       auto expanded = storage_desc;
       expanded.info.extent.depth = 56;
       expanded.info.data.size = allocation_size;
-      const auto expanded_id = texture_cache.FindImage(expanded);
+      const auto expanded_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), expanded);
       Require(name, "3D storage depth expansion",
               expanded_id != color.image_id &&
                   !TextureCacheTestAccess::Contains(texture_cache, color.image_id) &&
@@ -16951,7 +16956,7 @@ public:
       desc.type = TextureCache::BindingType::DepthTarget;
       desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto id = texture_cache.FindImage(desc);
+      const auto id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), desc);
       (void)texture_cache.FindDepthTarget(id, desc);
       vk::ClearValue clear{};
       clear.depthStencil = vk::ClearDepthStencilValue{gpu_depth, 0};
@@ -17003,7 +17008,7 @@ public:
                     texel(0, 7) == std::vector<u32>{bits(gpu_depth)},
                 "a write after the refresh was not observed");
       } else {
-        const auto again = texture_cache.FindImage(desc);
+        const auto again = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), desc);
         (void)texture_cache.FindDepthTarget(again, desc);
         Require(name, "switch off refreshes whole",
                 ReadCachedTexel(name, context, again, {7, 0, 0}, {1, 1, 1}, 0) ==
@@ -17281,7 +17286,7 @@ public:
           image_address, 8u * sizeof(u32), vk::Format::eR32Uint,
           Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
           {8, 1, 1}, 1, 4, 1);
-      const auto image = textures.FindImage(image_desc);
+      const auto image = textures.FindImage(TextureCacheTestAccess::Target(textures), image_desc);
       ShaderProgram previous_program;
       // Upstream (57cf08688) reads the GPU-written NUM_RECORDS on the CPU as a descriptor
       // dependency, which drains the writer. Our resource tracking leaves a V# with a dword the
@@ -21174,7 +21179,7 @@ public:
         sampled.cmask = {};
         sampled.info.metadata = {};
         sampled.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-        const auto sampled_id = texture_cache.FindImage(sampled);
+        const auto sampled_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), sampled);
         (void)texture_cache.FindTexture(sampled_id, sampled);
         Require(name, "CMASK eliminate before metadata-free sample",
                 ReadCachedTexel(name, context, sampled_id) == cleared_texel &&
@@ -21375,7 +21380,7 @@ public:
         alias.view_info.type = vk::ImageViewType::e2D;
         alias.view_info.aspect = vk::ImageAspectFlagBits::eColor;
         alias.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-        const auto alias_id = texture_cache.FindImage(alias);
+        const auto alias_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), alias);
         const auto t3 = totals();
         Require(name, "alias over the CMASK",
                 alias_id && lookup() == color.image_id &&
@@ -22593,7 +22598,7 @@ public:
 
         const auto bind = [&] {
           RenderExecutorTestAccess::ResetBindings(executor);
-          color.image_id = texture_cache.FindImage(color.desc);
+          color.image_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), color.desc);
           (void)texture_cache.FindRenderTarget(color.image_id, color.desc);
         };
         const auto paint = [&] {
@@ -22666,7 +22671,7 @@ public:
           sampled.type = BindingType::Texture;
           sampled.info.metadata = {};
           sampled.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-          const auto sampled_id = texture_cache.FindImage(sampled);
+          const auto sampled_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), sampled);
           const char *materialize = std::getenv("KYTY_CB_METADATA_MATERIALIZE");
           const bool enabled = materialize == nullptr || std::strcmp(materialize, "0") != 0;
           const auto expected =
@@ -22702,7 +22707,7 @@ public:
           metadata_alias.info.bytes_per_block = sizeof(uint32_t);
           metadata_alias.info.mip_layout[0] = {0, 0x4000, 4096, 1};
           metadata_alias.view_info.format = vk::Format::eR32Uint;
-          const auto metadata_alias_id = texture_cache.FindImage(metadata_alias);
+          const auto metadata_alias_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), metadata_alias);
           vk::ClearValue alias_paint{};
           alias_paint.color.uint32[0] = alias_value;
           TextureCacheTestAccess::ClearImage(
@@ -22770,7 +22775,7 @@ public:
         previous_depth.view_info.type = vk::ImageViewType::e2D;
         previous_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
         previous_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-        const auto previous_depth_id = texture_cache.FindImage(previous_depth);
+        const auto previous_depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), previous_depth);
         Require(name, "old HTile interpretation",
                 texture_cache.FindDepthTarget(previous_depth_id, previous_depth) != nullptr &&
                     texture_cache.IsMeta(dcc_address),
@@ -22880,7 +22885,7 @@ public:
                     std::vector<u32>{0x5a5a5a5au, 0x5a5a5a5au},
                 "an incomplete metadata fill cleared the whole scene");
         WriteMetadata(context, dcc_address, metadata_size, 0x40404040u);
-        binding.image_id = cache.FindImage(binding.desc);
+        binding.image_id = cache.FindImage(TextureCacheTestAccess::Target(cache), binding.desc);
         (void)cache.FindTexture(binding.image_id, binding.desc);
       }
       Require(name, "opaque black before first sample",
@@ -22896,7 +22901,7 @@ public:
                               [](uint8_t byte) { return byte == 0xff; }),
               "the sampled clear retained native clear keys after materialization");
       WriteMetadata(context, dcc_address, metadata_size, 0x80808080u);
-      binding.image_id = cache.FindImage(binding.desc);
+      binding.image_id = cache.FindImage(TextureCacheTestAccess::Target(cache), binding.desc);
       (void)cache.FindTexture(binding.image_id, binding.desc);
       Require(name, "later sampled clear",
               ReadCachedTexel(name, context, binding.image_id) ==
@@ -23171,7 +23176,7 @@ public:
       Require(name, "same-format transform compatibility",
               !alias_desc.info.IsCompatible(binding.desc.info),
               "equal Vulkan formats hid incompatible guest color transforms");
-      const auto alias = cache.FindImage(alias_desc);
+      const auto alias = cache.FindImage(TextureCacheTestAccess::Target(cache), alias_desc);
       (void)cache.FindTexture(alias, alias_desc);
       Require(name, "same-format transformed alias",
               alias != binding.image_id &&
@@ -24095,7 +24100,7 @@ public:
     depth_desc.view_info.level_count = 1;
     depth_desc.view_info.layer_count = 1;
     depth_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-    const auto depth_id = texture_cache.FindImage(depth_desc);
+    const auto depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth_desc);
     auto sampled_desc = depth_desc;
     sampled_desc.type = BindingType::Texture;
     sampled_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
@@ -24301,7 +24306,7 @@ public:
     depth_desc.view_info.level_count = 1;
     depth_desc.view_info.layer_count = 1;
     depth_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-    const auto depth_id = texture_cache.FindImage(depth_desc);
+    const auto depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth_desc);
     auto sampled_desc = depth_desc;
     sampled_desc.type = BindingType::Texture;
     sampled_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
@@ -25248,7 +25253,7 @@ public:
           depth_desc.type = BindingType::DepthTarget;
           depth_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
           depth_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-          const auto depth_id = texture_cache.FindImage(depth_desc);
+          const auto depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth_desc);
           auto &depth = texture_cache.GetImage(depth_id);
           depth.Transit(vk::ImageLayout::eTransferDstOptimal,
                         vk::AccessFlagBits2::eTransferWrite, {}, scheduler.Current().Handle());
@@ -25343,8 +25348,8 @@ public:
         volume_desc.info.mip_layout[0].size = 256;
         volume_desc.view_info.type = vk::ImageViewType::e3D;
         volume_desc.view_info.layer_count = 1;
-        const auto first_id = texture_cache.FindImage(volume_first ? volume_desc : array_desc);
-        const auto second_id = texture_cache.FindImage(volume_first ? array_desc : volume_desc);
+        const auto first_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), volume_first ? volume_desc : array_desc);
+        const auto second_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), volume_first ? array_desc : volume_desc);
         const auto array_id = volume_first ? second_id : first_id;
         const auto volume_id = volume_first ? first_id : second_id;
         Require(name, "smaller volume native image", volume_id != array_id &&
@@ -25353,8 +25358,8 @@ public:
         (void)texture_cache.FindTexture(array_id, array_desc);
         (void)texture_cache.FindTexture(volume_id, volume_desc);
         Require(name, "retained dimensional aliases",
-                texture_cache.FindImage(array_desc) == array_id &&
-                    texture_cache.FindImage(volume_desc) == volume_id &&
+                texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), array_desc) == array_id &&
+                    texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), volume_desc) == volume_id &&
                     texture_cache.GetImage(array_id).info.resources.layers == 6,
                 "dimensional alias lookup discarded the array owner or lost its faces");
         auto subarray_desc = array_desc;
@@ -25362,7 +25367,7 @@ public:
         subarray_desc.info.resources.layers = 5;
         subarray_desc.info.mip_layout[0].size = 1280;
         subarray_desc.view_info.layer_count = 5;
-        const auto subarray_id = texture_cache.FindImage(subarray_desc);
+        const auto subarray_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), subarray_desc);
         Require(name, "preserved dimensional overlap selection", subarray_id == array_id &&
                     texture_cache.GetImage(array_id).info.resources.layers == 6,
                 "a smaller volume alias displaced the selected array owner");
@@ -26201,7 +26206,7 @@ public:
       split_desc.view_info.level_count = 2;
       split_desc.view_info.layer_count = 1;
       split_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-      const auto split_id = texture_cache.FindImage(split_desc);
+      const auto split_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), split_desc);
 
       auto split_storage_desc = split_desc;
       split_storage_desc.type = BindingType::Storage;
@@ -26263,7 +26268,7 @@ public:
       disjoint_depth_desc.view_info.level_count = 1;
       disjoint_depth_desc.view_info.usage =
           vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto disjoint_depth_id = texture_cache.FindImage(disjoint_depth_desc);
+      const auto disjoint_depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), disjoint_depth_desc);
       auto disjoint_sampled_desc = disjoint_depth_desc;
       disjoint_sampled_desc.type = BindingType::Texture;
       disjoint_sampled_desc.view_info.base_level = 1;
@@ -27095,7 +27100,7 @@ public:
       video_subresource.view_info.format = video_subresource.info.pixel_format;
       video_subresource.view_info.usage = vk::ImageUsageFlagBits::eSampled;
       const auto video_subresource_id =
-          texture_cache.FindImage(video_subresource);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), video_subresource);
       const auto video_subresource_owner =
           TextureCacheTestAccess::Owner(texture_cache, video_subresource_id);
       auto video_parent =
@@ -27109,7 +27114,7 @@ public:
                                          1};
       video_parent.view_info.format = video_parent.info.pixel_format;
       video_parent.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-      const auto video_parent_id = texture_cache.FindImage(video_parent);
+      const auto video_parent_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), video_parent);
       const auto video_parent_owner =
           TextureCacheTestAccess::Owner(texture_cache, video_parent_id);
       Require(name, "video-out replacement remains cache-only",
@@ -27130,7 +27135,7 @@ public:
       constexpr uint64_t array_target_address = base + 0xd0000;
       auto array_target = make_target_desc(array_target_address,
                                            target_mip_size, {128, 128, 1});
-      const auto array_target_id = texture_cache.FindImage(array_target);
+      const auto array_target_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), array_target);
       const auto array_target_owner =
           TextureCacheTestAccess::Owner(texture_cache, array_target_id);
       RenderExecutorTestAccess::BindRenderTarget(executor, array_target_id);
@@ -27374,7 +27379,7 @@ public:
       msaa_target.info.samples = msaa_samples;
       msaa_target.info.tile_mode = Prospero::TileMode::kRenderTarget;
       msaa_target.info.mip_layout[0].size = msaa_target.info.data.size;
-      const auto msaa_target_id = texture_cache.FindImage(msaa_target);
+      const auto msaa_target_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), msaa_target);
       RenderExecutorTestAccess::BindRenderTarget(executor, msaa_target_id);
       const auto msaa_target_view =
           texture_cache.FindRenderTarget(msaa_target_id, msaa_target);
@@ -27485,7 +27490,7 @@ public:
       depth.view_info.type = vk::ImageViewType::e2D;
       depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
-      const auto depth_id = texture_cache.FindImage(depth);
+      const auto depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), depth);
       Require(name, "cache-only depth discovery",
               !texture_cache.FindImageFromRange(stencil_address,
                                                 stencil_layout.size, false) &&
@@ -27514,12 +27519,12 @@ public:
       target_base_subresource.info.pitch = 64;
       target_base_subresource.info.mip_layout[0] = {0, 1024, 64, 4};
       const auto target_base_subresource_id =
-          texture_cache.FindImage(target_base_subresource);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), target_base_subresource);
       auto target_subresource = make_target_desc(base, 512, {2, 2, 1});
       target_subresource.info.pitch = 64;
       target_subresource.info.mip_layout[0] = {0, 512, 64, 2};
       const auto target_subresource_id =
-          texture_cache.FindImage(target_subresource);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), target_subresource);
       const auto *target_subresource_owner =
           TextureCacheTestAccess::Owner(texture_cache, target_subresource_id);
       const auto &discovered_target =
@@ -27550,7 +27555,7 @@ public:
                   !TextureCacheTestAccess::PendingDownload(
                       texture_cache, target_subresource_id),
               "target prefetch performed final target acquisition");
-      const auto target_parent_id = texture_cache.FindImage(target_parent);
+      const auto target_parent_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), target_parent);
       Require(name, "active target overlap",
               target_parent_id &&
                   target_parent_id != target_base_subresource_id &&
@@ -27650,7 +27655,7 @@ public:
       auto ordered_color_desc =
           make_target_desc(ordered_color_address, target_mip_size, {1, 1, 1});
       const auto stale_ordered_color =
-          texture_cache.FindImage(ordered_color_desc);
+          texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), ordered_color_desc);
       RenderExecutorTestAccess::BindRenderTarget(executor, stale_ordered_color);
       resources.UnmapMemory(ordered_color_address, target_mip_size);
       resources.MapMemory(ordered_color_address, target_mip_size);
@@ -27658,7 +27663,7 @@ public:
       auto ordered_depth_desc = depth;
       ordered_depth_desc.info.stencil = {ordered_color_address,
                                          target_mip_size};
-      const auto ordered_depth_id = texture_cache.FindImage(ordered_depth_desc);
+      const auto ordered_depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), ordered_depth_desc);
       RenderExecutorTestAccess::BindRenderTarget(executor, ordered_depth_id);
       RenderColorInfo ordered_color{};
       ordered_color.desc = ordered_color_desc;
@@ -27871,7 +27876,7 @@ public:
         plane_depth.info.pitch = TileGetDepthPitch(3, sizeof(uint32_t));
         plane_depth.info.tile_mode = Prospero::TileMode::kDepth;
         plane_depth.info.mip_layout[0] = {0, plane_size, plane_depth.info.pitch, 2};
-        const auto plane_depth_id = texture_cache.FindImage(plane_depth);
+        const auto plane_depth_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), plane_depth);
         auto sampled_plane = plane_depth;
         sampled_plane.type = BindingType::Texture;
         sampled_plane.info.data = plane_depth.info.stencil;
@@ -27885,7 +27890,7 @@ public:
         sampled_plane.view_info.format = vk::Format::eR8Uint;
         sampled_plane.view_info.aspect = vk::ImageAspectFlagBits::eColor;
         sampled_plane.view_info.usage = vk::ImageUsageFlagBits::eSampled;
-        const auto sampled_plane_id = texture_cache.FindImage(sampled_plane);
+        const auto sampled_plane_id = texture_cache.FindImage(TextureCacheTestAccess::Target(texture_cache), sampled_plane);
         (void)texture_cache.FindTexture(sampled_plane_id, sampled_plane);
         (void)texture_cache.FindDepthTarget(plane_depth_id, plane_depth);
         Require(name, "sampled stencil association",
@@ -29193,7 +29198,7 @@ public:
       depth.desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
       depth.depth_test_enable = depth.depth_write_enable = true;
       depth.depth_compare_op = vk::CompareOp::eAlways;
-      depth.image_id = cache.FindImage(depth.desc);
+      depth.image_id = cache.FindImage(TextureCacheTestAccess::Target(cache), depth.desc);
     }
 
     GraphicsCase test;
@@ -29277,7 +29282,7 @@ public:
     color.desc.info.bytes_per_block = 16;
     color.desc.view_info.format = color.desc.info.pixel_format;
     color.desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
-    color.image_id = cache.FindImage(color.desc);
+    color.image_id = cache.FindImage(TextureCacheTestAccess::Target(cache), color.desc);
     std::array<float, 18> vertices{
         -0.75f, -0.75f, 1, 1, 1, 1, 0.75f, -0.75f, 0.5f, 1, 1, 1,
         0.0f, 0.75f, 0.25f, 1, 1, 1};

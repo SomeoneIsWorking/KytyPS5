@@ -4126,13 +4126,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	return association;
 }
 
-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup* record) {
+ImageId TextureCache::FindImage(RecordTarget target, ImageDesc& desc, bool exact_format,
+                                RepeatLookup* record) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 	if (record != nullptr) {
 		*record = {};
 	}
-	auto& command = m_scheduler.Current();
-	if (command.IsInvalid()) {
+	if (target.Command().IsInvalid()) {
 		EXIT("TextureCache: image lookup requires a valid command buffer\n");
 	}
 	ValidateImageDesc(desc);
@@ -4371,12 +4371,12 @@ bool TextureCache::RepeatGpuRangesLost(const RepeatLookup& record) {
 	return false;
 }
 
-bool TextureCache::TryRepeatLookup(const ImageDesc& desc, bool exact_format,
+bool TextureCache::TryRepeatLookup(RecordTarget target, const ImageDesc& desc, bool exact_format,
                                    const RepeatLookup& record, bool apply) {
 	if (!record.valid || record.exact_format != exact_format) {
 		return false;
 	}
-	if (m_scheduler.Current().IsInvalid()) {
+	if (target.Command().IsInvalid()) {
 		EXIT("TextureCache: image lookup requires a valid command buffer\n");
 	}
 	// The metadata decisions read these outside the texture-cache lock, as FindImage's do.

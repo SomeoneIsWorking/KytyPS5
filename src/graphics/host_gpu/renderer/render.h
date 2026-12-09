@@ -1354,8 +1354,8 @@ private:
 	// A target lookup of `desc` (equal to the description `record` was made for, if it is valid):
 	// the proven repeat of the recorded lookup (TextureCache::TryRepeatLookup), otherwise
 	// FindImage, recording into `record`. Null `record`: FindImage (colorRenderTarget.cpp).
-	[[nodiscard]] ImageId FindTargetImage(TextureCache::ImageDesc& desc, bool exact_format,
-	                                      TextureCache::RepeatLookup* record);
+	[[nodiscard]] ImageId FindTargetImage(RecordTarget target, TextureCache::ImageDesc& desc,
+	                                      bool exact_format, TextureCache::RepeatLookup* record);
 	GraphicsDynamicStateShadow m_dynamic_state {};
 	// Draw-prep (drawPrep.h): the preparation of the draw the engine is committing, taken by
 	// RefreshShaders in place of GetGraphicsPrograms when its certificate holds. Null otherwise.

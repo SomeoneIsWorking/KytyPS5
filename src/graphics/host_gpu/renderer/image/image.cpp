@@ -423,8 +423,23 @@ bool Image::TransitIsNoOp(vk::ImageLayout                             destinatio
 }
 
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                    std::optional<ImageSubresourceRange> range, RecordTarget target,
+                    bool deferrable) {
+	auto& command = target.Command();
+	RecordTransit(destination_layout, destination_access, range, &command, command.Identity(),
+	              deferrable);
+}
+
+void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
                     bool deferrable) {
+	RecordTransit(destination_layout, destination_access, range, nullptr, command_buffer,
+	              deferrable);
+}
+
+void Image::RecordTransit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                          std::optional<ImageSubresourceRange> range, CommandBuffer* target,
+                          vk::CommandBuffer command_buffer, bool deferrable) {
 	// KYTY_IMAGE_TRANSIT_SKIP: GetBarriers would record nothing and change nothing.
 	const auto& skip       = TransitSkip();
 	const bool  predicted  = skip.enabled && TransitIsNoOp(destination_layout, destination_access,
@@ -477,11 +492,17 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	g_recorded_transitions.fetch_add(1, std::memory_order_relaxed);
 	// Barrier batcher (render.h): merged with pending requests, recorded now or (deferrable) at
 	// the next flush point, ending an active rendering instance only when recorded.
-	if (m_scheduler.Active() && m_scheduler.Current().BatchImageBarriers(barriers, command_buffer,
-	                                                                     deferrable)) {
+	if (!m_scheduler.Active()) {
+		target = nullptr;
+	} else if (target == nullptr) {
+		target = &m_scheduler.Current();
+	}
+	if (target != nullptr && target->BatchImageBarriers(barriers, command_buffer, deferrable)) {
 		return;
 	}
-	m_scheduler.EndRendering();
+	if (target != nullptr && !target->IsInvalid()) {
+		target->EndRendering();
+	}
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 	dependency.pImageMemoryBarriers    = barriers.data();

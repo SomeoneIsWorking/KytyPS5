@@ -1156,7 +1156,8 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 	if (descriptor.IsNull() || unsupported_sampled_format) {
 		desc = NullTextureDesc(resource, storage ? TextureCache::BindingType::Storage
 		                                         : TextureCache::BindingType::Texture);
-		binding.image_id = texture_cache.FindImage(desc);
+		binding.image_id =
+		    texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc);
 		if (memo) {
 			m_texture_memo.Record(texture_cache, memo_key, hash, binding, binding.image_id, false,
 			                      false);
@@ -1195,7 +1196,8 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 	}
 	if (desc.info.data.Empty()) {
 		// Bound as null (an invalid footprint; KYTY_SKIP_INVALID): as a null descriptor above.
-		binding.image_id = texture_cache.FindImage(desc);
+		binding.image_id =
+		    texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc);
 		if (memo) {
 			m_texture_memo.Record(texture_cache, memo_key, hash, binding, binding.image_id, false,
 			                      false);
@@ -1217,7 +1219,8 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 	const bool dcc_memo = memo && desc.info.metadata.kind == ImageMetadataKind::Dcc &&
 	                      CpCommit::Enabled(CpCommit::Part::TexDcc);
 	TextureCache::RepeatLookup dcc_record;
-	auto id = texture_cache.FindImage(desc, shader_conversion, dcc_memo ? &dcc_record : nullptr);
+	auto       id = texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc,
+	                                        shader_conversion, dcc_memo ? &dcc_record : nullptr);
 	const auto found               = id;
 	auto*      image               = &texture_cache.GetImage(id);
 	const bool stencil_association = static_cast<bool>(image->depth_id);
@@ -1230,7 +1233,8 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
 		}
 		if (!ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format, byte_size)) {
 			desc = NullTextureDesc(resource, TextureCache::BindingType::Texture);
-			binding.image_id = texture_cache.FindImage(desc);
+			binding.image_id =
+			    texture_cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), desc);
 			return;
 		}
 	} else if (storage) {
@@ -2773,7 +2777,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			}
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
-			target.image_id = cache.FindImage(target.desc);
+			target.image_id =
+			    cache.FindImage(m_context.GetCommandScheduler().CommitterTarget(), target.desc);
 			BindRenderTarget(target.image_id);
 		}
 	}
@@ -3049,10 +3054,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 	// State commands only: image transitions and the GDS dependency below go through the barrier
 	// batcher and are recorded at the caller's next flush point (the draw's BeginRendering, the
-	// dispatch's Handle()), before any command that accesses the resources. Image::Transit takes
-	// this command buffer only as the batch target (identity; KYTY_CP_RECORDER records nothing
-	// through it).
-	const auto vk_buffer    = buffer.Identity();
+	// dispatch's Handle()), before any command that accesses the resources.
+	const RecordTarget             transit_target {buffer};
 	size_t descriptor_count = 0;
 	size_t write_count      = 0;
 	ShaderRecompiler::IR::PushData push_data;
@@ -3148,7 +3151,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              storage ? vk::AccessFlagBits2::eShaderRead |
 				                            vk::AccessFlagBits2::eShaderWrite
 				                      : vk::AccessFlagBits2::eShaderRead,
-				              range, vk_buffer, true);
+				              range, transit_target, true);
 			} else if (image.binding.is_target) {
 				const auto layout = image.binding.attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);
@@ -3168,21 +3171,22 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
 				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
 				                                              : vk::AccessFlags2 {}),
-				              {}, vk_buffer, true);
+				              {}, transit_target, true);
 			} else if (image.binding.force_general && !image.info.IsDepth()) {
 				const vk::AccessFlags2 storage_access = image.binding.shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
 				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer, true);
+				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, transit_target,
+				              true);
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range, vk_buffer, true);
+				              range, transit_target, true);
 			} else {
 				image.Transit(image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,
-				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer, true);
+				              vk::AccessFlagBits2::eShaderRead, range, transit_target, true);
 			}
 			binding.layout = image.backing.state.layout;
 		}
