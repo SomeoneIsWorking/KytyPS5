@@ -1,6 +1,9 @@
 # Parallel resolver: design
 
-Status: design; stage 0's unit counters (`KYTY_CP_UNIT_CENSUS`) and its restructure exist; per-page buffer structure versions do not (section 9). Code references are to `astrobot` at d644d781. Paths
+Status: design; stage 0's unit counters (`KYTY_CP_UNIT_CENSUS`) and its restructure exist; stage 1's
+verify mode (`KYTY_PARALLEL_RESOLVER=verify`) exists as a decision-journal runner without a private
+recording and measured h ≈ 0.05, under the 0.3 checkpoint, so work stops there (section 9,
+"Stage 1 as built"). Code references are to `astrobot` at d644d781. Paths
 are shortened: `cp/` is `src/graphics/guest_gpu/command_processor/`, `gfx/` is
 `src/graphics/guest_gpu/`, `r/` is `src/graphics/host_gpu/renderer/`, `hg/` is
 `src/graphics/host_gpu/`. "Guess" marks every number or claim not read from code or a profile.
@@ -848,6 +851,82 @@ count (native-path uses, hot-page touches, occlusion use, CP-written ranges read
 - Measure: h (adoption rate if adopted), the failure breakdown, conforms per boundary, runner
   ns per draw (gives o), validation cost (gives a), verify mismatches (must be 0).
 - Risk: low; it ships off by default and adds no GPU-visible change.
+
+#### Stage 1 as built (2026-12-09)
+
+`KYTY_PARALLEL_RESOLVER=verify` (`cp/parallelResolver.h`, off by default; needs
+`KYTY_DRAW_PREP=parallel` and the sequencer thread). What exists:
+
+- **Unit table.** The sequencer marks a `WAIT_REG_MEM` that `IsSelfLabelWait` passes with
+  `FlagSelfLabelWait` (`cpOps.h`). Speculable units start at `StreamBegin` or after such a wait;
+  every other lockstep op, flip, handoff and stream end ends speculation.
+- **Runner.** One thread (`ResolverRunner`, `CommandScheduler::RunnerScope`) follows the op ring
+  with `CpSeq::OpFollower` (copies a record, keeps it only if the consumer had not released it) and
+  reads each published draw's prepared window slot with `DrawPrep::Engine::ReadAhead`
+  (`Window::BeginRead`/`EnterCommit`, a Dekker handshake with the commit of the head). Per draw it
+  journals the coherence and structure log generations, the plan's pipeline generation, and for
+  every planned V# range its own `FindBufferShared` (under the buffer cache's reader epochs) and
+  `CleanSignature`. It stops a unit at an unpublished draw, a failed preparation or missing plan,
+  an image binding without a memo tag, a range without a buffer, an indirect draw, a dispatch or a
+  `DMA_DATA`.
+- **Committer.** Before each draw of a speculable unit it validates the runner's journal: no
+  structure-log or coherence-log entry over the journaled ranges since the runner read them, other
+  than the unit's own (`Coherence::AppendSink` records what the committer appends while it executes
+  the unit's adopted prefix; the overlay of section 4 would hold them); unchanged signatures and
+  pipeline generation. Then it arms `ResolverProbe` around the serial resolution (from the draw root,
+  `DrawPrep::Engine::Commit`) and fails the draw if it called `CommandScheduler::Current` or
+  `CommitterTarget` (the S paths), registered or unregistered a buffer or image, had texture-lookup
+  side effects, a stale texture memo entry or a preparation fallback. The first failure ends the
+  unit's adoptable prefix; later draws are still validated on their own (the `per draw` counts),
+  with the failed draws' appends counted as foreign.
+- **Verify mismatch.** A draw whose journal held but whose serial buffer lookup differs from the
+  runner's is a mismatch (a missed structure entry).
+- **Conforms.** `ResolverProbe` keeps, per image, the op that last wrote its state; an image whose
+  state the committer wrote after the runner began the unit (`Sequencer::Executed` at the runner's
+  unit start) counts one conform at its first touch in the unit. Units after a wait that start with
+  a rendering instance open count as open recordings (section 7.4, stage 5's stitching).
+- **Lines.** `ParallelResolver 10s:` every 10 s at a unit boundary, `ParallelResolver total:` at
+  the CP replay's end and when the verifier ends, with the top committer-path call sites.
+  h is adopted (prefix) draws over all draws; h' (stage 2) is draws in units without a failure.
+
+What it is not, against section 8: the runner records nothing. It has no private `CommandBuffer`,
+fragment, overlay or write log, so the encoded-stream, effects and end-state comparisons do not
+exist; a mismatch compares only buffer identity. Its ns per draw is the journal's cost, not a
+resolution's, so it does not give o. Its lead over the committer is bounded by the draw-prep window
+(`KYTY_DRAW_PREP_WINDOW`), so h is measured at the lag the lines report, shorter than stage 2's
+one unit. Image lookups count as speculable when the serial lookup had no side effects (the
+condition `TryRepeatLookup`'s verify mode checks), not when a repeat record proved them. Per-page
+buffer structure versions (5.2) are not needed for it: the runner's lookups are checked by range
+against `g_structure_log`, as draw resolution's are.
+
+Results, aerial-4 CP replay (2026-12-09, PC, `KYTY_IDLE_FLUSH_DRAWS=0`, release preset). Op digest
+`3f6b09863474f605` and resolution digest `4486fe6a394e5209` with the mode on and off; 0
+mismatches.
+
+| | window 128 (default) | window 1024 |
+|---|---|---|
+| runner lag, ops | 32 | 737 |
+| h (adopted prefix draws) | 0.055 (8278 of 149599) | 0.051 |
+| h' (whole units) | 0.003 (240 of 1830 units) | 0.003 |
+| draws that hold on their own | 0.42 | 0.17 |
+| units failing at their first draw | 1559 of 1830 | 1550 |
+| conforms per boundary | 0.18 (667 of 3718) | 0.21 |
+| open recordings at a unit start | 1025 | 1033 |
+| runner journal, ns per draw | 592 | 855 |
+| validation, ns per draw (log entries) | 229 (1.9) | 297 (18.9) |
+
+First failure per unit (window 128): unjournaled 931 (the runner had not reached the unit's
+first op when the committer finished it), prep 154, image-miss 145, signature 125, image-memo
+100, buffer-miss 38, indirect 30, late 27, committer-path 22 (over all draws: BDA sync 22, DCC clear 5),
+image-lookup 12, structure 5, own-structure 1. Per draw, past the first failure: unjournaled
+52256, late 17525, buffer-miss 6373, image-miss 4201, structure 2640, signature 1534,
+image-lookup 1057, coherence 679 (cpu writes 625). With the longer lead the per-draw failures
+move to state the committer changed meanwhile: structure 20642, coherence 9804, signature 12436,
+buffer-miss 17969. `KYTY_CP_WAIT_JOURNAL=1` changes nothing here (one self-label wait passed).
+
+Verdict: h is about 0.05 and h' 0.003, far under the 0.3 checkpoint (issue 0005), so the work
+stops at stage 1. Most units fail at their first draw; at a lead that stage 2 needs, fewer than
+one draw in five holds on its own.
 
 ### Stage 2: adopt whole units, one runner
 
