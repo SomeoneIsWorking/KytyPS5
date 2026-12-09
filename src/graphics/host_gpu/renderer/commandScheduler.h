@@ -5,6 +5,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/recordTarget.h"
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <array>
@@ -119,6 +120,9 @@ public:
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
+	// The committer's recording, for callers outside a resolver op. Unlike Current() it does not
+	// check that a recording is open: the wrapper is the same one across recordings.
+	[[nodiscard]] RecordTarget     CommitterTarget() noexcept { return RecordTarget {m_command}; }
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	// KYTY_EOP_TIMESTAMPS=gpu: the guest timestamp query ring; null in record mode.
 	[[nodiscard]] EopTimestampRing* GuestTimestamps() const noexcept { return m_eop_timestamps.get(); }

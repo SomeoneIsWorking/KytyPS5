@@ -1337,13 +1337,14 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
                                                      const DrawIndirectSource& source) {
 	auto&                   cache = buffer.GetContext().GetBufferCache();
 	PreparedIndirectBuffers prepared;
-	const auto [args, args_offset] = cache.ObtainBuffer(source.args_addr, source.ArgsSize(), false);
+	const auto [args, args_offset] =
+	    cache.ObtainBuffer(RecordTarget {buffer}, source.args_addr, source.ArgsSize(), false);
 	EXIT_IF(args == nullptr || (args_offset & 3u) != 0);
 	prepared.args        = args->Handle();
 	prepared.args_offset = args_offset;
 	if (source.count_addr != 0) {
 		const auto [count, count_offset] =
-		    cache.ObtainBuffer(source.count_addr, sizeof(uint32_t), false);
+		    cache.ObtainBuffer(RecordTarget {buffer}, source.count_addr, sizeof(uint32_t), false);
 		EXIT_IF(count == nullptr || (count_offset & 3u) != 0);
 		prepared.count        = count->Handle();
 		prepared.count_offset = count_offset;
@@ -1551,7 +1552,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&                
 	for (uint32_t i = 0; i < ranges->merged_count; i++) {
 		const auto& range = ranges->merged[i];
 		const auto  size  = range.acquired_end - range.base_address;
-		acquired[i]       = cache.ObtainBuffer(range.base_address, size, false);
+		acquired[i] = cache.ObtainBuffer(RecordTarget {buffer}, range.base_address, size, false);
 		SetVulkanObjectNameF(
 		    buffer.GetContext().GetGraphics().device, acquired[i].first->Handle(),
 		    "Kyty.VertexBufferRange[guest=0x{:016x} size=0x{:x}]", range.base_address, size);
@@ -1641,7 +1642,8 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
 	for (uint32_t i = 0; i < ranges->merged_count; i++) {
 		const auto& range           = ranges->merged[i];
 		const auto  size            = range.acquired_end - range.base_address;
-		const auto [handle, offset] = cache.ObtainBuffer(range.base_address, size, false);
+		const auto [handle, offset] =
+		    cache.ObtainBuffer(RecordTarget {buffer}, range.base_address, size, false);
 		acquired[i]                 = {handle, offset};
 		SetVulkanObjectNameF(
 		    buffer.GetContext().GetGraphics().device, handle->Handle(),
@@ -3361,8 +3363,8 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		                     "Kyty.IndexBuffer[guest=transient size=0x{:x} type={}]", source.size,
 		                     static_cast<uint32_t>(source.type));
 	} else {
-		auto [buffer_ptr, offset] =
-		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+		auto [buffer_ptr, offset] = buffer.GetContext().GetBufferCache().ObtainBuffer(
+		    RecordTarget {buffer}, source.address, source.size, false);
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
 		SetVulkanObjectNameF(buffer.GetContext().GetGraphics().device, prepared.buffer,
@@ -4038,8 +4040,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// range registered above), not through an index buffer binding.
 		(void)ObtainIndirectBuffers(buffer, *indirect);
 		if (index_source.size != 0 && !mesh_active) {
-			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
-			                                              false);
+			(void)m_context.GetBufferCache().ObtainBuffer(
+			    RecordTarget {buffer}, index_source.address, index_source.size, false);
 		}
 	}
 	if (BindingRepeatStatsEnabled()) [[unlikely]] {
@@ -4193,7 +4195,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Rejoin);
 			m_rebind_epoch = cache.UnregisterEpoch();
 			{
-				const BufferCache::UploadBatch upload_batch(cache);
+				const BufferCache::UploadBatch upload_batch(cache, RecordTarget {buffer});
 				for (auto* stage: stages) {
 					RebindBuffers(*stage);
 				}

@@ -196,6 +196,9 @@ static_assert(BlitHelper::ColorToMsDepthLayout ==
               vk::ImageLayout::eDepthStencilAttachmentOptimal);
 
 struct BufferCacheTestAccess {
+  static RecordTarget Target(BufferCache &cache) {
+    return cache.m_scheduler.CommitterTarget();
+  }
   static std::pair<Buffer*, uint64_t> ImageStaging(BufferCache &cache, uint64_t size) {
     return cache.ObtainImageStagingBuffer(size);
   }
@@ -4089,7 +4092,7 @@ public:
         // keep uploaded (RenderContext::PrepareBda synchronizes the existing buffers). Small reads
         // alone never create or upload one, so without this the pages would stay CPU-dirty from
         // MapMemory and every draw would copy its constants into the stream ring.
-        (void)context.GetBufferCache().ObtainBuffer(base + constants_offset,
+        (void)context.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(context.GetBufferCache()), base + constants_offset,
                                                     uint64_t{constant_buffers} * constant_stride,
                                                     false, false);
         scheduler.Finish();
@@ -6168,7 +6171,7 @@ public:
     std::memcpy(reinterpret_cast<void *>(dirty_fault_address),
                 &dirty_fault_stale, sizeof(dirty_fault_stale));
     gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
-      auto dirty = buffer_cache.ObtainBuffer(
+      auto dirty = buffer_cache.ObtainBuffer(BufferCacheTestAccess::Target(buffer_cache),
           dirty_fault_address, sizeof(dirty_fault_value), true, false);
       Require("GpuCommandLane", "dirty tracked fault setup",
               dirty.first != nullptr,
@@ -6235,7 +6238,7 @@ public:
     constexpr uint64_t empty_copy_fault_address = fault_base + 0xe000;
     constexpr uint32_t empty_copy_fault_value = 0x6b28d1efu;
     gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
-      auto dirty = buffer_cache.ObtainBuffer(empty_copy_fault_address,
+      auto dirty = buffer_cache.ObtainBuffer(BufferCacheTestAccess::Target(buffer_cache), empty_copy_fault_address,
                                              sizeof(empty_copy_fault_value),
                                              true, false);
       Require("GpuCommandLane", "empty-copy write setup",
@@ -6601,7 +6604,7 @@ public:
       resources.MapMemory(base, allocation_size);
 
       const auto MarkGpuWrite = [&](uint64_t address, uint64_t size) {
-        auto allocation = cache.ObtainBuffer(address, size, true, false);
+        auto allocation = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), address, size, true, false);
         Require(name, "dirty allocation", allocation.first != nullptr,
                 "dirty-GC buffer allocation failed");
       };
@@ -6747,10 +6750,10 @@ public:
                   (recycled.index == index_right.index &&
                    recycled != index_right),
               "retired Buffer slot was not reused with a new generation");
-      const auto [resolved_left, resolved_left_offset] = cache.ObtainBuffer(
+      const auto [resolved_left, resolved_left_offset] = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache),
           index_begin + 0x100, sizeof(uint32_t), true, false, index_left);
       const auto [resolved_right, resolved_right_offset] =
-          cache.ObtainBuffer(index_begin + 2 * index_page + 0x100,
+          cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), index_begin + 2 * index_page + 0x100,
                              sizeof(uint32_t), true, false, index_right);
       Require(name, "two-pass stale id resolution",
               resolved_left == &cache.GetBuffer(index_bridge) &&
@@ -7083,7 +7086,7 @@ public:
           std::numeric_limits<uint64_t>::max());
       for (uint32_t index = 0; index < starvation_count; index++) {
         const auto address = base + starvation_offset + index * starvation_stride;
-        (void)cache.ObtainBuffer(address, sizeof(starvation_value), true);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), address, sizeof(starvation_value), true);
         cache.FillBuffer(address, sizeof(starvation_value), starvation_value,
                          false);
       }
@@ -7147,7 +7150,7 @@ public:
               cache.FindBuffer(base + lookup_only_offset, residency_size) ==
                   lookup_only,
               "lookup-only discovery replaced its valid Buffer owner");
-      const auto [obtained_buffer, obtained_buffer_offset] = cache.ObtainBuffer(
+      const auto [obtained_buffer, obtained_buffer_offset] = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache),
           base + obtained_offset, residency_size, false, false, obtained);
       BufferCacheTestAccess::SetGarbageCollectionThresholds(
           cache, 0, std::numeric_limits<uint64_t>::max());
@@ -7166,7 +7169,7 @@ public:
               "lookup refreshed residency or actual acquisition did not");
       BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
 
-      auto unmap_allocation = cache.ObtainBuffer(
+      auto unmap_allocation = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache),
           base + unmap_offset, sizeof(unmap_value), true, false);
       Require(name, "direct-invalidation allocation",
               unmap_allocation.first != nullptr,
@@ -7187,7 +7190,7 @@ public:
       std::memcpy(memory + unmap_offset, &remap_value, sizeof(remap_value));
       resources.MapMemory(base + 0x4000, 0x4000);
       const auto remapped =
-          cache.ObtainBuffer(base + unmap_offset, sizeof(remap_value), true);
+          cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + unmap_offset, sizeof(remap_value), true);
       Require(name, "same-address remap allocation",
               remapped.first == unmap_allocation.first,
               "same-address remap did not synchronize the retained Buffer");
@@ -7196,7 +7199,7 @@ public:
               "same-address remap reused stale native Buffer bytes");
 
       auto partial_unmap_allocation =
-          cache.ObtainBuffer(base + 0x8000, 0x8000, true, false);
+          cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + 0x8000, 0x8000, true, false);
       Require(name, "partial-invalidation allocation",
               partial_unmap_allocation.first != nullptr,
               "cross-page cached buffer allocation failed");
@@ -7226,7 +7229,7 @@ public:
           "widened partial invalidation mishandled ownership or backing");
       resources.MapMemory(base + 0x8000, 0x4000);
       auto survivor =
-          cache.ObtainBuffer(base + partial_unmap_survivor_offset,
+          cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + partial_unmap_survivor_offset,
                              sizeof(partial_unmap_survivor_value), false);
       Require(name, "partial-invalidation survivor", survivor.first != nullptr,
               "cached-buffer remainder was not retained");
@@ -7244,7 +7247,7 @@ public:
         std::memcpy(memory + large_offset + large_size - sizeof(large_stale),
                     &large_stale, sizeof(large_stale));
         auto large_allocation =
-            cache.ObtainBuffer(base + large_offset, large_size, true, false);
+            cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + large_offset, large_size, true, false);
         Require(name, "large dirty allocation",
                 large_allocation.first != nullptr,
                 "failed to allocate the large dirty native buffer");
@@ -7298,9 +7301,9 @@ public:
           base + grouped_first_offset, &grouped_stale, sizeof(grouped_stale));
       Libs::LibKernel::Memory::WriteBacking(
           base + grouped_second_offset, &grouped_stale, sizeof(grouped_stale));
-      auto grouped_first = cache.ObtainBuffer(base + grouped_first_offset,
+      auto grouped_first = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + grouped_first_offset,
                                               grouped_owner_size, true, false);
-      auto grouped_second = cache.ObtainBuffer(base + grouped_second_offset,
+      auto grouped_second = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + grouped_second_offset,
                                                grouped_owner_size, true, false);
       Require(name, "per-owner GC allocation",
               grouped_first.first != nullptr &&
@@ -7350,7 +7353,7 @@ public:
                                               sparse_clean.size());
         Libs::Graphics::Buffer *owner = nullptr;
         for (size_t index = 0; index < sparse_starts.size(); ++index) {
-          const auto allocation = cache.ObtainBuffer(
+          const auto allocation = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache),
               address + sparse_starts[index], sparse_sizes[index], true, false);
           Require(name, "sparse byte-range owner",
                   allocation.first != nullptr &&
@@ -7433,11 +7436,11 @@ public:
       constexpr uint32_t disjoint_stale = 0x76543210u;
       std::memcpy(memory + disjoint_dirty_offset, &disjoint_stale,
                   sizeof(disjoint_stale));
-      auto wide_owner = cache.ObtainBuffer(base + disjoint_owner_offset,
+      auto wide_owner = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + disjoint_owner_offset,
                                            disjoint_owner_size, false);
       Require(name, "disjoint retirement owner", wide_owner.first != nullptr,
               "failed to create the clean cross-page retirement owner");
-      (void)cache.ObtainBuffer(base + disjoint_dirty_offset,
+      (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + disjoint_dirty_offset,
                                sizeof(disjoint_value), true, false);
       cache.FillBuffer(base + disjoint_dirty_offset, sizeof(disjoint_value),
                        disjoint_value, false);
@@ -7468,7 +7471,7 @@ public:
               "disjoint invalidation lost the completed whole-owner publication");
       resources.MapMemory(base + disjoint_owner_offset + 0x4000, 0x4000);
       auto disjoint_new_owner =
-          cache.ObtainBuffer(base + disjoint_new_owner_offset,
+          cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + disjoint_new_owner_offset,
                              sizeof(disjoint_value), true, false);
       Require(name, "disjoint post-publication reacquire",
               disjoint_new_owner.first != nullptr,
@@ -7494,12 +7497,12 @@ public:
       constexpr uint32_t reacquire_stale = 0x0badf00du;
       std::memcpy(memory + reacquire_dirty_offset, &reacquire_stale,
                   sizeof(reacquire_stale));
-      auto reacquire_owner = cache.ObtainBuffer(base + reacquire_owner_offset,
+      auto reacquire_owner = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + reacquire_owner_offset,
                                                 reacquire_owner_size, false);
       Require(name, "reacquire retirement owner",
               reacquire_owner.first != nullptr,
               "failed to create a fresh cross-page retirement owner");
-      (void)cache.ObtainBuffer(base + reacquire_dirty_offset,
+      (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + reacquire_dirty_offset,
                                sizeof(reacquire_value), true, false);
       cache.FillBuffer(base + reacquire_dirty_offset, sizeof(reacquire_value),
                        reacquire_value, false);
@@ -7518,7 +7521,7 @@ public:
               reacquire_before == reacquire_value,
               "fresh whole-owner ownership retired before publication");
       auto reacquired =
-          cache.ObtainBuffer(base + reacquire_disjoint_offset,
+          cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + reacquire_disjoint_offset,
                              sizeof(reacquire_value), true, false);
       Require(name, "independent disjoint post-publication reacquire",
               reacquired.first != nullptr,
@@ -8127,7 +8130,7 @@ public:
     context.MapMemory(base, size);
     auto &cache = context.GetBufferCache();
     const auto gpu_write = [&](uint32_t value) {
-      const auto allocation = cache.ObtainBuffer(base + offset, 4, true, false);
+      const auto allocation = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, 4, true, false);
       Require(name, "gpu write", allocation.first != nullptr, "buffer allocation failed");
       cache.FillBuffer(base + offset, 4, value, false);
     };
@@ -8225,7 +8228,7 @@ public:
       scheduler.Finish();
       // Storage descriptors mark their writes during RebindBuffers, before table uploads
       // and before recording the dispatch. A later upload ring wrap can submit that tick.
-      const auto allocation = cache.ObtainBuffer(base + offset, 4, true, false);
+      const auto allocation = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, 4, true, false);
       marked_tick = scheduler.CurrentTick();
       scheduler.Flush();
       producer_tick = scheduler.CurrentTick();
@@ -8334,7 +8337,7 @@ public:
       // A recorded GPU write of `value` (as a storage write or DMA fill would be).
       const auto gpu_write = [&](uint64_t offset, uint32_t value) {
         const auto allocation =
-            cache.ObtainBuffer(base + offset, sizeof(value), true, false);
+            cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, sizeof(value), true, false);
         Require(name, "gpu write", allocation.first != nullptr,
                 "eager-readback buffer allocation failed");
         cache.FillBuffer(base + offset, sizeof(value), value, false);
@@ -8563,7 +8566,7 @@ public:
       auto &cache = context.GetBufferCache();
       context.MapMemory(base, allocation_size);
       const auto gpu_write = [&](uint32_t value) {
-        (void)cache.ObtainBuffer(base + offset, sizeof(value), true, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, sizeof(value), true, false);
         cache.FillBuffer(base + offset, sizeof(value), value, false);
       };
       gpu_write(0x12345678u);
@@ -8673,7 +8676,7 @@ public:
       // (KYTY_TRACKER_RELAXED_QUERIES); this thread blocks meanwhile, like a guest thread.
       const auto obtain = [&](uint64_t vaddr, uint64_t size, bool written, bool texel) {
         return OnGpuThread(context,
-                           [&] { return cache.ObtainBuffer(vaddr, size, written, texel); });
+                           [&] { return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), vaddr, size, written, texel); });
       };
       const auto read_native = [&](const Libs::Graphics::Buffer &buffer, uint64_t offset,
                                    uint64_t bytes) {
@@ -8710,7 +8713,7 @@ public:
       // apply and the range memo decides whenever it is enabled.
       const auto direct_matches = [&](const char *stage) {
         const auto [buffer, offset] =
-            cache.ObtainBuffer(base + large_offset, large_size, false, false);
+            cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + large_offset, large_size, false, false);
         const auto words = read_native(*buffer, offset, large_size);
         Require(name, stage,
                 std::memcmp(words.data(), memory + large_offset, large_size) == 0,
@@ -8767,7 +8770,7 @@ public:
         (void)large_matches("write from another thread after a skipped synchronization");
         Require(name, "cross-thread write invalidates the fact", totals().clean_hits == hits2,
                 "a synchronization after another thread's write was skipped");
-        (void)cache.ObtainBuffer(base + large_offset, large_size, false, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + large_offset, large_size, false, false);
       }
 
       // KYTY_BUFFER_RANGE_MEMO_VERIFY re-evaluates a hit after it took place. A write fault that
@@ -8804,7 +8807,7 @@ public:
         (void)large_matches("upload before the small clean range");
         constexpr uint64_t clean_small_offset = large_offset + 0x400;
         const auto bind_small = [&] {
-          return cache.ObtainBuffer(base + clean_small_offset, 0x40, false, false);
+          return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + clean_small_offset, 0x40, false, false);
         };
         (void)bind_small();
         (void)bind_small();
@@ -8979,7 +8982,7 @@ public:
       };
       // A registered buffer the BDA passes scan.
       const auto [buffer, offset] = OnGpuThread(context, [&] {
-        return cache.ObtainBuffer(base + buffer_offset, buffer_size, false, false);
+        return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + buffer_offset, buffer_size, false, false);
       });
 
       // Everything below runs in one GPU-thread command: every service command advances the
@@ -9006,7 +9009,7 @@ public:
         context.PrepareBda();
         second = totals();
         log_second = BufferCacheTestAccess::BdaLogTotals(cache);
-        (void)cache.ObtainBuffer(base + other_offset, buffer_size, false, false); // new buffer
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + other_offset, buffer_size, false, false); // new buffer
         context.PrepareBda(); // the same epoch, but the structure moved
         restructured = totals();
         log_restructured = BufferCacheTestAccess::BdaLogTotals(cache);
@@ -9126,7 +9129,7 @@ public:
         std::memcpy(memory + offset, &value, sizeof(value));
       };
       const auto [buffer, offset] = OnGpuThread(context, [&] {
-        return cache.ObtainBuffer(base + buffer_offset, buffer_size, false, false);
+        return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + buffer_offset, buffer_size, false, false);
       });
 
       // One GPU-thread command: every service command advances the epoch when it ends.
@@ -9144,7 +9147,7 @@ public:
         SyncEpoch::Advance();
         context.PrepareBda(); // uploads the write
         next = totals();
-        (void)cache.ObtainBuffer(base + other_offset, buffer_size, false, false); // new buffer
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + other_offset, buffer_size, false, false); // new buffer
         SyncEpoch::Advance();
         context.PrepareBda(); // the same submission, but the structure moved
         restructured = totals();
@@ -9340,7 +9343,7 @@ public:
       };
       using Binding = std::pair<Libs::Graphics::Buffer *, uint64_t>;
       const auto bind = [&](uint64_t offset, uint64_t size) {
-        return cache.ObtainBuffer(base + offset, size, false, false);
+        return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, size, false, false);
       };
       const auto copied = [&](const Binding &binding) {
         return binding.first == &stream &&
@@ -9423,7 +9426,7 @@ public:
         // A GPU write in between (a writable binding of the range) makes the next read bind the
         // written cache buffer instead of the stale copy.
         (void)bind(small_offset, small_size);
-        const auto written = cache.ObtainBuffer(base + small_offset, small_size, true, false);
+        const auto written = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + small_offset, small_size, true, false);
         const auto after_write = bind(small_offset, small_size);
         Require(name, "GPU write ends the copy",
                 written.first != &stream && after_write == written,
@@ -9608,7 +9611,7 @@ public:
       // As RenderExecutor binds: FindBuffers' buffer first, then the binding.
       const auto bind = [&](uint64_t offset, uint64_t size) {
         const auto id = cache.FindBuffer(base + offset, size);
-        return cache.ObtainBuffer(base + offset, size, false, false, id);
+        return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, size, false, false, id);
       };
       const auto cpu_write = [&](uint64_t offset, uint32_t value) {
         Require(name, "write fault",
@@ -9757,7 +9760,7 @@ public:
         return tracker.IsRangeGpuOwned(base + offset, size);
       };
       const auto write_binding = [&](uint64_t offset, uint64_t size) {
-        return cache.ObtainBuffer(base + offset, size, true, false);
+        return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + offset, size, true, false);
       };
       // Skips (and, in verify mode, checks) counted since the start.
       const auto skipped = [&](uint64_t expected) {
@@ -9785,7 +9788,7 @@ public:
                 "a writable binding of an owned range was synchronized (or skipped while off)");
         // A written sub-range of a wider binding (ObtainWrittenBuffer): the same.
         const GuestRange written[] = {{base + part_offset, part_size}};
-        const auto sub = cache.ObtainWrittenBuffer(base + range_offset, range_size, written);
+        const auto sub = cache.ObtainWrittenBuffer(BufferCacheTestAccess::Target(cache), base + range_offset, range_size, written);
         Require(name, "owned written range skips", sub == first && skipped(3),
                 "an owned written range of a wider binding was synchronized");
 
@@ -9912,7 +9915,7 @@ public:
       // A shader write through a storage binding: GPU-owned bytes, no known fill.
       const auto gpu_fill = [&](uint64_t address, uint64_t size, uint32_t value) {
         OnGpuThread(context, [&] {
-          const auto [buffer, offset] = buffers.ObtainBuffer(address, size, true, false);
+          const auto [buffer, offset] = buffers.ObtainBuffer(BufferCacheTestAccess::Target(buffers), address, size, true, false);
           scheduler.Current().Handle().fillBuffer(buffer->Handle(), offset, size, value);
         });
       };
@@ -10454,7 +10457,7 @@ public:
       const auto gpu_write = [&](uint32_t value) {
         OnGpuThread(context, [&] {
           const auto [buffer, offset] =
-              cache.ObtainBuffer(base + gpu_offset, gpu_size, true, false);
+              cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + gpu_offset, gpu_size, true, false);
           scheduler.Current().Handle().fillBuffer(buffer->Handle(), offset, gpu_size, value);
         });
       };
@@ -10531,7 +10534,7 @@ public:
                 "the write fault did not drain the GPU with the switch off");
       }
       const auto bound = OnGpuThread(
-          context, [&] { return cache.ObtainBuffer(base + gpu_offset, span, false, false); });
+          context, [&] { return cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + gpu_offset, span, false, false); });
       Require(name, "upload skips the GPU's bytes", !on || totals.upload_splits == 1,
               "the released page's upload did not leave out the unpublished bytes");
       settle();
@@ -10637,8 +10640,8 @@ public:
       Require(name, "before tracking", before.clean == 0 && before.gpu_dirty == 0,
               "a page no binding has uploaded or written was reported clean or GPU-dirty");
       OnGpuThread(context, [&] {
-        (void)cache.ObtainBuffer(base + clean_offset, 0x8000, false, false);
-        (void)cache.ObtainBuffer(base + written_offset, 0x8000, true, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + clean_offset, 0x8000, false, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + written_offset, 0x8000, true, false);
       });
       const auto clean = states(clean_offset);
       const auto written = states(written_offset);
@@ -10668,7 +10671,7 @@ public:
       const bool tracking = tracking_setting == nullptr || std::strcmp(tracking_setting, "0") != 0;
       Libs::Graphics::BufferCache::PageStates reuploaded{}, host_written{}, host_gpu{}, next{};
       OnGpuThread(context, [&] {
-        (void)cache.ObtainBuffer(base + clean_offset, 0x8000, false, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + clean_offset, 0x8000, false, false);
         reuploaded = states(clean_offset);
         const std::array<uint8_t, 248> bytes{0x11, 0x22, 0x33};
         context.PrepareHostBackingWrite(base + clean_offset, bytes.size(),
@@ -10679,7 +10682,7 @@ public:
         context.PrepareHostBackingWrite(base + written_offset, 248,
                                         Libs::Graphics::RenderContext::HostWriter::LodStats);
         host_gpu = states(written_offset);
-        (void)cache.ObtainBuffer(base + clean_offset, 0x8000, false, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + clean_offset, 0x8000, false, false);
         next = states(clean_offset);
       });
       Require(name, "host write tracked",
@@ -11166,7 +11169,7 @@ public:
     // One cache buffer over the whole heap, as the game has (writebacks of
     // KYTY_IMAGE_WRITEBACK_ON_GPU_WRITE only move images that start inside the written buffer).
     OnGpuThread(context, [&] {
-      (void)context.GetBufferCache().ObtainBuffer(base, size, false, false);
+      (void)context.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(context.GetBufferCache()), base, size, false, false);
     });
     return heap;
   }
@@ -11230,7 +11233,7 @@ public:
   void AliasFill(AliasHeap &heap, uint64_t address, uint64_t size, uint32_t value) {
     auto &context = *heap.owner;
     OnGpuThread(context, [&] {
-      auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(address, size, true, false);
+      auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(context.GetBufferCache()), address, size, true, false);
       context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
       buffer->Fill(offset, size, value);
     });
@@ -11270,7 +11273,7 @@ public:
                                      {});
     OnGpuThread(context, [&] {
       auto [buffer, offset] =
-          context.GetBufferCache().ObtainBuffer(address, size, false, false);
+          context.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(context.GetBufferCache()), address, size, false, false);
       auto &command = scheduler.Current();
       command.EndRendering();
       const auto native = command.Handle();
@@ -12589,7 +12592,7 @@ public:
       gpu.SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
         formatted_owner_was_absent = !buffer_cache.IsRegionRegistered(
             mip_desc.info.data.address, mip_desc.info.data.size);
-        mip_formatted = buffer_cache.ObtainBuffer(
+        mip_formatted = buffer_cache.ObtainBuffer(BufferCacheTestAccess::Target(buffer_cache),
             mip_desc.info.data.address, mip_desc.info.data.size, false, true);
       });
       Require(name, "formatted cache fixture", formatted_owner_was_absent,
@@ -13034,7 +13037,7 @@ public:
         partial_stencil_desc.view_info.layer_count = layers;
         const auto stencil = partial_stencil_desc.info.stencil;
         if (pass != 3) {
-          (void)resources.GetBufferCache().ObtainBuffer(stencil.address, stencil.size, true);
+          (void)resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()), stencil.address, stencil.size, true);
           resources.GetBufferCache().FillBuffer(
               stencil.address, stencil.size, stencil_word, false);
           const auto partial_stencil_id = texture_cache.FindImage(partial_stencil_desc);
@@ -13163,7 +13166,7 @@ public:
                   sizeof(refreshed_multisample_source));
       constexpr uint64_t ms_stencil_offset = 0x80000;
       constexpr uint64_t ms_stencil_size = 0x10000;
-      auto ms_stencil_owner = resources.GetBufferCache().ObtainBuffer(
+      auto ms_stencil_owner = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + ms_stencil_offset, ms_stencil_size, false);
       Require(name, "MS stencil buffer allocation",
               ms_stencil_owner.first != nullptr,
@@ -13411,7 +13414,7 @@ public:
                                     mirror_desc.info.data.address),
               "GPU image did not accept a CPU write before Buffer mirroring");
       std::memcpy(memory + 0x5000, &mirror_cpu_value, sizeof(mirror_cpu_value));
-      auto mirror_binding = resources.GetBufferCache().ObtainBuffer(
+      auto mirror_binding = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + 0x5000, sizeof(mirror_value), false, true);
       Require(name, "CPU-dirty formatted mirror source",
               mirror_binding.first != nullptr &&
@@ -13456,7 +13459,7 @@ public:
             texture_cache, scheduler.Current(), buffer_alias_image,
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
         const auto write_address = buffer_alias_desc.info.data.address + write_offset;
-        auto writable = resources.GetBufferCache().ObtainBuffer(
+        auto writable = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
             write_address, sizeof(uint32_t), true, false);
         Require(name, "image alias buffer allocation", writable.first != nullptr,
                 "failed to allocate the image alias write buffer");
@@ -13487,7 +13490,7 @@ public:
           texture_cache.FindImage(exact_buffer_desc);
       (void)texture_cache.FindTexture(exact_buffer_image, exact_buffer_desc);
       texture_cache.MarkGpuWritten(exact_buffer_image);
-      auto exact_buffer_binding = resources.GetBufferCache().ObtainBuffer(
+      auto exact_buffer_binding = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           exact_buffer_desc.info.data.address, exact_buffer_desc.info.data.size,
           false, true);
       Require(
@@ -13547,7 +13550,7 @@ public:
           Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
           {1, 1, 1}, 1, 4, 1);
       const auto clear_image = texture_cache.FindImage(clear_desc);
-      auto buffer_write = resources.GetBufferCache().ObtainBuffer(
+      auto buffer_write = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + 0x6000, sizeof(clear_source), true, true);
       texture_cache.InvalidateMemoryFromGPU(base + 0x6000,
                                             sizeof(clear_source));
@@ -13646,7 +13649,7 @@ public:
       constexpr uint32_t partial_clean_value = 0xabcdef01u;
       std::memcpy(memory + partial_clean_offset, &partial_clean_value,
                   sizeof(partial_clean_value));
-      auto partial_write = resources.GetBufferCache().ObtainBuffer(
+      auto partial_write = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + partial_image_offset, sizeof(partial_image_value), true);
       Require(name, "partial-page buffer allocation",
               partial_write.first != nullptr,
@@ -13665,7 +13668,7 @@ public:
       Require(name, "partial-page image upload",
               !texture_cache.GetImage(partial_image).IsGpuModified(),
               "image upload incorrectly consumed buffer dirty ownership");
-      auto partial_image_mirror = resources.GetBufferCache().ObtainBuffer(
+      auto partial_image_mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + partial_image_offset, sizeof(partial_image_value), false,
           true);
       Require(name, "partial-page image mirror",
@@ -13788,7 +13791,7 @@ public:
       const auto retracked_b = texture_cache.FindImage(fault_b_desc);
       (void)texture_cache.FindTexture(retracked_a, fault_a_desc);
       (void)texture_cache.FindTexture(retracked_b, fault_b_desc);
-      auto fault_a_mirror = resources.GetBufferCache().ObtainBuffer(
+      auto fault_a_mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + 0x8000, sizeof(fault_a), false, true);
       Require(name, "same-page image re-track",
               retracked_a == fault_a_image && retracked_b == fault_b_image &&
@@ -14167,7 +14170,7 @@ public:
       (void)texture_cache.FindTexture(unformatted_alias_image,
                                       unformatted_alias);
       texture_cache.MarkGpuWritten(unformatted_alias_image);
-      auto unformatted_alias_buffer = resources.GetBufferCache().ObtainBuffer(
+      auto unformatted_alias_buffer = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           unformatted_alias.info.data.address, unformatted_alias.info.data.size,
           false);
       Require(
@@ -14349,7 +14352,7 @@ public:
       constexpr uint32_t mixed_source_width = 1025;
       constexpr uint32_t mixed_cpu_value = 0x1234abcdu;
       constexpr uint32_t mixed_gpu_value = 0x9876fedcu;
-      auto mixed_owner = resources.GetBufferCache().ObtainBuffer(
+      auto mixed_owner = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + mixed_source_offset, mixed_source_size, true);
       Require(name, "mixed-page source allocation",
               mixed_owner.first != nullptr,
@@ -14409,7 +14412,7 @@ public:
       bridged_cpu_values.fill(bridged_cpu_value);
       std::memcpy(memory + bridged_cpu_offset, bridged_cpu_values.data(),
                   sizeof(bridged_cpu_values));
-      auto bridged_cpu_owner = resources.GetBufferCache().ObtainBuffer(
+      auto bridged_cpu_owner = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + bridged_cpu_offset, bridged_texel_size, true);
       Require(name, "bridged CPU owner allocation",
               bridged_cpu_owner.first != nullptr,
@@ -14430,7 +14433,7 @@ public:
       std::memcpy(memory + bridged_gpu_offset, bridged_gpu_guest_values.data(),
                   sizeof(bridged_gpu_guest_values));
 
-      auto bridged_gpu_owner = resources.GetBufferCache().ObtainBuffer(
+      auto bridged_gpu_owner = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + bridged_gpu_offset, bridged_texel_size, true);
       Require(name, "bridged GPU owner allocation",
               bridged_gpu_owner.first != nullptr &&
@@ -14495,7 +14498,7 @@ public:
       const auto byte_mirror_image = texture_cache.FindImage(byte_mirror_desc);
       (void)texture_cache.FindTexture(byte_mirror_image, byte_mirror_desc);
       texture_cache.MarkGpuWritten(byte_mirror_image);
-      auto byte_mirror = resources.GetBufferCache().ObtainBuffer(
+      auto byte_mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + byte_mirror_offset, 1, false, true);
       Require(
           name, "byte image mirror",
@@ -14918,7 +14921,7 @@ public:
       constexpr uint64_t exact_image_offset = 0x334100;
       constexpr uint64_t dirty_sibling_offset = 0x334200;
       constexpr uint32_t dirty_sibling_value = 0xc001d00du;
-      auto dirty_sibling = resources.GetBufferCache().ObtainBuffer(
+      auto dirty_sibling = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + dirty_sibling_offset, sizeof(dirty_sibling_value), true);
       Require(name, "same-page dirty sibling allocation",
               dirty_sibling.first != nullptr,
@@ -14941,7 +14944,7 @@ public:
                   texture_cache.GetImage(exact_image).IsGpuModified(),
               "image ownership discarded or conflicted with disjoint dirty "
               "Buffer bytes on the same tracker page");
-      auto exact_buffer = resources.GetBufferCache().ObtainBuffer(
+      auto exact_buffer = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base + exact_image_offset, sizeof(uint32_t), true);
       Require(name, "overlapping buffer ownership allocation",
               exact_buffer.first != nullptr,
@@ -15005,7 +15008,7 @@ public:
                       !texture_cache.GetImage(outer).IsBufferModified(),
                   "the overlapping inner and outer images were not both registered");
           auto written =
-              resources.GetBufferCache().ObtainBuffer(inner_address, 0x400, true);
+              resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()), inner_address, 0x400, true);
           Require(name, "exact-range written buffer", written.first != nullptr,
                   "failed to create the written Buffer owner");
           texture_cache.InvalidateMemoryFromGPU(inner_address, 0x400);
@@ -15049,7 +15052,7 @@ public:
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
       auto gc_image_desc_b = gc_image_desc_a;
       gc_image_desc_b.info.data.address = base + gc_image_offsets[1];
-      auto clean_buffer_alias = resources.GetBufferCache().ObtainBuffer(
+      auto clean_buffer_alias = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           gc_image_desc_a.info.data.address, gc_image_desc_a.info.data.size,
           true);
       Require(name, "clean pre-image buffer alias",
@@ -15124,7 +15127,7 @@ public:
               "completion");
       scheduler.Finish();
       scheduler.DrainPriorityOperations();
-      auto refreshed_buffer_alias = resources.GetBufferCache().ObtainBuffer(
+      auto refreshed_buffer_alias = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           gc_image_desc_a.info.data.address, gc_image_desc_a.info.data.size,
           false);
       Require(name, "post-publication Buffer reacquire",
@@ -15946,7 +15949,7 @@ public:
 
       constexpr uint32_t final_gpu_value = 0xa1b2c3d4u;
       auto &boundary_buffer_cache = resources.GetBufferCache();
-      (void)boundary_buffer_cache.ObtainBuffer(final_word_address, sizeof(uint32_t), true);
+      (void)boundary_buffer_cache.ObtainBuffer(BufferCacheTestAccess::Target(boundary_buffer_cache), final_word_address, sizeof(uint32_t), true);
       boundary_buffer_cache.FillBuffer(final_word_address, sizeof(uint32_t),
                                        final_gpu_value, false);
       Require(name, "fault boundary GPU ownership",
@@ -16064,7 +16067,7 @@ public:
       Require(name, "guest readback queue",
               DownloadOnGpuThread(context, id),
               "tiled BGRA16 guest readback was rejected");
-      auto mirror = resources.GetBufferCache().ObtainBuffer(base, total.size,
+      auto mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()), base, total.size,
                                                             false, true);
       Require(name, "mirror owner", mirror.first != nullptr,
               "tiled BGRA16 mirror has no BufferCache owner");
@@ -16758,7 +16761,7 @@ public:
           name, "volume readback queue",
           DownloadOnGpuThread(context, storage_id),
           "the 3D render target could not be queued for guest-layout readback");
-      auto mirror = resources.GetBufferCache().ObtainBuffer(
+      auto mirror = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
           base, color_size, false, true);
       Require(name, "volume mirror", mirror.first != nullptr,
               "the 3D render-target readback has no BufferCache owner");
@@ -17199,7 +17202,7 @@ public:
         const auto output = base + index * case_size + BufferCache::CACHING_PAGESIZE + 0x100u;
         if (test.transfer) {
           for (u32 i = 0; i < 3; i++) {
-            auto [buffer, offset] = cache.ObtainBuffer(args + i * 4u, 4, true);
+            auto [buffer, offset] = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), args + i * 4u, 4, true);
             buffer->Fill(offset, 4, test.dimensions[i]);
           }
         } else {
@@ -17906,7 +17909,7 @@ public:
       };
       // The record as a producing shader would leave it: written on the GPU, CPU backing stale.
       const auto gpu_record = [&](const std::array<u32, 5> &record) {
-        (void)cache.ObtainBuffer(args_address, sizeof(record), true, false);
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), args_address, sizeof(record), true, false);
         Require(name, "gpu record", cache.TryWriteDataGpu(args_address, record.data(),
                                                           sizeof(record)),
                 "the argument record could not be written on the GPU");
@@ -21323,7 +21326,7 @@ public:
                 "(or not counted as a CMASK refusal)");
 
         // GPU-owned CMASK bytes holding a recorded fill of 0xFFFFFFFF (every tile expanded).
-        (void)buffer_cache.ObtainBuffer(cmask_address, cmask_size.size, true);
+        (void)buffer_cache.ObtainBuffer(BufferCacheTestAccess::Target(buffer_cache), cmask_address, cmask_size.size, true);
         buffer_cache.FillBuffer(cmask_address, cmask_size.size, UINT32_MAX, false);
         Require(name, "recorded fill",
                 lookup() == color.image_id && record.valid == fast,
@@ -22718,7 +22721,7 @@ public:
           Require(name, "pooled metadata clear target",
                   read_texel() == cleared_texel,
                   "the overlapping native image prevented the metadata clear");
-          auto metadata_source = resources.GetBufferCache().ObtainBuffer(
+          auto metadata_source = resources.GetBufferCache().ObtainBuffer(BufferCacheTestAccess::Target(resources.GetBufferCache()),
               selected_metadata, 0x1000, false);
           Require(name, "expanded metadata buffer source", metadata_source.first != nullptr,
                   "expanded metadata did not produce a GPU-readable buffer");
@@ -24457,7 +24460,7 @@ public:
     Require(name, "enabled", dma != nullptr, "the buffer cache has no upload DMA");
     const auto staged_before = dma->Staged();
     const auto host_before = dma->HostCopyBytesQueued();
-    const auto [buffer, buffer_offset] = cache.ObtainBuffer(base, upload_size, false, false);
+    const auto [buffer, buffer_offset] = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base, upload_size, false, false);
     Require(name, "allocation", buffer != nullptr, "buffer allocation failed");
     Require(name, "staged through the copy engine", dma->Staged() > staged_before,
             "a 2 MiB CPU-dirty upload did not use the transfer queue");
@@ -24491,9 +24494,9 @@ public:
       Libs::LibKernel::Memory::WriteBacking(base, expected.data(), upload_size);
       dma->HoldWorkerForTest(true);
       const auto queued = dma->HostCopyBytesQueued();
-      const auto [again, again_offset] = cache.ObtainBuffer(base, upload_size, false, false);
+      const auto [again, again_offset] = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base, upload_size, false, false);
       const auto left = dma->HostCopyBytesQueued() - queued;
-      (void)cache.ObtainBuffer(base, upload_size, true, false);
+      (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base, upload_size, true, false);
       const bool gpu_owned = Libs::LibKernel::Memory::GuestBackingAlias(base, 16) != nullptr &&
                              cache.HasGpuDirtyBytes(base, upload_size);
       dma->HoldWorkerForTest(false);
@@ -24522,7 +24525,7 @@ public:
               "the re-dirtied range is not mapped");
       Libs::LibKernel::Memory::WriteBacking(base, before_write.data(), upload_size);
       dma->HoldWorkerForTest(true);
-      const auto [third, third_offset] = cache.ObtainBuffer(base, upload_size, false, false);
+      const auto [third, third_offset] = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base, upload_size, false, false);
       std::thread release([dma] {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         dma->HoldWorkerForTest(false);
