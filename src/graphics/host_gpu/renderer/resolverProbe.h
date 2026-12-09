@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLVERPROBE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLVERPROBE_H_
 
+#include <atomic>
 #include <cstdint>
 #include <source_location>
 
@@ -12,25 +13,18 @@ namespace Libs::Graphics {
 
 class ResolverProbe {
 public:
-	static void               Enable() noexcept { g_on = true; }
-	[[nodiscard]] static bool On() noexcept { return g_on; }
+	static void               Enable() noexcept { g_on.store(true, std::memory_order_relaxed); }
+	[[nodiscard]] static bool On() noexcept { return g_on.load(std::memory_order_relaxed); }
 
 	// ---- Committer-only paths: CommandScheduler::Current and CommitterTarget while a requested
 	// draw resolves. The command processor requests the probe for a draw op; the draw's root
-	// (DrawPrep::Engine::Commit), which takes the recording a runner would get from its unit, arms
-	// it around the resolution.
+	// (DrawPrep::Engine::Commit), which takes the recording a runner would get from its unit,
+	// watches the resolution (CommandScheduler::WatchScope).
 	static void RequestDraw(bool requested) noexcept {
 		t_requested = requested;
 		t_hits      = 0;
 	}
-	class DrawScope {
-	public:
-		DrawScope() noexcept { t_armed = t_requested; }
-		~DrawScope() { t_armed = false; }
-		DrawScope(const DrawScope&)            = delete;
-		DrawScope& operator=(const DrawScope&) = delete;
-	};
-	[[nodiscard]] static bool Armed() noexcept { return t_armed; }
+	[[nodiscard]] static bool Requested() noexcept { return On() && t_requested; }
 	static void               NoteCommitterPath(const std::source_location& site) noexcept {
 		if (t_hits++ == 0) {
 			t_site = site;
@@ -72,9 +66,8 @@ public:
 	}
 
 private:
-	inline static bool                              g_on        = false;
+	inline static std::atomic<bool>                 g_on {false};
 	inline static thread_local bool                 t_requested = false;
-	inline static thread_local bool                 t_armed     = false;
 	inline static thread_local uint32_t             t_hits      = 0;
 	inline static thread_local std::source_location t_site      = {};
 	inline static uint64_t                          g_unit      = 0;

@@ -1928,7 +1928,7 @@ void Engine::Commit(Slot& slot) {
 	CommitStats::StepMark(CommitStats::Step::Calib);
 	auto& command = scheduler.Current();
 	{
-		const ResolverProbe::DrawScope probe;
+		const CommandScheduler::WatchScope watch(ResolverProbe::Requested());
 		if (slot.kind == DrawKind::Index) {
 			executor.DrawIndex(slot.submit_id, command, slot.index_args);
 		} else {
