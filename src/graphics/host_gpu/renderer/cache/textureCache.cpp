@@ -3311,7 +3311,8 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	}
 	// Use the canonical buffer and its normal GPU-write tracking. No CPU shadow of the
 	// clear value is trusted. Acquiring it may upload/submit, so hold no texture lock.
-	auto [buffer, offset] = m_buffer_cache.ObtainBuffer(range.address, range.size, true, false);
+	auto [buffer, offset] = m_buffer_cache.ObtainBuffer(m_scheduler.CommitterTarget(),
+	                                                    range.address, range.size, true, false);
 	if (buffer == nullptr) {
 		return Event::DccFallbackUnsupported;
 	}
@@ -5853,8 +5854,8 @@ void BufferCache::PreserveImagesForGpuWrite(BufferId id, uint64_t vaddr, uint64_
 		// Own the moved range exactly like a writable binding: upload its CPU-dirty pages (bytes
 		// the image download may not cover keep their guest values), take the tracker pages
 		// under their locks, then overwrite the image's bytes with its native contents.
-		(void)SynchronizeBuffer(buffer, range.address, range.size, true, false, nullptr,
-		                        "image-writeback");
+		(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), buffer, range.address, range.size,
+		                        true, false, nullptr, "image-writeback");
 		uint64_t copied     = 0;
 		uint64_t image_size = 0;
 		{

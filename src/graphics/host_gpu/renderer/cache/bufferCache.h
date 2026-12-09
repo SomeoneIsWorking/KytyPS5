@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/recordTarget.h"
 #include "graphics/host_gpu/writeTickMap.h"
 
 #include <array>
@@ -119,13 +120,14 @@ public:
 	// default on; =0 records them at the scope end as before).
 	class UploadBatch {
 	public:
-		explicit UploadBatch(BufferCache& cache);
+		UploadBatch(BufferCache& cache, RecordTarget target);
 		~UploadBatch();
 		UploadBatch(const UploadBatch&)            = delete;
 		UploadBatch& operator=(const UploadBatch&) = delete;
 
 	private:
 		BufferCache& m_cache;
+		RecordTarget m_target;
 	};
 	// Reads use a side copy when every dirty byte they need was written by an already submitted
 	// recording (KYTY_READBACK_SIDE_COPY=0 disables it). GPU-thread reads wait for their copy in
@@ -186,8 +188,8 @@ public:
 	// packed into the shader data.
 	static void FoldReadBinding(uint64_t vaddr, uint64_t size, uint64_t offset,
 	                            const vk::DescriptorBufferInfo& descriptor, uint32_t adjustment);
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
-	                                                        bool     is_written,
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(RecordTarget target, uint64_t vaddr,
+	                                                        uint64_t size, bool is_written,
 	                                                        bool     is_texel_buffer = false,
 	                                                        BufferId id              = {});
 	// KYTY_CP_BINDING_BATCH_PREFETCH (default on, live): a CPU cache hint for the binding memo
@@ -207,9 +209,9 @@ public:
 	// A writable binding whose shader can only write `written` (sub-ranges of [vaddr, vaddr +
 	// size), e.g. from a write-range proof): the whole range is synchronized as for any binding,
 	// but only `written` becomes GPU-owned (dirty, protected, write-ticked).
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenBuffer(uint64_t vaddr, uint64_t size,
-	                                                               std::span<const GuestRange> written,
-	                                                               BufferId id = {});
+	[[nodiscard]] std::pair<Buffer*, uint64_t>
+	ObtainWrittenBuffer(RecordTarget target, uint64_t vaddr, uint64_t size,
+	                    std::span<const GuestRange> written, BufferId id = {});
 	[[nodiscard]] static bool ShaderWriteRetickEnabled();
 	// Binding preparation may submit before its draw/dispatch is recorded. Retain that
 	// command's final producer tick without expanding its GPU-dirty or protected ranges.
@@ -405,10 +407,10 @@ private:
 	// written again before any CPU access. FrameEvent WrittenSyncSkips.
 	// KYTY_WRITTEN_SYNC_SKIP_VERIFY=1|exit: such a range goes through the normal path anyway, and
 	// one that collected anything is a mismatch (WrittenSyncSkipVerifyMismatches; exit stops).
-	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
-	                                     bool is_written, bool is_texel_buffer,
-	                                     BdaSyncStats* stats = nullptr,
-	                                     const char* upload_reason = nullptr);
+	[[nodiscard]] bool SynchronizeBuffer(RecordTarget target, Buffer& buffer, uint64_t vaddr,
+	                                     uint64_t size, bool is_written, bool is_texel_buffer,
+	                                     BdaSyncStats* stats         = nullptr,
+	                                     const char*   upload_reason = nullptr);
 	// KYTY_BUFFER_RANGE_MEMO (default on; =0 off). Facts about the tracker bits of a guest range,
 	// valid while the range's MemoryTracker::RangeSignature is unchanged (no CPU-dirty, GPU-dirty,
 	// hot or readback-pending bit of the range changed since):
@@ -451,9 +453,10 @@ private:
 	// the DMA worker with the copy, or are performed here when the copy is not staged. The
 	// calling thread's deferred protections (KYTY_DEFER_PROTECTS) go with them, or are applied
 	// here first. `allow_small`: stage it even below the DMA minimum (KYTY_DEFER_PROTECTS=all).
-	[[nodiscard]] vk::Buffer StageUploadDma(vk::Buffer source, std::span<vk::BufferCopy> copies,
+	[[nodiscard]] vk::Buffer StageUploadDma(RecordTarget target, vk::Buffer source,
+	                                        std::span<vk::BufferCopy>    copies,
 	                                        std::vector<UploadHostCopy>* host_copies = nullptr,
-	                                        bool allow_small = false);
+	                                        bool                         allow_small = false);
 	// A verify-mode difference that only pages turned CPU-dirty since the lookup can cause: a race
 	// when the range's dirtying serials moved since `dirtied_before` (0: unknown, a race), a
 	// mismatch otherwise.
@@ -573,10 +576,10 @@ private:
 	std::array<BindingMemo, BindingHotMemoSlots> m_binding_hot_memo {};
 	uint64_t m_binding_hot_generation = 0;
 	bool     m_binding_hot_enabled = false;
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReadBinding(uint64_t vaddr, uint64_t size,
-	                                                             BufferId id);
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
-	                                                                 BufferId id);
+	[[nodiscard]] std::pair<Buffer*, uint64_t>
+	ObtainReadBinding(RecordTarget target, uint64_t vaddr, uint64_t size, BufferId id);
+	[[nodiscard]] std::pair<Buffer*, uint64_t>
+	ObtainReadBindingMemo(RecordTarget target, uint64_t vaddr, uint64_t size, BufferId id);
 	// KYTY_CP_COMMIT_STATS=steps: the last ObtainReadBindingMemo call was a memo hit.
 	bool m_last_read_hit = false;
 	// KYTY_DRAW_RESOLVE_DIGEST: a lookup's result (ResolveDigest::FoldBuffer).
@@ -584,9 +587,10 @@ private:
 
 	// The binding without the memo; *obtained receives the cache buffer's id (unchanged for a
 	// stream copy).
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNow(uint64_t vaddr, uint64_t size,
-	                                                           bool is_written, bool is_texel_buffer,
-	                                                           BufferId id, BufferId* obtained);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNow(RecordTarget target, uint64_t vaddr,
+	                                                           uint64_t size, bool is_written,
+	                                                           bool is_texel_buffer, BufferId id,
+	                                                           BufferId* obtained);
 	// KYTY_BINDING_LEAN_MISS (default off, live; 1, verify, exit). A read binding that missed its
 	// memo, whose range has no CPU-dirty page (the tracker's lock-free mirror, exact on this thread:
 	// only it clears those bits) while its signature is still the one read before the memo lookup,
@@ -597,13 +601,14 @@ private:
 	// RecordBinding's several queries and signatures. Anything else takes the normal path.
 	// verify: the normal path runs as well and decides the binding; a different buffer or offset
 	// while the signature is unchanged is a mismatch (BindingLeanMissVerifyMismatches; exit stops).
-	[[nodiscard]] bool TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
-	                                   uint64_t before, BufferId id,
+	[[nodiscard]] bool TryLeanReadMiss(RecordTarget target, uint64_t vaddr, uint64_t size,
+	                                   uint64_t epoch, uint64_t before, BufferId id,
 	                                   std::pair<Buffer*, uint64_t>& result);
 	void RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
 	                   const std::pair<Buffer*, uint64_t>& result, BufferId id);
 	// `cross`: the hit came from another epoch (KYTY_BINDING_MEMO_CROSS_EPOCH).
-	[[nodiscard]] std::pair<Buffer*, uint64_t> VerifyBindingHit(const BindingMemo& memo,
+	[[nodiscard]] std::pair<Buffer*, uint64_t> VerifyBindingHit(RecordTarget                 target,
+	                                                            const BindingMemo&           memo,
 	                                                            std::pair<Buffer*, uint64_t> hit,
 	                                                            BufferId id, bool cross);
 	// `deferred` (KYTY_UPLOAD_DMA_HOST_COPY): guest copies with a backing alias are listed there
@@ -918,12 +923,12 @@ private:
 	int                                 m_written_epoch_mode = 0;
 	WrittenEpochTotals                  m_written_epoch_totals;
 	std::atomic_uint64_t                m_gpu_range_removals {1};
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenEpoch(uint64_t vaddr, uint64_t size,
-	                                                              std::span<const GuestRange> written,
-	                                                              bool narrowed, BufferId id);
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenBufferNow(
-	    uint64_t vaddr, uint64_t size, std::span<const GuestRange> written, BufferId id,
-	    BufferId* obtained);
+	[[nodiscard]] std::pair<Buffer*, uint64_t>
+	ObtainWrittenEpoch(RecordTarget target, uint64_t vaddr, uint64_t size,
+	                   std::span<const GuestRange> written, bool narrowed, BufferId id);
+	[[nodiscard]] std::pair<Buffer*, uint64_t>
+	ObtainWrittenBufferNow(RecordTarget target, uint64_t vaddr, uint64_t size,
+	                       std::span<const GuestRange> written, BufferId id, BufferId* obtained);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ApplyWrittenEpochHit(BufferId id, uint64_t vaddr,
 	                                                                uint64_t size,
 	                                                                std::span<const GuestRange> written,
@@ -1024,7 +1029,8 @@ private:
 		uint64_t end      = 0;
 		uint64_t position = 0;
 	};
-	[[nodiscard]] bool TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool TryDeferStreamCopy(RecordTarget target, uint8_t* mapped, uint64_t vaddr,
+	                                      uint64_t size);
 	void               PruneDeferredCopies(const CommandRecorder& recorder);
 	friend void        StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size);
 	std::vector<DeferredCopy> m_deferred;

@@ -1661,13 +1661,14 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
 	    [this](uint64_t address, uint64_t bytes) noexcept { ForgetKnownFills(address, bytes); });
 }
 
-BufferCache::UploadBatch::UploadBatch(BufferCache& cache): m_cache(cache) {
+BufferCache::UploadBatch::UploadBatch(BufferCache& cache, RecordTarget target)
+    : m_cache(cache), m_target(target) {
 	m_cache.m_upload_batch_depth++;
 }
 
 BufferCache::UploadBatch::~UploadBatch() {
 	if (--m_cache.m_upload_batch_depth == 0 && m_cache.m_scheduler.Active()) {
-		auto& command = m_cache.m_scheduler.Current();
+		auto& command = m_target.Command();
 		if (command.IsInvalid()) {
 			return;
 		}
@@ -3175,9 +3176,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	return id;
 }
 
-bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
-                                    bool is_texel_buffer, BdaSyncStats* stats,
-                                    const char* upload_reason) {
+bool BufferCache::SynchronizeBuffer(RecordTarget target, Buffer& buffer, uint64_t vaddr,
+                                    uint64_t size, bool is_written, bool is_texel_buffer,
+                                    BdaSyncStats* stats, const char* upload_reason) {
 	KYTY_GPU_OP_SITE("buffercache.upload");
 	// KYTY_TRACKER_RELAXED_QUERIES: a read-only synchronization of a range without a CPU-dirty
 	// page (hot pages are CPU-dirty too) collects and uploads nothing. Texel reads also download
@@ -3437,11 +3438,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			                                         : buffer.CpuAddress() + copies.front().dstOffset,
 			                          0, static_cast<uint32_t>(copies.size()), 0, total_size, size);
 		}
-		auto& command = m_scheduler.Current();
+		auto& command = target.Command();
 		if (UploadBatchEnabled() && !late_source) {
 			// One barrier pair per flush for all queued uploads instead of one per upload. Inside
 			// an UploadBatch scope the copy waits for the scope end (or an earlier flush point).
-			source = StageUploadDma(source, copies, &host_copies, force_dma);
+			source = StageUploadDma(target, source, copies, &host_copies, force_dma);
 			command.RequestUploadCopy(source, buffer.Handle(), copies);
 			buffer.MarkContentWritten();
 			if (m_upload_batch_depth == 0) {
@@ -3504,7 +3505,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	return false;
 }
 
-vk::Buffer BufferCache::StageUploadDma(vk::Buffer source, std::span<vk::BufferCopy> copies,
+vk::Buffer BufferCache::StageUploadDma(RecordTarget target, vk::Buffer source,
+                                       std::span<vk::BufferCopy>    copies,
                                        std::vector<UploadHostCopy>* host_copies, bool allow_small) {
 	// Staging bytes UploadCopies left to the DMA worker, written here when the copy is not
 	// staged after all (the graphics copies then read the staging ring directly).
@@ -3549,7 +3551,7 @@ vk::Buffer BufferCache::StageUploadDma(vk::Buffer source, std::span<vk::BufferCo
 		    m_staging_buffer.Mapped().data() + begin, m_staging_buffer.Mapped().data() + end);
 		auto readback = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
 		                                         vk::BufferUsageFlagBits::eTransferDst, size);
-		auto               native = m_scheduler.Current().Handle();
+		auto native   = target.Command().Handle();
 		const vk::BufferCopy copy {*ring_offset, 0, size};
 		native.copyBuffer(m_upload_dma->RingHandle(), readback->Handle(), 1, &copy);
 		vk::MemoryBarrier to_host {};
@@ -3757,23 +3759,23 @@ bool BufferCache::VerifyRelaxedSnapshot(uint64_t vaddr, uint64_t size,
 	return false;
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
-                                                       bool is_written, bool is_texel_buffer,
-                                                       BufferId id) {
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(RecordTarget target, uint64_t vaddr,
+                                                       uint64_t size, bool is_written,
+                                                       bool is_texel_buffer, BufferId id) {
 	DrawPrep::ResolveCensus::NoteBufferRead(vaddr, size);
-	auto& command = m_scheduler.Current();
+	auto& command = target.Command();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
 	}
 	const auto obtained = [&] {
 		if (!is_written && !is_texel_buffer && m_binding_memo != nullptr &&
 		    size < BindingMemoMaxSize && GuestGpu::IsGpuThread()) {
-			return ObtainReadBinding(vaddr, size, id);
+			return ObtainReadBinding(target, vaddr, size, id);
 		}
 		if (is_written && !is_texel_buffer && m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
-			return ObtainWrittenEpoch(vaddr, size, {}, false, id);
+			return ObtainWrittenEpoch(target, vaddr, size, {}, false, id);
 		}
-		return ObtainBufferNow(vaddr, size, is_written, is_texel_buffer, id, nullptr);
+		return ObtainBufferNow(target, vaddr, size, is_written, is_texel_buffer, id, nullptr);
 	}();
 	if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
 		FoldResolved(vaddr, size, obtained);
@@ -3809,12 +3811,13 @@ uint64_t WrittenRangesKey(std::span<const GuestRange> written) {
 }
 } // namespace
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uint64_t size,
+std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(RecordTarget target, uint64_t vaddr,
+                                                             uint64_t                    size,
                                                              std::span<const GuestRange> written,
                                                              bool narrowed, BufferId id) {
 	const auto full = [&](BufferId* obtained) {
-		return narrowed ? ObtainWrittenBufferNow(vaddr, size, written, id, obtained)
-		                : ObtainBufferNow(vaddr, size, true, false, id, obtained);
+		return narrowed ? ObtainWrittenBufferNow(target, vaddr, size, written, id, obtained)
+		                : ObtainBufferNow(target, vaddr, size, true, false, id, obtained);
 	};
 	auto& totals = m_written_epoch_totals;
 	if ((++totals.lookups & 0xfffu) == 0) {
@@ -4075,14 +4078,14 @@ void PrintBindingMemoStats() {
 } // namespace
 
 // KYTY_CP_COMMIT_STATS=steps: the memo lookup's time by outcome (diagnostic only).
-std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint64_t size,
-                                                            BufferId id) {
+std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(RecordTarget target, uint64_t vaddr,
+                                                            uint64_t size, BufferId id) {
 	if (!CommitStats::StepsEnabled()) [[likely]] {
-		return ObtainReadBindingMemo(vaddr, size, id);
+		return ObtainReadBindingMemo(target, vaddr, size, id);
 	}
 	m_last_read_hit   = false;
 	const auto start  = CommitStats::Now();
-	const auto result = ObtainReadBindingMemo(vaddr, size, id);
+	const auto result = ObtainReadBindingMemo(target, vaddr, size, id);
 	const bool hit    = m_last_read_hit;
 	CommitStats::AddSub(hit ? CommitStats::Sub::ReadHit : CommitStats::Sub::ReadMiss,
 	                    CommitStats::Now() - start);
@@ -4090,8 +4093,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint
 	return result;
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
-                                                                BufferId id) {
+std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(RecordTarget target, uint64_t vaddr,
+                                                                uint64_t size, BufferId id) {
 	// KYTY_BINDING_EPOCH_MEMO (bufferCache.h).
 	// KYTY_CP_BINDING_MEMO_PREFETCH (default off, live): issue the read hint before the tracker
 	// query, so its region/serial loads can overlap the random memo-line fetch. This is a CPU cache
@@ -4262,18 +4265,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 			}
 			if (m_binding_memo_verify != 0) {
 				const auto copy = memo;
-				return VerifyBindingHit(copy, hit, id, cross);
+				return VerifyBindingHit(target, copy, hit, id, cross);
 			}
 			return hit;
 		}
 	}
 	if (std::pair<Buffer*, uint64_t> lean {};
-	    g_binding_lean_miss.On() && TryLeanReadMiss(vaddr, size, epoch, before, id, lean)) {
+	    g_binding_lean_miss.On() && TryLeanReadMiss(target, vaddr, size, epoch, before, id, lean)) {
 		return lean;
 	}
 	BufferId                     obtained {};
 	BufferLookupStats::PartScope now_scope(BufferLookupStats::Part::ReadNow);
-	const auto                   result = ObtainBufferNow(vaddr, size, false, false, id, &obtained);
+	const auto result = ObtainBufferNow(target, vaddr, size, false, false, id, &obtained);
 	now_scope.Stop();
 	if (stats != nullptr) {
 		stats->slow_stream += result.first == &m_stream_buffer ? 1u : 0u;
@@ -4286,8 +4289,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, 
 	return result;
 }
 
-bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
-                                  BufferId id, std::pair<Buffer*, uint64_t>& result) {
+bool BufferCache::TryLeanReadMiss(RecordTarget target, uint64_t vaddr, uint64_t size,
+                                  uint64_t epoch, uint64_t before, BufferId id,
+                                  std::pair<Buffer*, uint64_t>& result) {
 	if (before == 0 || !m_relaxed_queries || IsBufferInvalid(id) ||
 	    !m_slot_buffers[id].IsInBounds(vaddr, size)) {
 		return false;
@@ -4310,7 +4314,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
 		// The normal path decides (and synchronizes) the binding.
 		m_binding_memo_totals.lean_verify_checks++;
 		BufferId   obtained {};
-		const auto normal = ObtainBufferNow(vaddr, size, false, false, id, &obtained);
+		const auto normal = ObtainBufferNow(target, vaddr, size, false, false, id, &obtained);
 		if (normal != result) {
 			if (m_memory_tracker.RangeSignature(vaddr, size) != before) {
 				m_binding_memo_totals.lean_verify_races++;
@@ -4405,7 +4409,8 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
 	m_binding_memo_totals.records++;
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&           memo,
+std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(RecordTarget                 target,
+                                                           const BindingMemo&           memo,
                                                            std::pair<Buffer*, uint64_t> hit,
                                                            BufferId id, bool cross) {
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoVerifyChecks);
@@ -4418,7 +4423,7 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&   
 	const bool quiet          = m_memory_tracker.RangeSignature(vaddr, size) == memo.signature;
 	const bool decides_stream = size <= CACHING_PAGESIZE && state.cpu && !state.gpu;
 	BufferId   obtained {};
-	const auto fresh = ObtainBufferNow(vaddr, size, false, false, id, &obtained);
+	const auto  fresh   = ObtainBufferNow(target, vaddr, size, false, false, id, &obtained);
 	const char* problem = nullptr;
 	bool        race    = false;
 	if (memo.kind == BindingMemoKind::Stream) {
@@ -4487,13 +4492,14 @@ void BufferCache::PruneDeferredCopies(const CommandRecorder& recorder) {
 	}
 }
 
-bool BufferCache::TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t size) {
+bool BufferCache::TryDeferStreamCopy(RecordTarget target, uint8_t* mapped, uint64_t vaddr,
+                                     uint64_t size) {
 	if (!StreamCopyDefer::Enabled() || m_range_memo_verify != 0 || m_binding_memo_verify != 0 ||
 	    !m_stream_buffer.IsCoherent() || !CpCommit::Enabled(CpCommit::Part::StreamRead) ||
 	    !GuestGpu::IsGpuThread()) {
 		return false;
 	}
-	const auto& command  = m_scheduler.Current();
+	const auto& command  = target.Command();
 	auto*       recorder = command.Recorder();
 	if (recorder == nullptr || recorder->GetMode() != CommandRecorder::Mode::Thread) {
 		return false;
@@ -4572,9 +4578,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
 	cache->m_deferred_hi   = 0;
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
-                                                          bool is_written, bool is_texel_buffer,
-                                                          BufferId id, BufferId* obtained) {
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(RecordTarget target, uint64_t vaddr,
+                                                          uint64_t size, bool is_written,
+                                                          bool is_texel_buffer, BufferId id,
+                                                          BufferId* obtained) {
 	DrawPrep::ResolveCensus::NoteAction(DrawPrep::ResolveCensus::Action::FullMiss);
 	if (!is_written && size <= CACHING_PAGESIZE) {
 		// A small read of a CPU-dirty range that is not GPU-dirty is copied into the stream buffer.
@@ -4649,7 +4656,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
 			if (mapped != nullptr && StreamDirectReadEnabled()) {
 				std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
 				read = true;
-			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
+			} else if (mapped != nullptr && TryDeferStreamCopy(target, mapped, vaddr, size)) {
 				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
 			} else if (mapped != nullptr) {
 				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
@@ -4677,7 +4684,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
-	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+	(void)SynchronizeBuffer(target, buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		PreserveImagesForGpuWrite(id, vaddr, size);
 		// Writable descriptors reserve a new version before recording their shader commands.
@@ -4697,10 +4704,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, uint64_t size,
+std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(RecordTarget target, uint64_t vaddr,
+                                                              uint64_t                    size,
                                                               std::span<const GuestRange> written,
                                                               BufferId                    id) {
-	auto& command = m_scheduler.Current();
+	auto& command = target.Command();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
 	}
@@ -4712,17 +4720,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, ui
 		}
 	}
 	const auto obtained = m_written_epoch != nullptr && GuestGpu::IsGpuThread()
-	                          ? ObtainWrittenEpoch(vaddr, size, written, true, id)
-	                          : ObtainWrittenBufferNow(vaddr, size, written, id, nullptr);
+	                          ? ObtainWrittenEpoch(target, vaddr, size, written, true, id)
+	                          : ObtainWrittenBufferNow(target, vaddr, size, written, id, nullptr);
 	if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
 		FoldResolved(vaddr, size, obtained);
 	}
 	return obtained;
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr, uint64_t size,
-                                                                 std::span<const GuestRange> written,
-                                                                 BufferId id, BufferId* obtained) {
+std::pair<Buffer*, uint64_t>
+BufferCache::ObtainWrittenBufferNow(RecordTarget target, uint64_t vaddr, uint64_t size,
+                                    std::span<const GuestRange> written, BufferId id,
+                                    BufferId* obtained) {
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
 		id = FindBuffer(vaddr, size);
 	}
@@ -4734,11 +4743,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
 	// Bytes the shader cannot write only need the upload a read binding gets. Each written range
 	// then uploads anything dirtied meanwhile and becomes GPU-owned under the same tracker locks,
 	// exactly as a whole writable binding does.
-	(void)SynchronizeBuffer(buffer, vaddr, size, false, false, nullptr, "written-binding");
+	(void)SynchronizeBuffer(target, buffer, vaddr, size, false, false, nullptr, "written-binding");
 	// Writable descriptors reserve a new version before recording their shader commands.
 	buffer.MarkContentWritten();
 	for (const auto& range: written) {
-		(void)SynchronizeBuffer(buffer, range.address, range.size, true, false, nullptr,
+		(void)SynchronizeBuffer(target, buffer, range.address, range.size, true, false, nullptr,
 		                        "written-binding");
 		PreserveImagesForGpuWrite(id, range.address, range.size);
 		if (!m_gpu_modified_ranges.Contains(range.address, range.size)) {
@@ -4774,12 +4783,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			TouchBuffer(buffer);
-			(void)SynchronizeBuffer(buffer, vaddr, size, false, false, nullptr, "image-source");
+			(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), buffer, vaddr, size, false,
+			                        false, nullptr, "image-source");
 			return {&buffer, buffer.Offset(vaddr)};
 		}
 	}
 	if (IsRegionGpuModified(vaddr, size)) {
-		return ObtainBuffer(vaddr, size, false, false);
+		return ObtainBuffer(m_scheduler.CommitterTarget(), vaddr, size, false, false);
 	}
 
 	auto [source, stage_offset] = ObtainImageStagingBuffer(size);
@@ -4823,7 +4833,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	}
 	HangTrace::ScopedGpuWriteKind trace_kind(HangTrace::GpuWriteKind::Fill);
-	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	auto [dst, dst_offset] = ObtainBuffer(m_scheduler.CommitterTarget(), vaddr, size, true, true);
 	if (preserve_images) {
 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	}
@@ -4849,7 +4859,7 @@ bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t
 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	}
 	HangTrace::ScopedGpuWriteKind trace_kind(HangTrace::GpuWriteKind::Copy);
-	auto [buffer, offset] = ObtainBuffer(vaddr, size, true, true);
+	auto [buffer, offset] = ObtainBuffer(m_scheduler.CommitterTarget(), vaddr, size, true, true);
 	if (preserve_images) {
 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	}
@@ -5017,10 +5027,12 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	}
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
-	auto [src, src_offset] = src_memory ? ObtainBuffer(src_vaddr, size, false, true, src_id)
+	auto [src, src_offset] = src_memory ? ObtainBuffer(m_scheduler.CommitterTarget(), src_vaddr,
+	                                                   size, false, true, src_id)
 	                                    : std::pair {&m_gds_buffer, src_vaddr};
 	HangTrace::ScopedGpuWriteKind trace_kind(HangTrace::GpuWriteKind::Copy);
-	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
+	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(m_scheduler.CommitterTarget(), dst_vaddr,
+	                                                   size, true, true, dst_id)
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	if (dst_memory && preserve_images) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
@@ -5029,7 +5041,8 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		// Obtaining the destination created a buffer that joined (and deleted) the source's. The
 		// deleted buffer is freed once the current tick completes, and that synchronization may
 		// already have submitted the tick the join was recorded in: copy from the joined buffer.
-		std::tie(src, src_offset) = ObtainBuffer(src_vaddr, size, false, true, BufferId {});
+		std::tie(src, src_offset) =
+		    ObtainBuffer(m_scheduler.CommitterTarget(), src_vaddr, size, false, true, BufferId {});
 		EXIT_IF(src->is_deleted);
 	}
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
@@ -5049,7 +5062,8 @@ Buffer& BufferCache::PrepareImageBytes(const RangeSet& ranges, Buffer* target) {
 	}
 	TouchBuffer(*buffer);
 	ranges.ForEach([&](uint64_t begin, uint64_t end) {
-		(void)SynchronizeBuffer(*buffer, begin, end - begin, true, false, nullptr, "image-bytes");
+		(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), *buffer, begin, end - begin, true,
+		                        false, nullptr, "image-bytes");
 	});
 	return *buffer;
 }
@@ -5710,7 +5724,7 @@ void BufferCache::VerifyBdaEpochSkip(const RangeSet& mapped_ranges) {
 	verify.verify_fault_epoch     = m_bda_synced_fault;
 	verify.verify_structure_epoch = m_bda_synced_structure;
 	{
-		const UploadBatch upload_batch(*this);
+		const UploadBatch upload_batch(*this, m_scheduler.CommitterTarget());
 		mapped_ranges.ForEach([this, &verify](uint64_t start, uint64_t end) {
 			SynchronizeBuffersInRange(start, end - start, &verify);
 		});
@@ -5835,7 +5849,7 @@ void BufferCache::SynchronizeBdaBuffersNow(const RangeSet& mapped_ranges) {
 	const bool keep_stats = collect || m_bda_hot_sync || m_bda_count_uploads;
 	{
 		// Only uploads are recorded while scanning: all of them share one barrier pair.
-		const UploadBatch upload_batch(*this);
+		const UploadBatch upload_batch(*this, m_scheduler.CommitterTarget());
 		mapped_ranges.ForEach([this, keep_stats, &stats](uint64_t start, uint64_t end) {
 			SynchronizeBuffersInRange(start, end - start, keep_stats ? &stats : nullptr);
 		});
@@ -5875,7 +5889,7 @@ bool BufferCache::SynchronizeBdaDirtied(const RangeSet& mapped_ranges) {
 	stats.hot_ranges = &found;
 	uint64_t logged  = 0;
 	{
-		const UploadBatch upload_batch(*this);
+		const UploadBatch upload_batch(*this, m_scheduler.CommitterTarget());
 		m_bda_dirtied.ForEach([&](uint64_t begin, uint64_t end) {
 			logged++;
 			mapped_ranges.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
@@ -5884,8 +5898,8 @@ bool BufferCache::SynchronizeBdaDirtied(const RangeSet& mapped_ranges) {
 		});
 		BdaSyncStats hot_stats;
 		for (const auto& range: m_bda_hot_ranges) {
-			(void)SynchronizeBuffer(m_slot_buffers[range.id], range.address, range.size, false,
-			                        false, &hot_stats);
+			(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), m_slot_buffers[range.id],
+			                        range.address, range.size, false, false, &hot_stats);
 		}
 		stats.upload_bytes += hot_stats.upload_bytes;
 		stats.upload_copies += hot_stats.upload_copies;
@@ -5921,7 +5935,7 @@ uint64_t BufferCache::VerifyBdaFullScan(const RangeSet& mapped_ranges, uint64_t 
 	verify.verify_fault_epoch     = fault_epoch;
 	verify.verify_structure_epoch = structure_epoch;
 	{
-		const UploadBatch upload_batch(*this);
+		const UploadBatch upload_batch(*this, m_scheduler.CommitterTarget());
 		mapped_ranges.ForEach([this, &verify](uint64_t start, uint64_t end) {
 			SynchronizeBuffersInRange(start, end - start, &verify);
 		});
@@ -5959,10 +5973,10 @@ bool BufferCache::SynchronizeBdaHotRanges(BdaSyncStats& stats) {
 	}
 	// A hot run that is no longer hot is synchronized like any range: a demoted page (still
 	// CPU-dirty) is uploaded and protected, a settled or re-owned one is left alone.
-	const UploadBatch upload_batch(*this);
+	const UploadBatch upload_batch(*this, m_scheduler.CommitterTarget());
 	for (const auto& range: m_bda_hot_ranges) {
-		(void)SynchronizeBuffer(m_slot_buffers[range.id], range.address, range.size, false, false,
-		                        &stats);
+		(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), m_slot_buffers[range.id],
+		                        range.address, range.size, false, false, &stats);
 	}
 	return true;
 }
@@ -5982,7 +5996,8 @@ void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size, BdaSy
 				++stats->scanned_buffers;
 				stats->buffer_id = it->second;
 			}
-			(void)SynchronizeBuffer(buffer, start, finish - start, false, false, stats);
+			(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), buffer, start, finish - start,
+			                        false, false, stats);
 		}
 	}
 }
@@ -6227,7 +6242,8 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t 
 		// dispatch has completed, so the pages become GPU-owned before anything else is recorded
 		// or read.
 		auto& buffer = m_slot_buffers[id];
-		(void)SynchronizeBuffer(buffer, start, bytes, true, false, nullptr, "bda-write");
+		(void)SynchronizeBuffer(m_scheduler.CommitterTarget(), buffer, start, bytes, true, false,
+		                        nullptr, "bda-write");
 		buffer.MarkContentWritten();
 		if (!m_gpu_modified_ranges.Contains(start, bytes)) {
 			CleanVerdict::Invalidate(start, bytes, Coherence::Source::BufferDirtyAdd);

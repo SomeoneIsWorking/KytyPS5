@@ -830,7 +830,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
 	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
 	auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
-	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+	    RecordTarget {buffer}, args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 	RebindBuffers(bindings);
 	// KYTY_REBIND_AFTER_JOIN: the bindings' lookups joined the argument buffer (or one another's).
@@ -839,8 +839,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		for (uint32_t pass = 0; pass < 4 && cache.UnregisterEpoch() != m_rebind_epoch; pass++) {
 			NoteRebindAfterJoin("indirect dispatch", nullptr);
 			m_rebind_epoch               = cache.UnregisterEpoch();
-			std::tie(args_buffer, args_offset) =
-			    cache.ObtainBuffer(args_addr, sizeof(vk::DispatchIndirectCommand), false);
+			std::tie(args_buffer, args_offset) = cache.ObtainBuffer(
+			    RecordTarget {buffer}, args_addr, sizeof(vk::DispatchIndirectCommand), false);
 			EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 			RebindBuffers(bindings);
 		}

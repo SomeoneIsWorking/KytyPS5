@@ -320,10 +320,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const bool narrowed = resource.written && written_ranges != nullptr;
 	const bool sync_images = SyncsImageAliases(resource);
 	const auto lookup_start = BufferLookupStats::Now();
-	auto [buffer, offset] =
-	    narrowed ? context.GetBufferCache().ObtainWrittenBuffer(address, size, *written_ranges, id)
-	             : context.GetBufferCache().ObtainBuffer(address, size, resource.written,
-	                                                     sync_images, id);
+	auto [buffer, offset] = narrowed ? context.GetBufferCache().ObtainWrittenBuffer(
+	                                       context.GetCommandScheduler().CommitterTarget(), address,
+	                                       size, *written_ranges, id)
+	                                 : context.GetBufferCache().ObtainBuffer(
+	                                       context.GetCommandScheduler().CommitterTarget(), address,
+	                                       size, resource.written, sync_images, id);
 	if (lookup_start != 0) {
 		// KYTY_BUFFER_LOOKUP_STATS.
 		const auto outcome = BufferLookupStats::TakeOutcome();
@@ -2413,7 +2415,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	auto& write_scratch = ThreadWriteRangeScratch();
 	bool  write_ranges_evaluated = false;
 	// All bindings' uploads share one barrier pair (KYTY_UPLOAD_BATCH).
-	const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache());
+	const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache(),
+	                                            m_context.GetCommandScheduler().CommitterTarget());
 	// KYTY_CP_BINDING_BATCH_PREFETCH: the memo slots of every read binding first, so their cache
 	// misses overlap (a hint only; the lookups below are unchanged).
 	BufferLookupStats::PartScope prefetch_scope(BufferLookupStats::Part::Prefetch);
@@ -2783,7 +2786,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	// after image identities are final; attachment layout transitions follow buffer alias copies.
 	// The uploads of every stage share one barrier pair (KYTY_UPLOAD_BATCH).
 	{
-		const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache());
+		const BufferCache::UploadBatch upload_batch(
+		    m_context.GetBufferCache(), m_context.GetCommandScheduler().CommitterTarget());
 		// KYTY_REBIND_AFTER_JOIN: the count the draw checks after its per-draw ranges.
 		m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
 		for (auto* stage: stages) {
