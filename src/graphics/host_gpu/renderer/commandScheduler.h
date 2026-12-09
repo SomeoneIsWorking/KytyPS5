@@ -117,12 +117,23 @@ public:
 	// an op (an indirect multi-draw's per-record draw index).
 	[[nodiscard]] HW::Shader* BoundShaders() const noexcept { return m_command.m_shaders; }
 
+	// A resolver runner (docs/PARALLEL-RESOLVER.md 5.14) encodes into its unit's private
+	// CommandBuffer, never into this scheduler's recording: CheckActive, Current and
+	// CommitterTarget stop the emulator on a thread inside a RunnerScope.
+	class RunnerScope {
+	public:
+		RunnerScope() noexcept { t_runner = true; }
+		~RunnerScope() { t_runner = false; }
+		KYTY_CLASS_NO_COPY(RunnerScope);
+	};
+	[[nodiscard]] static bool IsRunnerThread() noexcept { return t_runner; }
+
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	// The committer's recording, for callers outside a resolver op. Unlike Current() it does not
 	// check that a recording is open: the wrapper is the same one across recordings.
-	[[nodiscard]] RecordTarget     CommitterTarget() noexcept { return RecordTarget {m_command}; }
+	[[nodiscard]] RecordTarget     CommitterTarget();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	// KYTY_EOP_TIMESTAMPS=gpu: the guest timestamp query ring; null in record mode.
 	[[nodiscard]] EopTimestampRing* GuestTimestamps() const noexcept { return m_eop_timestamps.get(); }
@@ -173,6 +184,8 @@ private:
 	};
 
 	enum class OperationState { Open, Draining, Closed };
+
+	static inline thread_local bool t_runner = false;
 
 	struct PendingOperation {
 		Common::UniqueFunction<void> callback;

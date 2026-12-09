@@ -608,13 +608,21 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 
 void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
-	// Draw-prep workers only prepare; recording belongs to the GPU thread.
+	// Draw-prep workers only prepare and runners record privately; this recording is the
+	// committer's.
 	EXIT_IF(DrawPrep::IsWorkerThread());
+	EXIT_IF(IsRunnerThread());
 }
 
 CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
+	EXIT_IF(IsRunnerThread());
 	return m_command;
+}
+
+RecordTarget CommandScheduler::CommitterTarget() {
+	EXIT_IF(IsRunnerThread());
+	return RecordTarget {m_command};
 }
 
 CommandBuffer& CommandScheduler::BeginCommand() {

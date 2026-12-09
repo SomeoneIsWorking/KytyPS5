@@ -54315,6 +54315,24 @@ void CheckImageTransitionState(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// CommandScheduler::RunnerScope marks only its own thread, and only while it
+// lives.
+void CheckRunnerRole() {
+  constexpr const char *name = "RunnerRole";
+  bool inside = false;
+  bool other = true;
+  std::thread runner([&] {
+    const CommandScheduler::RunnerScope scope;
+    inside = CommandScheduler::IsRunnerThread();
+    std::thread([&] { other = CommandScheduler::IsRunnerThread(); }).join();
+  });
+  runner.join();
+  Require(name, "scope",
+          inside && !other && !CommandScheduler::IsRunnerThread(),
+          "the runner role leaked to another thread or past its scope");
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // Image::TryReadState against the committer's writes: every snapshot a reader thread takes while
 // the state changes is a state that was written (docs/PARALLEL-RESOLVER.md 5.6).
 void CheckImageStateSnapshot(RenderContext &renderer) {
@@ -59271,6 +59289,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
+    CheckRunnerRole();
     VulkanHarness vulkan;
     vulkan.CheckSchedulerTimeline();
     vulkan.CheckSchedulerReadyOperations();
