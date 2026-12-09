@@ -615,19 +615,22 @@ void CommandScheduler::CheckActive() const {
 	EXIT_IF(IsRunnerThread());
 }
 
+void CommandScheduler::NoteRole(const std::source_location& site) {
+	EXIT_IF(IsRunnerThread());
+	ResolverProbe::NoteCommitterPath(site);
+}
+
 CommandBuffer& CommandScheduler::Current(const std::source_location& site) {
 	EXIT_IF(m_command.IsInvalid());
-	EXIT_IF(IsRunnerThread());
-	if (ResolverProbe::Armed()) [[unlikely]] {
-		ResolverProbe::NoteCommitterPath(site);
+	if (t_role != 0) [[unlikely]] {
+		NoteRole(site);
 	}
 	return m_command;
 }
 
 RecordTarget CommandScheduler::CommitterTarget(const std::source_location& site) {
-	EXIT_IF(IsRunnerThread());
-	if (ResolverProbe::Armed()) [[unlikely]] {
-		ResolverProbe::NoteCommitterPath(site);
+	if (t_role != 0) [[unlikely]] {
+		NoteRole(site);
 	}
 	return RecordTarget {m_command};
 }

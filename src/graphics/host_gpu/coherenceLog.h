@@ -104,7 +104,10 @@ public:
 	};
 	class Scope {
 	public:
-		explicit Scope(AppendSink& sink) noexcept { t_current = &sink; }
+		explicit Scope(AppendSink& sink) noexcept {
+			g_used.store(true, std::memory_order_relaxed);
+			t_current = &sink;
+		}
 		~Scope() { t_current = nullptr; }
 		Scope(const Scope&)            = delete;
 		Scope& operator=(const Scope&) = delete;
@@ -115,6 +118,8 @@ public:
 private:
 	friend class Log;
 
+	// Keeps the thread-local read off appends until a sink was ever installed.
+	inline static std::atomic<bool>        g_used {false};
 	inline static thread_local AppendSink* t_current = nullptr;
 	std::vector<Entry>                     m_entries;
 };
@@ -142,7 +147,8 @@ public:
 		                               source == Source::ImageGpuModified ||
 		                               source == Source::PublicationBegin);
 		const auto generation = m_generation.fetch_add(1, std::memory_order_seq_cst) + 1u;
-		if (AppendSink::t_current != nullptr) [[unlikely]] {
+		if (AppendSink::g_used.load(std::memory_order_relaxed) && AppendSink::t_current != nullptr)
+		    [[unlikely]] {
 			AppendSink::t_current->m_entries.push_back({this, generation, source});
 		}
 		auto&      entry      = m_entries[generation & (Capacity - 1u)];
