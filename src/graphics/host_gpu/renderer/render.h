@@ -1208,7 +1208,8 @@ private:
 	// `site` names the caller's stage and table kind; it only selects the entry checked first.
 	// *fresh (optional): set when the returned range was allocated by this call (no earlier upload
 	// of the current recording had these bytes), i.e. no descriptor written before refers to it.
-	[[nodiscard]] vk::DescriptorBufferInfo UploadShaderData(std::span<const uint32_t> data,
+	[[nodiscard]] vk::DescriptorBufferInfo UploadShaderData(RecordTarget              record_target,
+	                                                        std::span<const uint32_t> data,
 	                                                        uint32_t site, bool* fresh = nullptr);
 	// Descriptor set for a layout beyond maxPushDescriptors: reused or written, then bound.
 	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).

@@ -839,7 +839,7 @@ struct RenderExecutorTestAccess {
   // KYTY_UPLOAD_DEDUP / KYTY_UPLOAD_DEDUP_TABLE.
   static vk::DescriptorBufferInfo UploadShaderData(RenderExecutor &executor,
                                                    std::span<const uint32_t> data, uint32_t site) {
-    return executor.UploadShaderData(data, site);
+    return executor.UploadShaderData(Target(executor), data, site);
   }
 
   static auto PrepareGraphicsBindings(RenderExecutor &executor,
