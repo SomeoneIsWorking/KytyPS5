@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/resolverProbe.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
@@ -1925,10 +1926,14 @@ void Engine::Commit(Slot& slot) {
 	executor.m_in_engine_commit = true;
 	CommitStats::StepMark(CommitStats::Step::BindRegs);
 	CommitStats::StepMark(CommitStats::Step::Calib);
-	if (slot.kind == DrawKind::Index) {
-		executor.DrawIndex(slot.submit_id, scheduler.Current(), slot.index_args);
-	} else {
-		executor.DrawAuto(slot.submit_id, scheduler.Current(), slot.auto_args);
+	auto& command = scheduler.Current();
+	{
+		const ResolverProbe::DrawScope probe;
+		if (slot.kind == DrawKind::Index) {
+			executor.DrawIndex(slot.submit_id, command, slot.index_args);
+		} else {
+			executor.DrawAuto(slot.submit_id, command, slot.auto_args);
+		}
 	}
 	if (!executor.m_binding_plan_active) {
 		ResolveCensus::NoteSerial(ResolveCensus::Serial::NoPlan);
