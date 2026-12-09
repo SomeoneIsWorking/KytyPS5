@@ -17,7 +17,6 @@
 #include "graphics/host_gpu/renderer/eopTimestamps.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
-#include "graphics/host_gpu/renderer/resolverProbe.h"
 #include "graphics/host_gpu/watchdogSubmit.h"
 
 #include <algorithm>
@@ -615,23 +614,14 @@ void CommandScheduler::CheckActive() const {
 	EXIT_IF(IsRunnerThread());
 }
 
-void CommandScheduler::NoteRole(const std::source_location& site) {
-	EXIT_IF(IsRunnerThread());
-	ResolverProbe::NoteCommitterPath(site);
-}
-
-CommandBuffer& CommandScheduler::Current(const std::source_location& site) {
+CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
-	if (t_role != 0) [[unlikely]] {
-		NoteRole(site);
-	}
+	EXIT_IF(IsRunnerThread());
 	return m_command;
 }
 
-RecordTarget CommandScheduler::CommitterTarget(const std::source_location& site) {
-	if (t_role != 0) [[unlikely]] {
-		NoteRole(site);
-	}
+RecordTarget CommandScheduler::CommitterTarget() {
+	EXIT_IF(IsRunnerThread());
 	return RecordTarget {m_command};
 }
 

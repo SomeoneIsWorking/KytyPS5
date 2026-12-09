@@ -24,9 +24,6 @@ class Engine;
 namespace CpSeq {
 class Verifier;
 class Sequencer;
-namespace ParallelResolver {
-class Verifier;
-} // namespace ParallelResolver
 struct Intake;
 struct RegisterState;
 } // namespace CpSeq
@@ -546,11 +543,6 @@ private:
 
 	// ---- P3b, thread mode ----
 	CpSeq::Sequencer* m_sequencer = nullptr;
-	// KYTY_PARALLEL_RESOLVER=verify (parallelResolver.h): the runner and the committer's checks.
-	struct ParallelDeleter {
-		void operator()(CpSeq::ParallelResolver::Verifier* verifier) const noexcept;
-	};
-	std::unique_ptr<CpSeq::ParallelResolver::Verifier, ParallelDeleter> m_parallel;
 	// Front (sequencer thread): a sync-epoch fence packet was parsed since the last op; the
 	// barrier epoch (bumped after every lockstep wait, CheckCommandBytes); CP writes emitted but
 	// maybe not executed yet (range, op sequence).

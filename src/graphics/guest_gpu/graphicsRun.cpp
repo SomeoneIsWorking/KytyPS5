@@ -17,7 +17,6 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
 #include "graphics/guest_gpu/command_processor/cpSequencer.h"
-#include "graphics/guest_gpu/command_processor/parallelResolver.h"
 #include "graphics/guest_gpu/command_processor/unitCensus.h"
 #include "graphics/guest_gpu/command_processor/cpVerify.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
@@ -816,11 +815,6 @@ void CommandProcessor::OpStreamDeleter::operator()(CpSeq::OpStream* stream) cons
 }
 
 void CommandProcessor::VerifierDeleter::operator()(CpSeq::Verifier* verifier) const noexcept {
-	delete verifier;
-}
-
-void CommandProcessor::ParallelDeleter::operator()(
-    CpSeq::ParallelResolver::Verifier* verifier) const noexcept {
 	delete verifier;
 }
 
@@ -5017,7 +5011,6 @@ void CommandProcessor::AttachSequencer(CpSeq::Sequencer* sequencer) {
 	EXIT_IF(sequencer == nullptr || m_sequencer != nullptr || IsAsyncComputeQueue());
 	m_sequencer  = sequencer;
 	m_front_mode = FrontMode::Thread;
-	m_parallel.reset();
 	m_ops.reset(new CpSeq::OpStream(OpRingBytes()));
 	m_ops->SetSpinNs(CpSeq::SequencerSpinNs());
 	// The draw-prep engine's producer is the sequencer from now on: create it before either
@@ -5027,21 +5020,12 @@ void CommandProcessor::AttachSequencer(CpSeq::Sequencer* sequencer) {
 	    DrawPrep::GetMode() != DrawPrep::Mode::Off) {
 		std::printf("Kyty CP sequencer: KYTY_DRAW_PREP=inline prepares on the resolver\n");
 	}
-	if (CpSeq::ParallelResolver::VerifyEnabled()) {
-		if (m_draw_prep != nullptr && m_draw_prep->Parallel()) {
-			m_parallel.reset(
-			    new CpSeq::ParallelResolver::Verifier(*m_ops, *m_sequencer, *m_draw_prep, m_renderer));
-		} else {
-			std::printf("Kyty parallel resolver: verify needs KYTY_DRAW_PREP=parallel; off\n");
-		}
-	}
 }
 
 void CommandProcessor::DetachSequencer() {
 	EXIT_IF(m_front_mode != FrontMode::Thread || m_sequencer == nullptr);
 	CpSeq::OpView view;
 	EXIT_IF(m_ops->Peek(view)); // every op executed
-	m_parallel.reset();
 	m_front_mode = FrontMode::Direct;
 	m_sequencer  = nullptr;
 	m_pending_writes.clear();
@@ -5158,10 +5142,6 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
 	if (m_epoch_pending) {
 		flags |= CpSeq::FlagAdvanceEpoch;
 		m_epoch_pending = false;
-	}
-	if (kind == CpSeq::OpKind::WaitRegMem &&
-	    IsSelfLabelWait(*static_cast<const CpSeq::WaitRegMemOp*>(payload))) {
-		flags |= CpSeq::FlagSelfLabelWait;
 	}
 	uint64_t begin = 0;
 	uint64_t end   = 0;
@@ -6018,9 +5998,6 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			m_resolver_packets = 0;
 			m_retry_op         = 0;
 			CpSeq::UnitCensus::NoteBoundary(CpSeq::UnitCensus::Start::Submission);
-			if (m_parallel != nullptr) [[unlikely]] {
-				m_parallel->Boundary(sequence, true);
-			}
 			if (begin.state != 0) {
 				auto* state = reinterpret_cast<CommandProcessor*>(begin.state);
 				if (begin.verify != 0) {
@@ -6039,9 +6016,6 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		}
 		if (kind == CpSeq::OpKind::StreamEnd) {
 			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
-			if (m_parallel != nullptr) [[unlikely]] {
-				m_parallel->Boundary(sequence, false);
-			}
 			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
 				m_verifier->Finish();
 			}
@@ -6052,9 +6026,6 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		}
 		if (kind == CpSeq::OpKind::Handoff) {
 			EXIT_IF(view.As<CpSeq::HandoffOp>().submission != submission);
-			if (m_parallel != nullptr) [[unlikely]] {
-				m_parallel->Boundary(sequence, false);
-			}
 			m_ops->Pop();
 			sequencer.NoteExecuted(sequence + 1u);
 			handoff = true;
@@ -6112,13 +6083,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		}
 		CommitStats::StepMark(CommitStats::Step::GapLoop);
 		CpSeq::UnitCensus::NoteOp(kind);
-		if (m_parallel != nullptr) [[unlikely]] {
-			m_parallel->BeforeOp(view);
-		}
 		const auto result = ExecuteOp(kind, view.payload, view.data);
-		if (m_parallel != nullptr) [[unlikely]] {
-			m_parallel->AfterOp(view);
-		}
 		m_executing       = false;
 		if (snapshot != nullptr) {
 			GetScheduler().RestoreRegisters(previous);
@@ -6148,9 +6113,6 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		unit_open = !CpSeq::IsLockstep(kind) && kind != CpSeq::OpKind::Flip;
 		if (!unit_open) {
 			CpSeq::UnitCensus::NoteOrderingOp(kind);
-			if (m_parallel != nullptr) [[unlikely]] {
-				m_parallel->Boundary(sequence, (header.flags & CpSeq::FlagSelfLabelWait) != 0);
-			}
 		}
 		sequencer.NoteExecuted(sequence + 1u);
 		execution.m_made_progress = true;

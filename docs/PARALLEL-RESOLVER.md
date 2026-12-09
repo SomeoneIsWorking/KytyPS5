@@ -1,9 +1,9 @@
 # Parallel resolver: design
 
-Status: design; stage 0's unit counters (`KYTY_CP_UNIT_CENSUS`) and its restructure exist; stage 1's
-verify mode (`KYTY_PARALLEL_RESOLVER=verify`) exists as a decision-journal runner without a private
-recording and measured h ≈ 0.05, under the 0.3 checkpoint, so work stops there (section 9,
-"Stage 1 as built"). Code references are to `astrobot` at d644d781. Paths
+Status: stopped after stage 1. Stage 0's unit counters (`KYTY_CP_UNIT_CENSUS`) and its
+restructure exist; stage 1 measured h about 0.05 and whole-unit adoption h' 0.002-0.003, under the
+0.3 checkpoint, and its code was removed (section 9, "Stage 1 result"). Stages 2-5 below are the
+design as it stood, not planned work. Code references are to `astrobot` at d644d781. Paths
 are shortened: `cp/` is `src/graphics/guest_gpu/command_processor/`, `gfx/` is
 `src/graphics/guest_gpu/`, `r/` is `src/graphics/host_gpu/renderer/`, `hg/` is
 `src/graphics/host_gpu/`. "Guess" marks every number or claim not read from code or a profile.
@@ -852,55 +852,22 @@ count (native-path uses, hot-page touches, occlusion use, CP-written ranges read
   ns per draw (gives o), validation cost (gives a), verify mismatches (must be 0).
 - Risk: low; it ships off by default and adds no GPU-visible change.
 
-#### Stage 1 as built (2026-12-09)
+#### Stage 1 result (2026-12-09; code removed)
 
-`KYTY_PARALLEL_RESOLVER=verify` (`cp/parallelResolver.h`, off by default; needs
-`KYTY_DRAW_PREP=parallel` and the sequencer thread). What exists:
+Stage 1 was built as a verify-only runner (fork 397fee68..12a6f2b1, documented at 6bd50a2a) and
+removed after its measurements. One runner thread followed the op ring and read prepared draw-prep
+slots ahead of the committer. Per draw of a speculable unit (submission start or after a
+self-label wait) it journaled the coherence and structure log generations, the pipeline
+generation, and the buffer ids and signatures of the planned ranges. It recorded nothing: no
+private command buffer, fragment or overlay, so no stream compare, and its ns per draw is the
+journal's cost, not a resolution's (it does not give o). The committer validated each journal
+against the logs, signatures and pipeline generation, watched the serial resolution for
+committer-only paths, registrations, lookup side effects and preparation fallbacks, and compared
+buffer identity. h is adopted prefix draws over all draws; h' is draws in units without a failure.
+Per-page buffer structure versions (5.2) were not needed: lookups were checked by range against
+the structure log.
 
-- **Unit table.** The sequencer marks a `WAIT_REG_MEM` that `IsSelfLabelWait` passes with
-  `FlagSelfLabelWait` (`cpOps.h`). Speculable units start at `StreamBegin` or after such a wait;
-  every other lockstep op, flip, handoff and stream end ends speculation.
-- **Runner.** One thread (`ResolverRunner`, `CommandScheduler::RunnerScope`) follows the op ring
-  with `CpSeq::OpFollower` (copies a record, keeps it only if the consumer had not released it) and
-  reads each published draw's prepared window slot with `DrawPrep::Engine::ReadAhead`
-  (`Window::BeginRead`/`EnterCommit`, a Dekker handshake with the commit of the head). Per draw it
-  journals the coherence and structure log generations, the plan's pipeline generation, and for
-  every planned V# range its own `FindBufferShared` (under the buffer cache's reader epochs) and
-  `CleanSignature`. It stops a unit at an unpublished draw, a failed preparation or missing plan,
-  an image binding without a memo tag, a range without a buffer, an indirect draw, a dispatch or a
-  `DMA_DATA`.
-- **Committer.** Before each draw of a speculable unit it validates the runner's journal: no
-  structure-log or coherence-log entry over the journaled ranges since the runner read them, other
-  than the unit's own (`Coherence::AppendSink` records what the committer appends while it executes
-  the unit's adopted prefix; the overlay of section 4 would hold them); unchanged signatures and
-  pipeline generation. Then it watches the serial resolution (`CommandScheduler::WatchScope` from
-  the draw root, `DrawPrep::Engine::Commit`; `ResolverProbe` keeps the hits) and fails the draw if
-  it called `CommandScheduler::Current` or
-  `CommitterTarget` (the S paths), registered or unregistered a buffer or image, had texture-lookup
-  side effects, a stale texture memo entry or a preparation fallback. The first failure ends the
-  unit's adoptable prefix; later draws are still validated on their own (the `per draw` counts),
-  with the failed draws' appends counted as foreign.
-- **Verify mismatch.** A draw whose journal held but whose serial buffer lookup differs from the
-  runner's is a mismatch (a missed structure entry).
-- **Conforms.** `ResolverProbe` keeps, per image, the op that last wrote its state; an image whose
-  state the committer wrote after the runner began the unit (`Sequencer::Executed` at the runner's
-  unit start) counts one conform at its first touch in the unit. Units after a wait that start with
-  a rendering instance open count as open recordings (section 7.4, stage 5's stitching).
-- **Lines.** `ParallelResolver 10s:` every 10 s at a unit boundary, `ParallelResolver total:` at
-  the CP replay's end and when the verifier ends, with the top committer-path call sites.
-  h is adopted (prefix) draws over all draws; h' (stage 2) is draws in units without a failure.
-
-What it is not, against section 8: the runner records nothing. It has no private `CommandBuffer`,
-fragment, overlay or write log, so the encoded-stream, effects and end-state comparisons do not
-exist; a mismatch compares only buffer identity. Its ns per draw is the journal's cost, not a
-resolution's, so it does not give o. Its lead over the committer is bounded by the draw-prep window
-(`KYTY_DRAW_PREP_WINDOW`), so h is measured at the lag the lines report, shorter than stage 2's
-one unit. Image lookups count as speculable when the serial lookup had no side effects (the
-condition `TryRepeatLookup`'s verify mode checks), not when a repeat record proved them. Per-page
-buffer structure versions (5.2) are not needed for it: the runner's lookups are checked by range
-against `g_structure_log`, as draw resolution's are.
-
-Results, aerial-4 CP replay (2026-12-09, PC, `KYTY_IDLE_FLUSH_DRAWS=0`, release preset). Op digest
+Aerial-4 CP replay (PC, `KYTY_IDLE_FLUSH_DRAWS=0`, release preset). Op digest
 `3f6b09863474f605` and resolution digest `4486fe6a394e5209` with the mode on and off; 0
 mismatches.
 
@@ -923,18 +890,32 @@ image-lookup 12, structure 5, own-structure 1. Per draw, past the first failure:
 52256, late 17525, buffer-miss 6373, image-miss 4201, structure 2640, signature 1534,
 image-lookup 1057, coherence 679 (cpu writes 625). With the longer lead the per-draw failures
 move to state the committer changed meanwhile: structure 20642, coherence 9804, signature 12436,
-buffer-miss 17969. `KYTY_CP_WAIT_JOURNAL=1` changes nothing here (one self-label wait passed).
+buffer-miss 17969.
+
+In the game (batch `resolver-stage1`, one hidden run, `KYTY_DRAW_PREP=parallel`,
+`KYTY_IDLE_FLUSH_DRAWS=0`), last in-level 10 s windows: h 0.041-0.072, h' 0.002, mismatches 0.
+Per draw: 55-61 % unjournaled and 28-29 % late (the runner, 30-35 ops behind the committer, had
+not reached them), 13-14 % held, and 3.0-3.5 % failed on a real change (image lookup and miss,
+signature, coherence, image memo, indirect). Of the draws the runner reached in time, 79-82 %
+held. Runner 456-549 ns per draw, validation 70-85 ns per draw. With the lead raised
+(`KYTY_DRAW_PREP_WINDOW=1024`, batch `resolver-stage1-w1024`, lag 976-1014 ops): h 0.068-0.083,
+h' 0.002, mismatches 0; of the draws the runner reached, about 60 % held, coherence failures
+(bytes the CP or GPU wrote in between) took 31 %, image misses and lookups 7 %, signatures 3-8 %.
 
 CP bench (`KYTY_CP_RECORDER_BENCH_SHAPE=game`, release preset, mode off), CP instructions per
 draw, lowest per run, five interleaved runs against 5383b4f9: 14012-14034 against 13973-13991,
-about 40 (0.3 %) more and outside spread. With `KYTY_DRAW_PREP=inline`, where the CP thread does
-all the preparation and never waits for a worker, 33841-33864 against 33824-33850, within
-spread: the resolver's own work is unchanged, and the difference is in the parallel path, where
-the CP's instructions include its waits for prepared slots. Not attributed further.
+about 40 (0.3 %) more and outside spread; with `KYTY_DRAW_PREP=inline` within spread, so the
+difference was in the parallel path's waits for prepared slots.
 
-Verdict: h is about 0.05 and h' 0.003, far under the 0.3 checkpoint (issue 0005), so the work
-stops at stage 1. Most units fail at their first draw; at a lead that stage 2 needs, fewer than
-one draw in five holds on its own.
+Verdict: whole units almost never hold (h' 0.002-0.003) at either lead, far under the 0.3
+checkpoint (issue 0005), so stage 2 (whole-unit adoption) cannot pay and prefix adoption (stage 3)
+would adopt under 0.1 of the draws. A short lead leaves most draws unreached; a long lead turns
+them into coherence and structure failures. The work stops after stage 1; stage 0's restructure
+stays, and stage 1's runner, probes, op follower and read-ahead were removed. After the removal
+(stage 0 plus bec7ce6d, draws opening rendering on their own command buffer): aerial-4 op digest
+`3f6b09863474f605` and resolution digest `4486fe6a394e5209`; CP bench, lowest per run, five
+interleaved runs: 13945-13963 against 5383b4f9 13972-13978, about 25 fewer, the one code
+difference from 5383b4f9 being bec7ce6d.
 
 ### Stage 2: adopt whole units, one runner
 

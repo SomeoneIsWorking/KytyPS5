@@ -9,7 +9,6 @@
 #include <cstring>
 #include <span>
 #include <thread>
-#include <vector>
 
 #include "graphics/host_gpu/gpuTouchedPages.h"
 
@@ -91,39 +90,6 @@ struct CheckOutcome {
 	uint64_t    entries         = 0; // entries examined
 };
 
-class Log;
-
-// Generations this thread appends while a sink is installed: the parallel resolver's committer
-// tells its own writes in a speculated unit from other threads' (docs/PARALLEL-RESOLVER.md 8).
-class AppendSink {
-public:
-	struct Entry {
-		const Log* log        = nullptr;
-		uint64_t   generation = 0;
-		Source     source     = Source::Universe;
-	};
-	class Scope {
-	public:
-		explicit Scope(AppendSink& sink) noexcept {
-			g_used.store(true, std::memory_order_relaxed);
-			t_current = &sink;
-		}
-		~Scope() { t_current = nullptr; }
-		Scope(const Scope&)            = delete;
-		Scope& operator=(const Scope&) = delete;
-	};
-	[[nodiscard]] std::vector<Entry>&       Entries() noexcept { return m_entries; }
-	[[nodiscard]] const std::vector<Entry>& Entries() const noexcept { return m_entries; }
-
-private:
-	friend class Log;
-
-	// Keeps the thread-local read off appends until a sink was ever installed.
-	inline static std::atomic<bool>        g_used {false};
-	inline static thread_local AppendSink* t_current = nullptr;
-	std::vector<Entry>                     m_entries;
-};
-
 class Log {
 public:
 	static constexpr uint64_t Capacity = uint64_t {1} << 14u;
@@ -147,10 +113,6 @@ public:
 		                               source == Source::ImageGpuModified ||
 		                               source == Source::PublicationBegin);
 		const auto generation = m_generation.fetch_add(1, std::memory_order_seq_cst) + 1u;
-		if (AppendSink::g_used.load(std::memory_order_relaxed) && AppendSink::t_current != nullptr)
-		    [[unlikely]] {
-			AppendSink::t_current->m_entries.push_back({this, generation, source});
-		}
 		auto&      entry      = m_entries[generation & (Capacity - 1u)];
 		// Slots are written in turn: the writer of this lap waits until the previous lap's writer
 		// of the slot has published (the slot starts at 0), so two writers never interleave on

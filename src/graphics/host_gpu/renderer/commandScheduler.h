@@ -14,7 +14,6 @@
 #include <memory>
 #include <mutex>
 #include <queue>
-#include <source_location>
 #include <thread>
 #include <vector>
 
@@ -123,39 +122,18 @@ public:
 	// CommitterTarget stop the emulator on a thread inside a RunnerScope.
 	class RunnerScope {
 	public:
-		RunnerScope() noexcept { t_role |= RoleRunner; }
-		~RunnerScope() { t_role &= ~RoleRunner; }
+		RunnerScope() noexcept { t_runner = true; }
+		~RunnerScope() { t_runner = false; }
 		KYTY_CLASS_NO_COPY(RunnerScope);
 	};
-	[[nodiscard]] static bool IsRunnerThread() noexcept { return (t_role & RoleRunner) != 0; }
-	// The committer's resolution of a draw the parallel resolver's verify mode watches: Current
-	// and CommitterTarget report their call site to ResolverProbe.
-	class WatchScope {
-	public:
-		explicit WatchScope(bool watched) noexcept: m_watched(watched) {
-			if (m_watched) [[unlikely]] {
-				t_role |= RoleWatched;
-			}
-		}
-		~WatchScope() {
-			if (m_watched) [[unlikely]] {
-				t_role &= ~RoleWatched;
-			}
-		}
-		KYTY_CLASS_NO_COPY(WatchScope);
-
-	private:
-		bool m_watched;
-	};
+	[[nodiscard]] static bool IsRunnerThread() noexcept { return t_runner; }
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
-	// `site`: where a committer-only path asks (ResolverProbe, KYTY_PARALLEL_RESOLVER=verify).
-	CommandBuffer& Current(const std::source_location& site = std::source_location::current());
+	CommandBuffer&                 Current();
 	// The committer's recording, for callers outside a resolver op. Unlike Current() it does not
 	// check that a recording is open: the wrapper is the same one across recordings.
-	[[nodiscard]] RecordTarget
-	CommitterTarget(const std::source_location& site = std::source_location::current());
+	[[nodiscard]] RecordTarget     CommitterTarget();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	// KYTY_EOP_TIMESTAMPS=gpu: the guest timestamp query ring; null in record mode.
 	[[nodiscard]] EopTimestampRing* GuestTimestamps() const noexcept { return m_eop_timestamps.get(); }
@@ -207,11 +185,7 @@ private:
 
 	enum class OperationState { Open, Draining, Closed };
 
-	static constexpr uint8_t RoleRunner  = 1u;
-	static constexpr uint8_t RoleWatched = 2u;
-	// One thread-local read on Current's path for both roles.
-	static inline thread_local uint8_t t_role = 0;
-	static void                        NoteRole(const std::source_location& site);
+	static inline thread_local bool t_runner = false;
 
 	struct PendingOperation {
 		Common::UniqueFunction<void> callback;

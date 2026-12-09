@@ -37,7 +37,6 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
-#include "graphics/host_gpu/renderer/drawPrep/window.h"
 #include "graphics/host_gpu/renderer/eopTimestamps.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
@@ -54334,90 +54333,6 @@ void CheckRunnerRole() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
-// CpSeq::OpFollower reads every op ahead of the consumer, in order, and reports Lost once the
-// consumer released ops it had not read (docs/PARALLEL-RESOLVER.md 3.2).
-void CheckOpFollower() {
-  constexpr const char *name = "OpFollower";
-  using namespace Libs::Graphics::CpSeq;
-  OpStream stream(64u * 1024u);
-  OpFollower follower(stream);
-  const auto emit = [&](uint64_t submission) {
-    StreamBeginOp begin{};
-    begin.submission = submission;
-    (void)stream.Emit(OpKind::StreamBegin, &begin, sizeof(begin), nullptr, 0, 0, 0, false,
-                      FlagSelfLabelWait);
-  };
-  const auto consume = [&](uint32_t count) {
-    for (uint32_t i = 0; i < count; i++) {
-      OpView view;
-      Require(name, "consumer", stream.Peek(view), "the consumer found no op");
-      stream.Pop();
-    }
-  };
-  std::vector<uint8_t> record;
-  OpView view;
-  for (uint64_t i = 0; i < 3; i++) {
-    emit(10 + i);
-  }
-  for (uint64_t i = 0; i < 3; i++) {
-    Require(name, "ahead", follower.Next(record, view) == OpFollower::Read::Op &&
-                               view.header->sequence == i &&
-                               view.As<StreamBeginOp>().submission == 10 + i &&
-                               (view.header->flags & FlagSelfLabelWait) != 0,
-            "the follower read a wrong op");
-  }
-  Require(name, "end", follower.Next(record, view) == OpFollower::Read::None,
-          "the follower read past the published ops");
-  consume(3);
-  emit(13);
-  emit(14);
-  Require(name, "behind consumer", follower.Next(record, view) == OpFollower::Read::Op &&
-                                       view.header->sequence == 3,
-          "the follower missed an op the consumer had not released");
-  consume(2);
-  Require(name, "lost", follower.Next(record, view) == OpFollower::Read::Lost,
-          "the follower read an op the consumer had released");
-  Require(name, "resync", follower.Next(record, view) == OpFollower::Read::None,
-          "the follower did not continue at the consumer");
-  std::printf("[host]    %-32s ok\n", name);
-}
-
-// DrawPrep::Window's runner reads: a slot is readable once prepared and until its commit begins.
-void CheckWindowReadAhead() {
-  constexpr const char *name = "WindowReadAhead";
-  using Libs::Graphics::DrawPrep::Window;
-  Window<int> window(4);
-  window.Reserve() = 7;
-  window.Publish();
-  const int *payload = nullptr;
-  Require(name, "published",
-          window.BeginRead(0, payload) == Window<int>::ReadResult::NotYet,
-          "an unprepared slot was readable");
-  uint64_t seq = 0;
-  Require(name, "claim", window.TryClaim(seq) != nullptr && seq == 0, "no claim");
-  Require(name, "claimed",
-          window.BeginRead(0, payload) == Window<int>::ReadResult::NotYet,
-          "a slot in preparation was readable");
-  window.Complete(0);
-  Require(name, "done",
-          window.BeginRead(0, payload) == Window<int>::ReadResult::Ready &&
-              payload != nullptr && *payload == 7,
-          "a prepared slot was not readable");
-  window.EndRead();
-  Require(name, "future",
-          window.BeginRead(1, payload) == Window<int>::ReadResult::NotYet,
-          "an unpublished position was readable");
-  window.EnterCommit();
-  Require(name, "committing",
-          window.BeginRead(0, payload) == Window<int>::ReadResult::Gone,
-          "a slot was readable after its commit began");
-  window.Retire();
-  Require(name, "retired",
-          window.BeginRead(0, payload) == Window<int>::ReadResult::Gone,
-          "a retired slot was readable");
-  std::printf("[host]    %-32s ok\n", name);
-}
-
 // Image::TryReadState against the committer's writes: every snapshot a reader thread takes while
 // the state changes is a state that was written (docs/PARALLEL-RESOLVER.md 5.6).
 void CheckImageStateSnapshot(RenderContext &renderer) {
@@ -59375,8 +59290,6 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
     CheckRunnerRole();
-    CheckOpFollower();
-    CheckWindowReadAhead();
     VulkanHarness vulkan;
     vulkan.CheckSchedulerTimeline();
     vulkan.CheckSchedulerReadyOperations();

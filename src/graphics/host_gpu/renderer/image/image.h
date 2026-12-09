@@ -9,7 +9,6 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/image/keptRanges.h"
 #include "graphics/host_gpu/renderer/recordTarget.h"
-#include "graphics/host_gpu/renderer/resolverProbe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -560,8 +559,6 @@ public:
 		bool           valid    = false;
 	};
 	TexelSyncMark    texel_sync;
-	// KYTY_PARALLEL_RESOLVER=verify: the committer's state touches (ResolverProbe).
-	ResolverProbe::ImageMark resolver_mark;
 	// Depth attachments (KYTY_DEPTH_FEEDBACK_KEEP, RenderExecutor::NoteDepthFeedback): the
 	// rendering instance this image is attached to with no attachment write since it began, the
 	// content serial at that point (0: none), and the last instance it was attached to at all.
@@ -604,9 +601,6 @@ private:
 	class StateWrite {
 	public:
 		explicit StateWrite(Image& image) noexcept: m_image(image) {
-			if (ResolverProbe::On()) [[unlikely]] {
-				ResolverProbe::NoteImageWrite(m_image.resolver_mark);
-			}
 			const auto sequence = m_image.m_state_sequence.load(std::memory_order_relaxed);
 			m_image.m_state_sequence.store(sequence + 1, std::memory_order_relaxed);
 			std::atomic_thread_fence(std::memory_order_release);

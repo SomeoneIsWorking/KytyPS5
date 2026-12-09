@@ -50,7 +50,6 @@
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
-#include <vector>
 
 namespace Libs::Graphics::CpSeq {
 
@@ -148,10 +147,6 @@ struct Result {
 inline constexpr uint16_t FlagVerify       = 1u << 0u; // the header's verify_hash is filled
 inline constexpr uint16_t FlagAdvanceEpoch = 1u << 1u; // thread mode: a sync-epoch fence packet
                                                        // was parsed since the previous op
-// A WAIT_REG_MEM on the label the stream wrote last, with no CP write since, whose written value
-// passes (CommandProcessor::IsSelfLabelWait at the front): the unit after it is speculable
-// (docs/PARALLEL-RESOLVER.md 9, stage 1).
-inline constexpr uint16_t FlagSelfLabelWait = 1u << 2u;
 
 // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
 // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
@@ -537,8 +532,6 @@ public:
 	void SetSpinNs(uint64_t spin_ns) noexcept { m_policy.spin_ns = spin_ns; }
 
 private:
-	friend class OpFollower;
-
 	CommandStream::Ring       m_ring;
 	CommandStream::WaitPolicy m_policy;
 	CommandStream::WaitStats  m_producer_stats;
@@ -546,25 +539,6 @@ private:
 	uint64_t                  m_next_sequence = 0;
 	uint64_t                  m_bytes         = 0;
 	uint32_t                  m_peeked_size   = 0;
-};
-
-// A second, read-only reader of an OpStream (the parallel resolver's runner,
-// docs/PARALLEL-RESOLVER.md 3.2): it copies records ahead of the consumer without releasing them,
-// and keeps a copy only if the consumer had not released the record by the end of the copy.
-class OpFollower {
-public:
-	explicit OpFollower(const OpStream& stream) noexcept: m_stream(stream) {}
-
-	enum class Read : uint8_t {
-		Op,   // `view` points into `record`
-		None, // nothing published past the follower
-		Lost, // the consumer passed the follower; it continues at the consumer's position
-	};
-	[[nodiscard]] Read Next(std::vector<uint8_t>& record, OpView& view);
-
-private:
-	const OpStream& m_stream;
-	uint64_t        m_position = 0;
 };
 
 // KYTY_CP_SEQ_VERIFY totals, process-wide (tests read them; relaxed).
