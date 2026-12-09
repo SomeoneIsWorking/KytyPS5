@@ -754,9 +754,17 @@ lockstep op or a flip. On the aerial-4 replay the resolver's units are then the 
 a frame, the same starts, sizes and clean shares. The op digest is unchanged, and verify mode
 shows 0 mismatches.
 
-Not measured in the game: no game runs after this change (the user, 2026-12-08: "[quote removed]"
-). One `measure.py --on pc` run with `KYTY_CP_UNIT_CENSUS=1` would show whether the level's
-resolver units equal its guest units, and what yields and label latency do to fps.
+In the game (Aerial Garden on the PC, `measure.py --on pc` batch `unit-census-hold`,
+`level-measure.json`, one run, last two in-level 10 s windows), per frame:
+- service-command breaks 55-60 -> 1.4 and slice resumes 6.5-7.4 -> 0.2;
+- resolver starts: submission 5.0 units, 26.5 % of draws (26.4 % clean); after a wait 240.6
+  units, 66.6 % (66.1 % clean); after a service command 4.8 %; after a resume 2.1 %;
+- guest starts unchanged: submission 31.1 % (30.9 % clean), after a wait 68.8 % (68.0 %);
+- waits: 237.6-239.7 on the queue's own label through the overlay, about 2 on a compute label.
+
+With speculation past self-label waits, about 92 % of the level's draws are in clean speculable
+units. Fps (29.3 against 28.8 before) is not a result: one run each, and another agent's Rust
+build loaded the PC at its start.
 
 **2. Speculation past waits.** What the graphics waits read, per frame:
 - 239.2-239.6 pass on the CP-visible value of an end-of-pipe label that the graphics queue wrote
@@ -793,7 +801,10 @@ They stay unit boundaries.
 - with (1) and (2): units after self-label waits count too, which gives 79-98% (79.0, 87.9, 89.1,
   81.3 and 98.2%), less the units after the two compute-label waits.
 
-Stage 1 is a go with both (1) and (2), above the 60% exit criterion. It covers units at
+Stage 1 is a go with both (1) and (2), above the 60% exit criterion. It needs stage 0's restructure first:
+recording goes through `scheduler.Current()` from 82 call sites, `CommandScheduler::CheckActive`
+stops any other thread that records, and image state (`backing.state`,
+`TextureCache::m_page_versions`) has no reads safe off the GPU thread. It covers units at
 submission starts and after self-label waits, and its first measurements are the open-recording
 conforms and the adoption rate. Without (2) it is not: 17-26% is under the criterion.
 
