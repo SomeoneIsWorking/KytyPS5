@@ -142,38 +142,6 @@ public:
 		m_slots[seq & m_mask].state.store(Encode(seq, State::Done), std::memory_order_release);
 	}
 
-	// One runner reads prepared slots ahead of the commit (docs/PARALLEL-RESOLVER.md 3.2). It
-	// announces the position, then checks that the committer has not entered it; the committer
-	// announces the head, then waits while the runner is on it (Dekker, seq_cst on both sides).
-	enum class ReadResult { Ready, NotYet, Gone };
-	[[nodiscard]] ReadResult BeginRead(uint64_t seq, const Payload*& payload) noexcept {
-		m_reader.store(seq, std::memory_order_seq_cst);
-		if (m_entered.load(std::memory_order_seq_cst) > seq) {
-			EndRead();
-			return ReadResult::Gone;
-		}
-		const auto state = m_slots[seq & m_mask].state.load(std::memory_order_acquire);
-		if (state == Encode(seq, State::Done)) {
-			payload = &m_slots[seq & m_mask].payload;
-			return ReadResult::Ready;
-		}
-		EndRead();
-		const bool pending = (state >> 2u) < seq || state == Encode(seq, State::Published) ||
-		                     state == Encode(seq, State::Claimed);
-		return pending ? ReadResult::NotYet : ReadResult::Gone;
-	}
-	void EndRead() noexcept { m_reader.store(NoReader, std::memory_order_release); }
-	// The committer, before it changes the head slot.
-	void EnterCommit() noexcept {
-		const auto head = Head();
-		m_entered.store(head + 1u, std::memory_order_seq_cst);
-		while (m_reader.load(std::memory_order_seq_cst) == head) {
-#if defined(_M_X64) || defined(__x86_64__)
-			__builtin_ia32_pause();
-#endif
-		}
-	}
-
 private:
 	enum class State : uint64_t { Free = 0, Published = 1, Claimed = 2, Done = 3 };
 
@@ -192,9 +160,6 @@ private:
 	alignas(64) std::atomic<uint64_t> m_head {0};
 	alignas(64) std::atomic<uint64_t> m_published {0};
 	alignas(64) std::atomic<uint64_t> m_next_claim {0};
-	static constexpr uint64_t NoReader = UINT64_MAX;
-	alignas(64) std::atomic<uint64_t> m_reader {NoReader};
-	alignas(64) std::atomic<uint64_t> m_entered {0}; // the position being committed, plus one
 };
 
 } // namespace Libs::Graphics::DrawPrep

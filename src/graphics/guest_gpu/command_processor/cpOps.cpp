@@ -287,44 +287,4 @@ void OpStream::Pop() {
 	m_ring.Release(m_consumer_stats);
 }
 
-OpFollower::Read OpFollower::Next(std::vector<uint8_t>& record, OpView& view) {
-	const auto& ring = m_stream.m_ring;
-	for (;;) {
-		const auto consumed = ring.Consumed();
-		if (m_position < consumed) {
-			m_position = consumed;
-			return Read::Lost;
-		}
-		if (m_position == ring.Published()) {
-			return Read::None;
-		}
-		CommandStream::Header header {};
-		std::memcpy(&header, ring.At(m_position), sizeof(header));
-		if (header.size < sizeof(header) || header.size > ring.MaxPacket() ||
-		    (header.op != CommandStream::Op::Wrap && header.size < sizeof(OpHeader))) {
-			// Torn: only a producer that reused the bytes writes under a published position.
-			EXIT_IF(ring.Consumed() <= m_position);
-			continue;
-		}
-		if (header.op == CommandStream::Op::Wrap) {
-			if (ring.Consumed() > m_position) {
-				continue;
-			}
-			m_position += header.size;
-			continue;
-		}
-		record.resize(header.size);
-		std::memcpy(record.data(), ring.At(m_position), header.size);
-		if (ring.Consumed() > m_position) {
-			continue;
-		}
-		m_position += header.size;
-		const auto* op = reinterpret_cast<const OpHeader*>(record.data());
-		view.header    = op;
-		view.payload   = record.data() + sizeof(OpHeader);
-		view.data      = view.payload + PayloadSize(op->kind);
-		return Read::Op;
-	}
-}
-
 } // namespace Libs::Graphics::CpSeq
