@@ -316,7 +316,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		}
 	}
 
-	Barriers barriers;
+	const StateWrite write {*this};
+	Barriers         barriers;
 	if (partial || has_subresource_states) {
 		NoteImageStateChange();
 		if (!has_subresource_states) {
@@ -397,6 +398,17 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	state = {destination_stage, destination_access, destination_layout, guest};
 	NoteImageStateChange();
 	return barriers;
+}
+
+bool Image::TryReadState(StateSnapshot& snapshot) const noexcept {
+	const auto before = m_state_sequence.load(std::memory_order_acquire);
+	if ((before & 1u) != 0) {
+		return false;
+	}
+	snapshot.state        = backing.state;
+	snapshot.single_state = backing.subresource_states.empty();
+	std::atomic_thread_fence(std::memory_order_acquire);
+	return m_state_sequence.load(std::memory_order_relaxed) == before;
 }
 
 bool Image::TransitIsNoOp(vk::ImageLayout                             destination_layout,
