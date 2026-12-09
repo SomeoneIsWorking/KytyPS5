@@ -1346,11 +1346,10 @@ vk::Sampler RenderExecutor::NativeSampler(const ShaderRecompiler::IR::CompiledSh
 	return sampler;
 }
 
-static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
+static vk::DescriptorBufferInfo NativeUpload(RecordTarget record_target, RenderContext& context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
-	auto& command_buffer = context.GetCommandScheduler().Current();
-	EXIT_IF(command_buffer.IsInvalid());
+	EXIT_IF(record_target.Command().IsInvalid());
 	auto&      buffer = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 	const auto offset = buffer.Copy(data.data(), data.size_bytes(), 256);
 	return {buffer.Handle(), offset, data.size_bytes()};
@@ -1380,7 +1379,8 @@ static bool UploadDedupTableEnabled() {
 	return enabled;
 }
 
-vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32_t> data,
+vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(RecordTarget              record_target,
+                                                          std::span<const uint32_t> data,
                                                           uint32_t site, bool* fresh) {
 	// These shader tables are read-only and ring allocations live until their GPU
 	// tick retires. A wrap that reuses them must submit/wait and advance that tick.
@@ -1400,7 +1400,7 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 		// and the tables are read-only. Equal contents then give equal descriptors, which the
 		// push-descriptor shadow can skip.
 		if (data.size_bytes() > 16u * 1024u) {
-			return NativeUpload(m_context, data);
+			return NativeUpload(record_target, m_context, data);
 		}
 		EXIT_IF(data.empty());
 		const auto tick = m_context.GetCommandScheduler().CurrentTick();
@@ -1416,7 +1416,7 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 				// and push-shadow comparisons recognize its existing allocation.
 				return reused(last.allocation);
 			}
-			const auto allocation = NativeUpload(m_context, data);
+			const auto allocation = NativeUpload(record_target, m_context, data);
 			last.words.assign(data.begin(), data.end());
 			last.allocation = allocation;
 			// The upload may have submitted (ring wrap): the allocation belongs to the tick after it.
@@ -1445,7 +1445,7 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 			                          data.size_bytes());
 			return reused(entry.allocation);
 		}
-		const auto allocation = NativeUpload(m_context, data);
+		const auto allocation = NativeUpload(record_target, m_context, data);
 		entry.words.assign(data.begin(), data.end());
 		entry.allocation = allocation;
 		entry.hash       = hash;
@@ -1455,7 +1455,7 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 		return allocation;
 	}
 	if (!Common::RendererBatchEnabled() || data.size_bytes() > 16u * 1024u) {
-		return NativeUpload(m_context, data);
+		return NativeUpload(record_target, m_context, data);
 	}
 	EXIT_IF(data.empty());
 	auto& scheduler = m_context.GetCommandScheduler();
@@ -1468,7 +1468,7 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
 		Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadBytesAvoided, data.size_bytes());
 		return reused(cached.allocation);
 	}
-	const auto allocation = NativeUpload(m_context, data);
+	const auto allocation = NativeUpload(record_target, m_context, data);
 	cached.words.assign(data.begin(), data.end());
 	cached.allocation = allocation;
 	cached.hash = hash;
@@ -2515,13 +2515,15 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 	if (ShaderRecompiler::IR::FindBinding(
 	        layout, ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt) != nullptr) {
 		bool fresh             = false;
-		prepared.flattened_srt = UploadShaderData(snapshot.flattened_srt, site, &fresh);
+		prepared.flattened_srt =
+		    UploadShaderData(record_target, snapshot.flattened_srt, site, &fresh);
 		prepared.fresh_upload |= fresh;
 	}
 	if (ShaderRecompiler::IR::FindBinding(
 	        program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::ShaderData) != nullptr) {
 		bool fresh                  = false;
-		prepared.shader_data_buffer = UploadShaderData(prepared.shader_data, site + 1u, &fresh);
+		prepared.shader_data_buffer =
+		    UploadShaderData(record_target, prepared.shader_data, site + 1u, &fresh);
 		prepared.fresh_upload |= fresh;
 	}
 	if (BufferLookupStats::Enabled()) {
