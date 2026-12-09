@@ -54315,6 +54315,73 @@ void CheckImageTransitionState(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// Image::TryReadState against the committer's writes: every snapshot a reader thread takes while
+// the state changes is a state that was written (docs/PARALLEL-RESOLVER.md 5.6).
+void CheckImageStateSnapshot(RenderContext &renderer) {
+  constexpr const char *name = "ImageStateSnapshot";
+  auto &context = renderer.GetGraphics();
+  CommandScheduler scheduler(renderer, context, CommandScheduler::Role::Guest);
+  ImageInfo info{};
+  info.pixel_format = vk::Format::eR8Unorm;
+  info.guest_format = Prospero::BufferFormat::k8UNorm;
+  info.type = Prospero::ImageType::kColor2D;
+  info.extent = {4, 4, 1};
+  info.resources = {1, 1};
+  info.pitch = 4;
+  info.bytes_per_block = 1;
+  info.samples = 1;
+  info.tile_mode = Prospero::TileMode::kLinear;
+  Image image(context, scheduler, info);
+  const auto read_stage = vk::PipelineStageFlagBits2::eFragmentShader;
+  const auto write_stage = vk::PipelineStageFlagBits2::eComputeShader;
+  image.AdoptState(read_stage, vk::AccessFlagBits2::eShaderRead,
+                   vk::ImageLayout::eShaderReadOnlyOptimal);
+  Image::StateSnapshot snapshot;
+  Require(name, "quiet read",
+          image.TryReadState(snapshot) && snapshot.single_state &&
+              snapshot.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
+              snapshot.state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+              snapshot.state.pl_stage == read_stage,
+          "a read with no writer did not return the adopted state");
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> torn{0};
+  std::atomic<uint64_t> reads{0};
+  std::thread reader([&] {
+    while (!done.load(std::memory_order_acquire)) {
+      Image::StateSnapshot seen;
+      if (!image.TryReadState(seen)) {
+        continue;
+      }
+      reads.fetch_add(1, std::memory_order_relaxed);
+      const bool read =
+          seen.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
+          seen.state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+          seen.state.pl_stage == read_stage;
+      const bool write =
+          seen.state.layout == vk::ImageLayout::eGeneral &&
+          seen.state.access_mask == vk::AccessFlagBits2::eShaderWrite &&
+          seen.state.pl_stage == write_stage;
+      if (!read && !write) {
+        torn.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  for (uint32_t i = 0; i < 200000 || reads.load(std::memory_order_relaxed) == 0; i++) {
+    if ((i & 1u) == 0) {
+      image.AdoptState(write_stage, vk::AccessFlagBits2::eShaderWrite,
+                       vk::ImageLayout::eGeneral);
+    } else {
+      image.AdoptState(read_stage, vk::AccessFlagBits2::eShaderRead,
+                       vk::ImageLayout::eShaderReadOnlyOptimal);
+    }
+  }
+  done.store(true, std::memory_order_release);
+  reader.join();
+  Require(name, "concurrent reads", torn.load() == 0,
+          "a reader saw a state the committer never wrote");
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckDepthTextureEncoding() {
   const ShaderTextureResource disabled_sampler_tweaks{{
       0x05135600u,
@@ -60126,6 +60193,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-transition-only") == 0) {
     VulkanHarness vulkan;
     CheckImageTransitionState(vulkan.RuntimeRenderer());
+    CheckImageStateSnapshot(vulkan.RuntimeRenderer());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
@@ -60195,6 +60263,7 @@ int main(int argc, char **argv) {
   CheckRenderTargetFormatContract();
   CheckSampledColorViews();
   CheckImageTransitionState(vulkan.RuntimeRenderer());
+  CheckImageStateSnapshot(vulkan.RuntimeRenderer());
   CheckSampledDepthResource();
   CheckDepthTextureEncoding();
   CheckSampledDepthReinterpretedAsColor();

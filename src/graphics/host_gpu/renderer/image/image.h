@@ -569,9 +569,18 @@ public:
 	// access pair of the old and new scopes can conflict (see KYTY_DEPTH_FEEDBACK_KEEP).
 	void AdoptState(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
 	                vk::ImageLayout layout) noexcept {
+		const StateWrite write {*this};
 		backing.state = {stage, access, layout};
 		NoteImageStateChange();
 	}
+	// backing.state and whether per-subresource states exist, copied consistently on any thread
+	// (a runner's read of an image's live state, docs/PARALLEL-RESOLVER.md 5.6). False while the
+	// committer writes them.
+	struct StateSnapshot {
+		VulkanImageState state;
+		bool             single_state = true;
+	};
+	[[nodiscard]] bool TryReadState(StateSnapshot& snapshot) const noexcept;
 
 private:
 	friend struct ImageTestAccess;
@@ -586,6 +595,27 @@ private:
 	                                                   uint64_t capacity) noexcept;
 	[[nodiscard]] static std::pair<uint32_t, uint32_t>
 	SanitizeCopyLayers(const Image& source, const Image& destination, uint32_t depth);
+
+	// Writers of backing.state and backing.subresource_states hold one: the state sequence is odd
+	// while they change. Only the committer writes them.
+	class StateWrite {
+	public:
+		explicit StateWrite(Image& image) noexcept: m_image(image) {
+			const auto sequence = m_image.m_state_sequence.load(std::memory_order_relaxed);
+			m_image.m_state_sequence.store(sequence + 1, std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_release);
+		}
+		~StateWrite() {
+			const auto sequence = m_image.m_state_sequence.load(std::memory_order_relaxed);
+			m_image.m_state_sequence.store(sequence + 1, std::memory_order_release);
+		}
+		KYTY_CLASS_NO_COPY(StateWrite);
+
+	private:
+		Image& m_image;
+	};
+	// Odd while a StateWrite is held.
+	std::atomic<uint32_t> m_state_sequence {0};
 
 	GraphicContext&   m_graphics;
 	CommandScheduler& m_scheduler;
