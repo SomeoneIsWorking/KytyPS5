@@ -5143,6 +5143,10 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
 		flags |= CpSeq::FlagAdvanceEpoch;
 		m_epoch_pending = false;
 	}
+	if (kind == CpSeq::OpKind::WaitRegMem &&
+	    IsSelfLabelWait(*static_cast<const CpSeq::WaitRegMemOp*>(payload))) {
+		flags |= CpSeq::FlagSelfLabelWait;
+	}
 	uint64_t begin = 0;
 	uint64_t end   = 0;
 	if (CpWriteRange(kind, payload, begin, end)) {

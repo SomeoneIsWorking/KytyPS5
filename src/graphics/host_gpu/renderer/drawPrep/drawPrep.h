@@ -253,6 +253,23 @@ bool VerifyCommitted(bool pixel_active, const PipelineCache::GraphicsPrograms& p
 
 enum class DrawKind : uint8_t { Index, Auto, Dispatch };
 
+// The parallel resolver's runner (docs/PARALLEL-RESOLVER.md 3.2): its copy of a prepared draw
+// slot, read ahead of the slot's commit.
+struct AheadDraw {
+	bool     prepared            = false; // the preparation succeeded
+	bool     planned             = false; // with a valid binding plan
+	bool     pipeline            = false; // the plan found the pipeline
+	uint64_t pipeline_generation = 0;
+	uint32_t texture_misses      = 0; // image bindings of the planned stages without a memo tag
+	// The planned stages' V# ranges a lookup would resolve (non-null, within the read limit).
+	std::vector<Coherence::Range> ranges;
+};
+enum class AheadRead : uint8_t {
+	Ready,
+	NotYet, // published, not prepared yet
+	Gone,   // the commit has begun or the slot was retired
+};
+
 // Owned by the graphics command processor; its methods run only on the GPU thread.
 //
 // Parallel mode (S6): Submit publishes the draw (register snapshot + resolved arguments) into
@@ -373,6 +390,11 @@ public:
 	// Per-packet hook of the command processor (before the packet's handler runs). fence_kind
 	// only matters for a fence (counted as FrameEvent DrawPrepFence<kind>).
 	void OnPacket(PacketClass packet_class, FenceKind fence_kind = FenceKind::Other);
+	// Parallel resolver: from now on the commit of a head waits while the runner reads it. Called
+	// before the runner starts.
+	void EnableRunnerReads() noexcept { m_runner_reads = true; }
+	// The runner: a copy of the published draw at window position `position`.
+	[[nodiscard]] AheadRead ReadAhead(uint64_t position, AheadDraw& draw) const;
 
 	struct Slot;
 
@@ -403,6 +425,7 @@ private:
 	// P3c, sequencer only: the window position of the real parse's next draw; the slots from here
 	// to the window's tail are speculative.
 	uint64_t                 m_real_tail = 0;
+	bool                     m_runner_reads = false;
 };
 
 } // namespace DrawPrep
