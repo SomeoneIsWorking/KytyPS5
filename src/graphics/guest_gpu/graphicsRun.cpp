@@ -2754,7 +2754,8 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source) 
 		const auto record = source.args_addr + static_cast<uint64_t>(i) * source.stride;
 		const auto args   = ReadGuestForCp<DrawIndexedIndirectArgs>(record);
 		// The CPU path clamps the index count to INDEX_BUFFER_SIZE (ignoring firstIndex); the
-		// native draw reads past the bound range instead.
+		// native draw does too with KYTY_NATIVE_INDEX_CLAMP (default), and otherwise reads past
+		// the bound range.
 		const auto end =
 		    static_cast<uint64_t>(args.start_index_location) + args.index_count_per_instance;
 		if (args.instance_count != 0 && args.index_count_per_instance != 0 &&

@@ -35,6 +35,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/indexClamp.h"
 #include "graphics/host_gpu/renderer/meshIndirect.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -4026,6 +4027,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	const auto* indirect = emit.indirect;
 	EXIT_IF(indirect != nullptr && mesh_active && !mesh_indirect);
+	// KYTY_NATIVE_INDEX_CLAMP (indexClamp.h): the records' index counts are clamped to
+	// INDEX_BUFFER_SIZE on the GPU into a host slot, which the draw reads instead of the guest's
+	// records (mesh draws clamp in their own conversion).
+	const bool index_clamp = indirect != nullptr && !mesh_active && indirect->indexed &&
+	                         indirect->index_buffer_size != 0 && NativeIndexClamp::Enabled();
 	if (indirect != nullptr) {
 		DrawPrep::ResolveCensus::NoteSerial(DrawPrep::ResolveCensus::Serial::Indirect);
 	}
@@ -4124,6 +4130,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		mesh_slot = m_mesh_indirect->Reserve();
 	}
+	NativeIndexClamp::Converter::Slot clamp_slot;
+	if (index_clamp) {
+		// Still preparation: a ring wrap may submit the recording here.
+		if (m_index_clamp == nullptr) {
+			m_index_clamp = std::make_unique<NativeIndexClamp::Converter>(m_context);
+		}
+		clamp_slot = m_index_clamp->Reserve(indirect->max_count);
+	}
 	if (indirect != nullptr) {
 		indirect_buffers = ObtainIndirectBuffers(buffer, *indirect);
 	}
@@ -4138,9 +4152,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// Unless every kept image is as the previous draw left it, the structure is resolved now, in the normal order relative to the buffer
 	// bindings, which are made again after it (their reservations follow the image identities).
 	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
-	// rendering instance (recording one ends rendering, which a continuation never does).
+	// rendering instance (recording one ends rendering, which a continuation never does). The
+	// index clamp's dispatch always ends rendering, so such a draw never continues a run.
 	const bool run_indirect_barrier =
-	    indirect != nullptr && buffer.ActiveRenderingSerial() != m_indirect_barrier_rendering;
+	    indirect != nullptr &&
+	    (index_clamp || buffer.ActiveRenderingSerial() != m_indirect_barrier_rendering);
 	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
 	// resolved now, with the same repeated binding work as a continuation's fallback.
 	const bool targets_late = m_run_targets_kept &&
@@ -4340,6 +4356,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// new one), after every earlier write, before the draw (MeshIndirect::Converter::Record).
 		m_mesh_indirect->Record(buffer, mesh_slot, emit.mesh_inputs, indirect_buffers.args,
 		                        indirect_buffers.args_offset);
+	}
+	if (index_clamp) {
+		// The clamp of the records into the slot the draw reads: outside rendering (it ends the
+		// active instance, before the targets are acquired for the new one), after every earlier
+		// write, before the draw (NativeIndexClamp::Converter::Record).
+		NativeIndexClamp::Inputs clamp_inputs;
+		clamp_inputs.stride_dwords     = indirect->stride / 4u;
+		clamp_inputs.max_count         = indirect->max_count;
+		clamp_inputs.has_count         = indirect->count_addr != 0;
+		clamp_inputs.index_buffer_size = indirect->index_buffer_size;
+		m_index_clamp->Record(buffer, clamp_slot, clamp_inputs, indirect_buffers.args,
+		                      indirect_buffers.args_offset, indirect_buffers.count,
+		                      indirect_buffers.count_offset, indirect->args_addr);
 	}
 	vk::ImageAspectFlags feedback_aspects;
 	// KYTY_DRAW_PREP_BINDINGS statics: the plan's program flags and scissor union.
@@ -4668,6 +4697,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				}
 			}
 		}
+	} else if (index_clamp) {
+		// The clamped copies (stride RecordBytes); a count buffer stays the guest's.
+		auto clamped_source         = *indirect;
+		clamped_source.stride       = NativeIndexClamp::RecordBytes;
+		auto clamped_buffers        = indirect_buffers;
+		clamped_buffers.args        = clamp_slot.buffer;
+		clamped_buffers.args_offset = clamp_slot.RecordsOffset();
+		EmitIndirectDraw(vk_buffer, clamped_source, clamped_buffers);
 	} else if (indirect != nullptr) {
 		EmitIndirectDraw(vk_buffer, *indirect, indirect_buffers);
 	} else {
@@ -4781,7 +4818,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const bool writes_ok = DrawRun::WritesEnabled();
 		bool eligible = m_in_engine_commit && m_prepared_validated && m_run_key != 0 &&
 		                !mesh_active &&
-		                (indirect == nullptr || DrawRun::IndirectRunsEnabled()) &&
+		                (indirect == nullptr || DrawRun::IndirectRunsEnabled()) && !index_clamp &&
 		                vertex_stages.size() == 1 &&
 		                (!shader_write_stages || writes_ok) && !feedback_aspects &&
 		                buffer.ActiveRenderingSerial() != 0 &&
@@ -4840,7 +4877,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				         : !m_prepared_validated                                      ? Inelig::NotValidated
 				         : m_run_key == 0                                             ? Inelig::NoKey
 				         : mesh_active                                                ? Inelig::Mesh
-				         : (indirect != nullptr && !DrawRun::IndirectRunsEnabled())   ? Inelig::Indirect
+				         : (indirect != nullptr && (!DrawRun::IndirectRunsEnabled() || index_clamp))
+				             ? Inelig::Indirect
 				         : vertex_stages.size() != 1                                  ? Inelig::VertexStages
 				         : (shader_write_stages && !writes_ok)                        ? Inelig::Writes
 				         : feedback_aspects                                           ? Inelig::Feedback
@@ -5307,13 +5345,20 @@ bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffe
 			default: EXIT("unknown index_type_and_size: %u\n", source.index_type_and_size);
 		}
 		// The bound range is [INDEX_BASE, +INDEX_BUFFER_SIZE); firstIndex comes from each record.
-		// The CPU path clamps the index count to INDEX_BUFFER_SIZE instead. Past that range the
-		// host reads the neighbouring cached guest bytes, or robustBufferAccess values past the
-		// host buffer (KYTY_INDIRECT_VALIDATE=1 reports such records). Without a size there is
-		// no range to bind.
+		// The index count is clamped to INDEX_BUFFER_SIZE as on the CPU path, on the GPU
+		// (KYTY_NATIVE_INDEX_CLAMP, indexClamp.h; with it off the count is the record's). Past that
+		// range (a start index near its end) the host reads the neighbouring cached guest bytes, or
+		// robustBufferAccess values past the host buffer (KYTY_INDIRECT_VALIDATE=1 reports such
+		// records). Without a size there is no range to bind.
 		if (source.index_base_addr == 0 || source.index_buffer_size == 0 ||
 		    !m_context.IsMapped(source.index_base_addr, index_source.guest_element_size)) {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallbackIndexBuffer);
+			return false;
+		}
+		// The clamp copies at most MaxRecords records into its slot; more take the CPU path.
+		if (NativeIndexClamp::Enabled() && source.max_count > NativeIndexClamp::MaxRecords) {
+			NativeIndexClamp::GetTotals().declined.fetch_add(1, std::memory_order_relaxed);
+			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallbackHost);
 			return false;
 		}
 		index_source.address = source.index_base_addr;

@@ -524,6 +524,23 @@ add_custom_command(
 )
 list(APPEND kyty_emulator_src "${gpu_mesh_indirect_header}")
 
+# Native indirect indexed draws (renderer/indexClamp.h): guest records -> records with the index
+# count clamped to INDEX_BUFFER_SIZE.
+set(gpu_index_clamp_source "${gpu_tiler_shader_dir}/gpu_index_clamp.comp")
+set(gpu_index_clamp_spv "${gpu_mesh_generated_dir}/gpu_index_clamp.spv")
+set(gpu_index_clamp_header "${gpu_mesh_generated_dir}/gpu_index_clamp_spv.h")
+add_custom_command(
+	OUTPUT "${gpu_index_clamp_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_mesh_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${gpu_index_clamp_spv}" "${gpu_index_clamp_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${gpu_index_clamp_spv} -DOUTPUT=${gpu_index_clamp_header}
+	        -DSYMBOL=GPU_INDEX_CLAMP_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${gpu_index_clamp_source}"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${gpu_index_clamp_header}")
+
 # Persistent program cache (KYTY_PROGRAM_CACHE, pipeline/programDiskCache.h): the codegen version
 # (recompiler/CodegenFingerprint.h) hashes these files, the code that determines what translating
 # a program produces. src/codegen_version.cmake fails the build when one of them includes a
