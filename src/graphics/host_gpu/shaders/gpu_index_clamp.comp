@@ -1,0 +1,92 @@
+#version 460
+// Native indirect indexed draws (KYTY_NATIVE_INDEX_CLAMP, renderer/indexClamp.h). Copies the
+// guest DrawIndexedIndirect records a draw reads into the host slot with the index count clamped
+// to INDEX_BUFFER_SIZE, as the CPU path (CommandProcessor::DrawIndirect) and the PS5 hardware
+// clamp it; the start index, base vertex and instances are copied unchanged. NativeIndexClamp::Clamp
+// is the C++ twin of this shader; the two must stay identical.
+//
+// Slot layout (dwords): a header {records drawn, records clamped, largest count, generation,
+// first clamped record, its count before the clamp, 0, 0}, then the records (5 dwords each). A
+// record "draws" when its count and instance count are nonzero; only those are counted.
+//
+// One workgroup: the records of one draw (at most NativeIndexClamp::MaxRecords) are few, and the
+// counts are reduced in shared memory, so the slot (host memory) needs no atomics.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Args { uint words[]; } args;
+layout(set = 0, binding = 1, std430) readonly buffer Count { uint words[]; } count_buffer;
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uint words[]; } slot;
+layout(push_constant) uniform Push {
+	uint args_word;
+	uint stride_dwords;
+	uint max_count;
+	uint has_count;
+	uint count_word;
+	uint index_buffer_size;
+	uint generation;
+} push_data;
+
+const uint HEADER_DWORDS = 8u;
+const uint RECORD_DWORDS = 5u;
+
+shared uint s_drawn;
+shared uint s_clamped;
+shared uint s_largest;
+shared uint s_first_clamped;
+
+void main() {
+	const uint lane = gl_LocalInvocationIndex;
+	if (lane == 0u) {
+		s_drawn = 0u;
+		s_clamped = 0u;
+		s_largest = 0u;
+		s_first_clamped = 0xffffffffu;
+	}
+	barrier();
+
+	// drawIndexedIndirectCount draws min(*count, maxDrawCount) records.
+	const uint records = push_data.has_count != 0u
+	                         ? min(count_buffer.words[push_data.count_word], push_data.max_count)
+	                         : push_data.max_count;
+	uint drawn = 0u;
+	uint clamped = 0u;
+	uint largest = 0u;
+	uint first_clamped = 0xffffffffu;
+	for (uint i = lane; i < records; i += gl_WorkGroupSize.x) {
+		const uint a = push_data.args_word + i * push_data.stride_dwords;
+		const uint count = args.words[a];
+		const uint instances = args.words[a + 1u];
+		const uint o = HEADER_DWORDS + i * RECORD_DWORDS;
+		slot.words[o] = min(count, push_data.index_buffer_size);
+		slot.words[o + 1u] = instances;
+		slot.words[o + 2u] = args.words[a + 2u];
+		slot.words[o + 3u] = args.words[a + 3u];
+		slot.words[o + 4u] = args.words[a + 4u];
+		if (count != 0u && instances != 0u) {
+			drawn++;
+			largest = max(largest, count);
+			if (count > push_data.index_buffer_size) {
+				clamped++;
+				first_clamped = min(first_clamped, i);
+			}
+		}
+	}
+	atomicAdd(s_drawn, drawn);
+	atomicAdd(s_clamped, clamped);
+	atomicMax(s_largest, largest);
+	atomicMin(s_first_clamped, first_clamped);
+	barrier();
+
+	if (lane == 0u) {
+		const uint first = s_first_clamped;
+		slot.words[0] = s_drawn;
+		slot.words[1] = s_clamped;
+		slot.words[2] = s_largest;
+		slot.words[3] = push_data.generation;
+		slot.words[4] = first;
+		slot.words[5] = first != 0xffffffffu
+		                    ? args.words[push_data.args_word + first * push_data.stride_dwords]
+		                    : 0u;
+		slot.words[6] = 0u;
+		slot.words[7] = 0u;
+	}
+}

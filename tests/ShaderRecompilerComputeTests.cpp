@@ -45,6 +45,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/indexClamp.h"
 #include "graphics/host_gpu/renderer/meshIndirect.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -7821,6 +7822,172 @@ public:
     context.ShutdownGpu();
     std::printf("[gpu]     %-32s ok (%zu records, mode %u)\n", name, cases.size(),
                 static_cast<unsigned>(MI::GetMode()));
+  }
+
+  // KYTY_NATIVE_INDEX_CLAMP (renderer/indexClamp.h). The CPU path a native indirect indexed draw
+  // would take, record by record (CommandProcessor::DrawIndirect / DrawIndirectMulti): the index
+  // count it draws is min(count, INDEX_BUFFER_SIZE), the rest of the record unchanged. Written
+  // independently of NativeIndexClamp::Clamp, which it checks with the GPU clamp
+  // (gpu_index_clamp.comp through NativeIndexClamp::Converter).
+  void CheckIndexClampConversion() {
+    constexpr const char *name = "IndexClampConversion";
+    namespace IC = NativeIndexClamp;
+    struct Case {
+      u32 max_count;
+      u32 stride_dwords;
+      bool has_count;
+      u32 count;
+      u32 index_buffer_size;
+      std::vector<std::array<u32, 5>> records;
+    };
+    std::vector<Case> cases{
+        // Within the bound range: unchanged.
+        {1, 5, false, 0, 100, {{36, 1, 10, 0xfffffffbu, 7}}},
+        // A count past INDEX_BUFFER_SIZE: clamped, start index kept.
+        {1, 5, false, 0, 64, {{1000, 2, 10, 3, 1}}},
+        // The worst record: 4 G indices.
+        {1, 5, false, 0, 300, {{0xffffffffu, 1, 0, 0, 0}}},
+        // Exactly INDEX_BUFFER_SIZE: not clamped.
+        {1, 5, false, 0, 64, {{64, 1, 0, 0, 0}}},
+        // No instances: clamped in the copy, but draws nothing and is not counted.
+        {1, 5, false, 0, 64, {{5000, 0, 0, 0, 0}}},
+        // Multi-draw with padding between records.
+        {4, 8, false, 0, 50, {{10, 1, 0, 0, 0}, {51, 3, 4, 2, 1}, {0, 9, 0, 0, 0}, {99999, 1, 7, 0, 2}}},
+        // Count buffer: 2 of 4 records drawn (the clamped third is not read by the draw).
+        {4, 5, true, 2, 20, {{30, 1, 0, 0, 0}, {5, 1, 0, 0, 0}, {800, 1, 0, 0, 0}, {1, 1, 0, 0, 0}}},
+        // Count buffer above max_count: max_count records.
+        {2, 6, true, 9, 20, {{21, 1, 0, 0, 0}, {22, 1, 0, 0, 0}}},
+        // Count buffer 0: nothing.
+        {3, 5, true, 0, 20, {{100, 1, 0, 0, 0}, {100, 1, 0, 0, 0}, {100, 1, 0, 0, 0}}},
+    };
+    // Many records: every lane of the workgroup loops; every seventh is clamped.
+    {
+      Case many{200, 5, false, 0, 1000, {}};
+      for (u32 i = 0; i < many.max_count; i++) {
+        many.records.push_back({i % 7u == 3u ? 1001u + i : i * 5u, 1u + i % 2u, i, i * 3u, i});
+      }
+      cases.push_back(many);
+    }
+
+    const auto words_of = [](const Case &c) {
+      std::vector<u32> words(static_cast<size_t>(c.max_count) * c.stride_dwords, 0xdeadbeefu);
+      for (u32 i = 0; i < c.max_count; i++) {
+        std::copy(c.records[i].begin(), c.records[i].end(), words.begin() + i * c.stride_dwords);
+      }
+      return words;
+    };
+    const auto inputs_of = [](const Case &c) {
+      IC::Inputs inputs;
+      inputs.stride_dwords = c.stride_dwords;
+      inputs.max_count = c.max_count;
+      inputs.has_count = c.has_count;
+      inputs.index_buffer_size = c.index_buffer_size;
+      return inputs;
+    };
+    // The simulated CPU path.
+    const auto expect = [&](const Case &c, const IC::Result &result, const char *what) {
+      const u32 drawn_records = c.has_count ? std::min(c.count, c.max_count) : c.max_count;
+      Require(name, what, result.records.size() == static_cast<size_t>(drawn_records) * 5u,
+              "the clamp holds " + std::to_string(result.records.size() / 5u) + " records, expected " +
+                  std::to_string(drawn_records));
+      u32 drawn = 0, clamped = 0, largest = 0, first = UINT32_MAX, first_count = 0;
+      for (u32 i = 0; i < drawn_records && result.records.size() == drawn_records * 5u; i++) {
+        const auto &args = c.records[i];
+        const u32 index_count = std::min(args[0], c.index_buffer_size);
+        const std::array<u32, 5> cpu{index_count, args[1], args[2], args[3], args[4]};
+        Require(name, what, std::equal(cpu.begin(), cpu.end(), result.records.begin() + i * 5u),
+                "record " + std::to_string(i) + " count " + std::to_string(result.records[i * 5u]) +
+                    ", expected the CPU path's " + std::to_string(index_count));
+        if (args[0] != 0 && args[1] != 0) {
+          drawn++;
+          largest = std::max(largest, args[0]);
+          if (index_count != args[0]) {
+            if (clamped == 0) {
+              first = i;
+              first_count = args[0];
+            }
+            clamped++;
+          }
+        }
+      }
+      Require(name, what,
+              result.drawn == drawn && result.clamped == clamped && result.largest == largest &&
+                  result.first_clamped == first && result.first_clamped_count == first_count,
+              "counts drawn " + std::to_string(result.drawn) + " clamped " +
+                  std::to_string(result.clamped) + " largest " + std::to_string(result.largest) +
+                  " first " + Hex(result.first_clamped) + ", expected " + std::to_string(drawn) +
+                  " " + std::to_string(clamped) + " " + std::to_string(largest) + " " + Hex(first));
+    };
+    for (const auto &c : cases) {
+      expect(c, IC::Clamp(inputs_of(c), words_of(c), c.count), "reference");
+    }
+
+    // The GPU clamp of every case, in one recording.
+    EnsureRuntimeContext();
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    {
+      auto &graphics = context.GetGraphics();
+      // Each case's records at a 4 KiB step plus an odd dword offset, its count dword after them.
+      constexpr uint64_t case_step = 8192;
+      Libs::Graphics::Buffer args_buffer(graphics, scheduler, MemoryUsage::Upload, 0,
+                                         vk::BufferUsageFlagBits::eStorageBuffer,
+                                         case_step * cases.size());
+      Require(name, "argument buffer", !args_buffer.Mapped().empty(),
+              "the argument buffer is not host visible");
+      IC::Converter converter(context);
+      const auto &totals = IC::GetTotals();
+      const auto checks = totals.checks.load();
+      const auto clamped_before = totals.clamped.load();
+      std::vector<IC::Converter::Slot> slots;
+      uint64_t clamped_expected = 0;
+      for (size_t i = 0; i < cases.size(); i++) {
+        const auto &c = cases[i];
+        const auto words = words_of(c);
+        const auto offset = case_step * i + 4u * (i % 3u);
+        const auto count_offset = offset + words.size() * 4u + 4u;
+        std::memcpy(args_buffer.Mapped().data() + offset, words.data(), words.size() * 4u);
+        std::memcpy(args_buffer.Mapped().data() + count_offset, &c.count, 4u);
+        args_buffer.Flush(offset, count_offset + 4u - offset);
+        slots.push_back(converter.Reserve(c.max_count));
+        converter.Record(scheduler.Current(), slots.back(), inputs_of(c), args_buffer.Handle(), offset,
+                         args_buffer.Handle(), count_offset, 0x1000u * i);
+        clamped_expected += IC::Clamp(inputs_of(c), words, c.count).clamped;
+      }
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      for (size_t i = 0; i < cases.size(); i++) {
+        const auto &c = cases[i];
+        const auto words = converter.ReadSlot(slots[i]);
+        const auto twin = IC::Clamp(inputs_of(c), words_of(c), c.count);
+        IC::Result gpu;
+        gpu.drawn = words[IC::DrawnWord];
+        gpu.clamped = words[IC::ClampedWord];
+        gpu.largest = words[IC::LargestWord];
+        gpu.first_clamped = words[IC::FirstClampedWord];
+        gpu.first_clamped_count = words[IC::FirstClampedCountWord];
+        gpu.records.assign(words.begin() + IC::HeaderDwords,
+                           words.begin() + IC::HeaderDwords + twin.records.size());
+        const auto what = "gpu case " + std::to_string(i);
+        expect(c, gpu, what.c_str());
+        Require(name, what.c_str(), words[IC::GenerationWord] == slots[i].generation,
+                "the slot does not hold its generation");
+        Require(name, what.c_str(), gpu == twin, "the GPU clamp differs from NativeIndexClamp::Clamp");
+      }
+      Require(name, "completion checks",
+              totals.checks.load() - checks == cases.size() &&
+                  totals.clamped.load() - clamped_before == clamped_expected,
+              "the completion checks did not count every clamp");
+    }
+    scheduler.Finish();
+    context.ShutdownGpu();
+    std::printf("[gpu]     %-32s ok (%zu cases)\n", name, cases.size());
   }
 
   // KYTY_SAMPLER_MEMO, set-associative: SamplerMemoWays S#s whose memo slot collides all stay
@@ -60051,6 +60218,11 @@ int main(int argc, char **argv) {
     vulkan.CheckMeshIndirectDraw();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--index-clamp-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckIndexClampConversion();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-memo-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckSamplerMemo();
@@ -60420,6 +60592,7 @@ int main(int argc, char **argv) {
   vulkan.CheckEagerReadback();
   vulkan.CheckMeshIndirectConversion();
   vulkan.CheckMeshIndirectDraw();
+  vulkan.CheckIndexClampConversion();
   vulkan.CheckSamplerMemo();
   vulkan.CheckSetReuseFresh();
 #endif
