@@ -1201,6 +1201,8 @@ private:
 	[[nodiscard]] bool TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output);
 	// The depth attachment last drawn together with `color` (NoteDlssTargets), or none.
 	[[nodiscard]] ImageId UpscalerDepthFor(ImageId color) const;
+	// sceneDepth.h: copies the depth of the draw before when the solid objects' drawing stops with this draw.
+	void TakeSceneDepth(CommandBuffer& buffer, uint32_t color_targets, ImageId depth);
 	// ASTROHYBRID_XESS (xess.h): the same pass replaced by XeSS Super Resolution.
 	[[nodiscard]] bool TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
 	                                  ImageId output);

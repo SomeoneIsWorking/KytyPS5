@@ -42,6 +42,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sceneDepth.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -4248,6 +4249,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		FoldResolvedBindings(m_context.GetTextureCache(), stages);
 	}
 
+	if (SceneDepth::Requested()) [[unlikely]] {
+		TakeSceneDepth(buffer, state.color_count, state.depth_info.image_id);
+	}
 	// ASTROHYBRID_DLSS (dlss.h), ASTROHYBRID_FSR (fsrUpscale.h) and ASTROHYBRID_XESS (xess.h): depth
 	// attachments by colour target, and the game's temporal upscale replaced by DLSS, FSR or XeSS
 	// (one of them, in that order). A replaced draw records nothing else; like a skipped one
