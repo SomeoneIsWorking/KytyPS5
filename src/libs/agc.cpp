@@ -43,6 +43,12 @@
 #include <string>
 #include <vector>
 
+#include <fmt/format.h>
+#if defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
+
 #ifdef min
 #undef min
 #endif
@@ -2874,6 +2880,44 @@ uint32_t KYTY_SYSV_ABI AgcDcbDrawIndexOffsetGetSize() {
 	return 5u * 4u;
 }
 
+#if defined(__linux__)
+// The guest's return addresses from its frame-pointer chain; a broken chain ends the walk.
+static std::string GuestCallers(const void* frame) {
+	constexpr uint64_t FrameLimit = 0x100000;
+	std::string        callers;
+	auto               address = reinterpret_cast<uint64_t>(frame);
+	for (uint32_t depth = 0; depth < 12; depth++) {
+		uint64_t    words[2] = {};
+		const iovec to {words, sizeof(words)};
+		const iovec from {reinterpret_cast<void*>(address), sizeof(words)};
+		if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != sizeof(words)) {
+			break;
+		}
+		callers += fmt::format(" 0x{:x}", words[1]);
+		if (words[0] <= address || words[0] - address > FrameLimit) {
+			break;
+		}
+		address = words[0];
+	}
+	return callers;
+}
+#endif
+
+// A null draw base is what IndirectDrawOp stops on; only the recording thread knows who set it.
+static void ReportNullDrawBase([[maybe_unused]] const void* frame) {
+	static std::atomic<uint32_t> report_count {0};
+	if (report_count.fetch_add(1, std::memory_order_relaxed) >= 16) {
+		return;
+	}
+#if defined(__linux__)
+	const auto callers = GuestCallers(frame);
+#else
+	const std::string callers = " unknown";
+#endif
+	Log::WriteToConsoleAndLog(
+	    fmt::format("draw SET_BASE with a null address, recorded by{}\n", callers));
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetBaseIndirectArgs(CommandBuffer* buf, uint32_t shader_type,
                                                   const volatile void* indirect_base_addr) {
 	PRINT_NAME();
@@ -2889,6 +2933,9 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetBaseIndirectArgs(CommandBuffer* buf, uint32_t s
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
 	const auto addr = reinterpret_cast<uint64_t>(indirect_base_addr);
+	if (shader_type == 0 && addr < 8u) {
+		ReportNullDrawBase(__builtin_frame_address(0));
+	}
 
 	cmd[0] = KYTY_PM4(4, Pm4::IT_SET_BASE, 0u) | (shader_type << 1u);
 	cmd[1] = 1u;
