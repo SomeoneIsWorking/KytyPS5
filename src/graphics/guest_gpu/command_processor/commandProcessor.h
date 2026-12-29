@@ -464,6 +464,9 @@ private:
 	uint32_t         m_index_buffer_size                = 0;
 	uint64_t         m_index_base_addr                  = 0;
 	uint64_t         m_draw_indirect_args_base_addr     = 0;
+	// Draw SET_BASE packets parsed and the stream of the last one, for IndirectDrawOp's fatal.
+	uint64_t         m_draw_set_base_count              = 0;
+	uint64_t         m_draw_set_base_stream             = 0;
 	uint64_t         m_dispatch_indirect_args_base_addr = 0;
 	// Front view of the persistent instance count (KYTY_CP_SEQ inline/reference): the last
 	// SET_NUM_INSTANCES value while no indirect draw followed it (known), which draws without

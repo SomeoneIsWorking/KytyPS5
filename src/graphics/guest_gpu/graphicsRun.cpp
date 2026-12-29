@@ -2409,6 +2409,8 @@ void CommandProcessor::SetIndexBufferSize(uint32_t index_buffer_size) {
 
 void CommandProcessor::SetDrawIndirectArgsBaseAddress(uint64_t draw_indirect_args_base_addr) {
 	m_draw_indirect_args_base_addr = draw_indirect_args_base_addr;
+	m_draw_set_base_count++;
+	m_draw_set_base_stream = g_current_execution != nullptr ? g_current_execution->m_stream_id : 0;
 }
 
 void CommandProcessor::SetDispatchIndirectArgsBaseAddress(
@@ -2830,10 +2832,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
 }
 
 CpSeq::DrawIndirectOp CommandProcessor::IndirectDrawOp(uint32_t data_offset,
-                                                      uint32_t draw_initiator, bool indexed) {
+                                                       uint32_t draw_initiator, bool indexed) {
 	// Indexed records select the DMA index source (0), auto-index records generated indices (2).
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
-	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
+	if (m_draw_indirect_args_base_addr == 0) {
+		EXIT("indirect draw without an arguments base: %s (%" PRIu64
+		     " draw SET_BASE packets parsed, the last in stream %" PRIu64
+		     "); draw in stream %" PRIu64 ", event id %d, front mode %u, data offset 0x%08" PRIx32
+		     ", initiator 0x%08" PRIx32 ", indexed %d\n",
+		     m_draw_set_base_count == 0 ? "never set" : "set to a null address",
+		     m_draw_set_base_count, m_draw_set_base_stream,
+		     g_current_execution != nullptr ? g_current_execution->m_stream_id : 0,
+		     m_interrupt_event_id, static_cast<uint32_t>(m_front_mode), data_offset, draw_initiator,
+		     indexed ? 1 : 0);
+	}
 	CpSeq::DrawIndirectOp op;
 	op.args_base           = m_draw_indirect_args_base_addr;
 	op.index_base_addr     = m_index_base_addr;
@@ -4946,6 +4958,8 @@ void CommandProcessor::CopyFrontState(const CommandProcessor& from) {
 	m_index_buffer_size                = from.m_index_buffer_size;
 	m_index_base_addr                  = from.m_index_base_addr;
 	m_draw_indirect_args_base_addr     = from.m_draw_indirect_args_base_addr;
+	m_draw_set_base_count              = from.m_draw_set_base_count;
+	m_draw_set_base_stream             = from.m_draw_set_base_stream;
 	m_dispatch_indirect_args_base_addr = from.m_dispatch_indirect_args_base_addr;
 	m_front_num_instances              = from.m_front_num_instances;
 	m_front_instances_known            = from.m_front_instances_known;
@@ -5602,6 +5616,8 @@ void CommandProcessor::CopyFrontStateForPrefetch(const CommandProcessor& from) {
 	m_index_buffer_size                = from.m_index_buffer_size;
 	m_index_base_addr                  = from.m_index_base_addr;
 	m_draw_indirect_args_base_addr     = from.m_draw_indirect_args_base_addr;
+	m_draw_set_base_count              = from.m_draw_set_base_count;
+	m_draw_set_base_stream             = from.m_draw_set_base_stream;
 	m_dispatch_indirect_args_base_addr = from.m_dispatch_indirect_args_base_addr;
 	m_front_num_instances              = from.m_front_num_instances;
 	m_front_instances_known            = from.m_front_instances_known;
