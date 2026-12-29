@@ -11023,6 +11023,8 @@ public:
     uint32_t height = 0;
     uint32_t pitch = 0;
     uint64_t size = 0;
+    // Nonzero: a DCC colour target whose metadata starts here (no keys: never a fast clear).
+    uint64_t dcc = 0;
   };
 
   struct AliasColour {
@@ -11092,6 +11094,10 @@ public:
     desc.view_info.usage = type == TextureCache::BindingType::RenderTarget
                                ? vk::ImageUsageFlagBits::eColorAttachment
                                : vk::ImageUsageFlagBits::eSampled;
+    if (surface.dcc != 0) {
+      desc.info.metadata.kind = ImageMetadataKind::Dcc;
+      desc.info.metadata.range = {surface.dcc, 0};
+    }
     return desc;
   }
 
@@ -11568,7 +11574,7 @@ public:
       CloseAliasHeap(*heap);
     }
 
-    // 6. The guest's buffer copy kernel between two same-layout targets run as
+    // 6. The guest's buffer copy kernel between two same-layout DCC targets run as
     //    TextureCache::CopyImageBytes (KYTY_COMPUTE_IMAGE_COPY): X into Y, with a clean image Z
     //    inside Y and a GPU-written image W straddling Y's end, as in Astro Bot's transient heap.
     //    Every image and every byte of Y, padding included, reads as after the guest's copy, and
@@ -11579,8 +11585,10 @@ public:
       auto heap = OpenAliasHeap(heap_base, 0x4000000, sentinel);
       auto &context = *heap->owner;
       auto &textures = context.GetTextureCache();
-      const auto x = MakeAliasSurface("X", heap_base, 1920, 1080);
-      const auto y = MakeAliasSurface("Y", heap_base + 0x1000000, 1920, 1080);
+      auto x = MakeAliasSurface("X", heap_base, 1920, 1080);
+      auto y = MakeAliasSurface("Y", heap_base + 0x1000000, 1920, 1080);
+      x.dcc = heap_base + 0x3000000;
+      y.dcc = heap_base + 0x3010000;
       const auto z = MakeAliasSurface("Z", y.address + 0x200000, 960, 540);
       const auto w = MakeAliasSurface("W", y.address + y.size - 0x80000, 480, 270);
       const auto x_info = AliasDesc(x, TextureCache::BindingType::Texture).info;
@@ -11588,9 +11596,13 @@ public:
       Require(name, "same guest byte layout", SameGuestByteLayout(x_info, y_info),
               "two 1080p RGBA16F targets of one layout do not compare equal");
       auto other = y_info;
-      other.metadata.kind = ImageMetadataKind::Dcc;
-      Require(name, "metadata layout", !SameGuestByteLayout(x_info, other),
-              "a byte copy into an image with DCC metadata was taken as a texel copy");
+      other.metadata.kind = ImageMetadataKind::Htile;
+      Require(name, "HTILE layout", !SameGuestByteLayout(x_info, other),
+              "a byte copy into an image with HTILE metadata was taken as a texel copy");
+      other = y_info;
+      other.metadata.compression = VideoOutCompression::Dcc256_256_0;
+      Require(name, "compressed layout", !SameGuestByteLayout(x_info, other),
+              "a byte copy into a compressed video-out surface was taken as a texel copy");
       other = y_info;
       other.stencil = {y.address + y.size, 0x10000};
       Require(name, "stencil layout", !SameGuestByteLayout(x_info, other),

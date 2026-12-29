@@ -168,11 +168,14 @@ struct ImageInfo {
 };
 
 // Two images whose guest bytes hold their texels the same way, with nothing outside their range
-// (metadata, stencil plane) that gives the bytes meaning: a byte copy of one's range into the
-// other's gives the second the first's texels.
+// that gives the bytes meaning: a byte copy of one's range into the other's gives the second the
+// first's texels. DCC is allowed: a rebuild reads the bytes as uncompressed texels, and its fast
+// clears come from each image's own metadata bytes, which the copy does not change. HTILE (depth
+// clear state), stencil planes, compressed video-out surfaces and multisampling are not.
 [[nodiscard]] inline bool SameGuestByteLayout(const ImageInfo& a, const ImageInfo& b) noexcept {
 	const auto standalone = [](const ImageInfo& info) {
-		return info.samples == 1 && !info.HasStencil() && !info.HasMetadata() &&
+		return info.samples == 1 && !info.IsDepth() && !info.HasStencil() &&
+		       info.metadata.kind != ImageMetadataKind::Htile &&
 		       info.metadata.compression == VideoOutCompression::Uncompressed;
 	};
 	return standalone(a) && standalone(b) && a.data.size == b.data.size &&
