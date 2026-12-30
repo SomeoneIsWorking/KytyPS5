@@ -97,6 +97,17 @@ and `ExecuteIndirect`):
 Output: `DrawResolve 10s: ...` every 10 s from the commit path, and `DrawResolve total: ...` at
 idle in the CP replay (`kyty_cp_replay`).
 
+## Texture sets of draws that do not continue
+
+`KYTY_TEXTURE_SET_CENSUS=1` (live, `drawPrep/textureSetCensus.h`) counts, for draws that neither
+continue nor recall a draw run, whether their texture sets were already resolved in the running
+rendering instance or an earlier one, and how many of the sets' images changed since. It also counts
+why rendering instances end and whether the next one has the same attachments; the causes are named
+only with `KYTY_GPU_OP_COUNTERS=1` or `KYTY_GPU_OP_PROFILE`. Nothing is reused.
+
+Output: `TextureSetCensus ...` lines every 10 guest frames and at the end of a CP replay.
+Test: `shader_recompiler_compute_tests --draw-run-recall-only` with the switch on.
+
 ## Concurrent reads (stage 1)
 
 Every structure below has one writer, the GPU thread. Worker reads go through the shared accessors

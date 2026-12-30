@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/queueSubmission.h"
 #include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+#include "graphics/host_gpu/renderer/drawPrep/textureSetCensus.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorSetReuse.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -20,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -482,6 +484,7 @@ private:
 	uint32_t            m_debug_arg3      = 0;
 	uint64_t            m_debug_arg4      = 0;
 	mutable RenderState m_render_state;
+	mutable RenderState m_census_ended; // KYTY_TEXTURE_SET_CENSUS: the last instance that ended
 	mutable bool        m_rendering   = false;
 	mutable uint64_t    m_rendering_serial  = 0;
 	mutable uint32_t    m_occlusion_control = 0;
@@ -1496,6 +1499,10 @@ private:
 	void                       BeginDrawRun();
 	[[nodiscard]] bool DrawRunCommandUnchanged(const CommandBuffer& buffer) const;
 	[[nodiscard]] DrawRunImage MakeDrawRunImage(ImageId id, bool texture) const;
+	// What of the marked image changed (TextureSetCensus::ImageChangeNames; 0: nothing). GPU thread,
+	// under the texture-cache lock.
+	[[nodiscard]] static uint32_t DrawRunImageChange(const DrawRunImage& mark, const Image* image,
+	                                                 bool compare_serial);
 	// attachments_only: the textures of the record are not checked (KYTY_DRAW_RUN_ACQUIRE).
 	// DrawRunImagesChange: 0 when unchanged, else the first difference (verify-mode detail).
 	// attachment_serials: false compares the content serials of the textures only (a recall).
@@ -1601,6 +1608,29 @@ private:
 	void DrawRunKeyDiagResolved(const CommandBuffer& buffer, std::span<PreparedBindings* const> stages,
 	                            const PipelineCache::Pipeline& pipeline, const RenderState& rendering,
 	                            bool recorded);
+	// KYTY_TEXTURE_SET_CENSUS (drawPrep/textureSetCensus.h; GPU thread).
+	struct CensusImage {
+		DrawRunImage mark;
+		uint64_t     page_version = 0; // of the image lookup's first page
+	};
+	struct CensusSet {
+		uint64_t                 rendering_serial = 0;
+		bool                     reusable         = false;
+		std::vector<CensusImage> images;
+	};
+	struct CensusState {
+		std::unordered_map<uint64_t, CensusSet>   sets;
+		std::optional<TextureSetCensus::Lookup>   lookup; // this draw's
+		uint64_t                                  rendering_serial = 0; // the previous recorded draw's
+		uint64_t                                  pipeline         = 0;
+		uint64_t                                  structure        = 0;
+	};
+	CensusState m_census;
+	[[nodiscard]] static uint64_t CensusSetKey(const ShaderStageRuntime& runtime);
+	[[nodiscard]] uint64_t        CensusPageVersion(const DrawRunImage& mark) const;
+	void CensusLookup(const CommandBuffer& buffer, const DrawRenderState& state);
+	void CensusRecord(const CommandBuffer& buffer, const DrawRenderState& state,
+	                  std::span<PreparedBindings* const> stages, const PipelineCache::Pipeline& pipeline);
 	bool          m_in_engine_commit   = false;
 	bool          m_prepared_validated = false; // RefreshShaders accepted the draw's preparation
 	uint32_t      m_run_slice_offset   = 0;

@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawPrep/textureSetCensus.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -959,6 +960,18 @@ static bool SameRendering(const RenderState& a, const RenderState& b) {
 	return true;
 }
 
+static TextureSetCensus::Next CompareInstances(const RenderState& ended, const RenderState& next) {
+	if (SameRendering(ended, next)) {
+		return TextureSetCensus::Next::Same;
+	}
+	bool same_views = ended.num_color_attachments == next.num_color_attachments &&
+	                  ended.depth_stencil_attachment.image_view == next.depth_stencil_attachment.image_view;
+	for (uint32_t i = 0; same_views && i < next.num_color_attachments; i++) {
+		same_views = ended.color_attachments[i].image_view == next.color_attachments[i].image_view;
+	}
+	return same_views ? TextureSetCensus::Next::Other : TextureSetCensus::Next::DifferentTargets;
+}
+
 void CommandBuffer::BeginRendering(const RenderState& state) const {
 	const auto count_control = GetRegisters().GetDepthCountControl();
 	auto&      occlusion     = m_context.GetOcclusionCounter();
@@ -1084,6 +1097,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 			                    static_cast<uint32_t>(db.z_info.format));
 		}
 	}
+	if (TextureSetCensus::Enabled()) [[unlikely]] {
+		TextureSetCensus::Get().NoteInstanceBegin(CompareInstances(m_census_ended, state));
+	}
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state = state;
 	for (auto& color: m_render_state.color_attachments) {
@@ -1112,6 +1128,11 @@ void CommandBuffer::EndRendering() const {
 		return;
 	}
 	GpuOpProfiler::CountEndRendering();
+	if (TextureSetCensus::Enabled()) [[unlikely]] {
+		const auto* site = GpuOpProfiler::Detail::t_site;
+		TextureSetCensus::Get().NoteInstanceEnd(site != nullptr ? site->name : "an unnamed site");
+		m_census_ended = m_render_state;
+	}
 	// The occlusion counter may also record a query reduction here (Accumulate): foreign work.
 	++m_internal_recording;
 	m_context.GetOcclusionCounter().End();

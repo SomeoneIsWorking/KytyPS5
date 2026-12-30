@@ -730,7 +730,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, bool force_completion) {
 		// other command (or recorded natively in an open direct window); the recorder then stamps
 		// the timing end, ends the buffer and hands it to the broker or the queue. The tick is
 		// allocated here, exactly as in queued mode.
-		m_command.EndRendering();
+		{
+			KYTY_GPU_OP_SITE("submit");
+			m_command.EndRendering();
+		}
 		m_command.FlushBarriers();
 		m_command.CloseDirectWindow();
 		CommandStream::SubmitPacket packet;

@@ -397,8 +397,8 @@ void CountMiss(Miss miss) noexcept;
 void CountVerifyCheck() noexcept;
 [[nodiscard]] uint32_t MismatchLogLimit();
 void ReportMismatch(const char* what, uint64_t detail = 0);
-// GPU thread: the 10-second console line.
-void PrintSummary();
+// GPU thread: the 10-second console line; `at_end` prints what is left of a shorter run.
+void PrintSummary(bool at_end = false);
 
 } // namespace DrawRun
 } // namespace Libs::Graphics

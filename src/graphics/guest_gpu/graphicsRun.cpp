@@ -29,6 +29,7 @@
 #include "graphics/host_gpu/readFaultDiag.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
+#include "graphics/host_gpu/renderer/drawPrep/textureSetCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
@@ -1904,6 +1905,9 @@ bool GuestGpu::Process(Submission& submission) {
 	}
 	if (first_slice && submission.reset_processor && submission.type != SubmissionType::Compute) {
 		CommitStats::OnFrameBoundary();
+		if (TextureSetCensus::Enabled()) {
+			TextureSetCensus::Get().OnFrameBoundary();
+		}
 		CpGaps::NoteFrame();
 		Common::PrepPhases::NoteFrame();
 	}
@@ -2033,6 +2037,9 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
 		// sceAgcSuspendPoint.
 		if (submission.reset_processor && submission.type != SubmissionType::Compute) {
 			CommitStats::OnFrameBoundary();
+			if (TextureSetCensus::Enabled()) {
+				TextureSetCensus::Get().OnFrameBoundary();
+			}
 			CpGaps::NoteFrame();
 			Common::PrepPhases::NoteFrame();
 		}

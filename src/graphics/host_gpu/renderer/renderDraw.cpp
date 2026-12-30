@@ -2123,6 +2123,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	// KYTY_DRAW_RUN (drawPrep/drawRun.h): a continuation keeps the previous draw's targets (the
 	// entries are still in `state`: the fast reset leaves them, DrawRunCandidate requires it).
 	m_run_slice_offset = render_target_slice_offset;
+	m_census.lookup.reset();
 	const bool run_candidate =
 	    DrawRun::Enabled() &&
 	    (DrawRunCandidate(buffer, state, render_target_slice_offset) ||
@@ -2140,6 +2141,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			return true;
 		}
 		m_run_verify = true;
+	}
+	if (TextureSetCensus::Enabled()) [[unlikely]] {
+		CensusLookup(buffer, state);
 	}
 	KYTY_PROFILER_DETAIL_BLOCK("Draw::ResolveTargets");
 	// KYTY_DRAW_RUN_TARGETS (drawRun.h): the record's targets, when their inputs are the record's.
@@ -2542,6 +2546,39 @@ static bool DrawRunTextureReady(const Image& image) {
 	return image.track_addr == image.live.address && image.track_addr_end == image.live.End();
 }
 
+uint32_t RenderExecutor::DrawRunImageChange(const DrawRunImage& mark, const Image* image, bool compare_serial) {
+	if (image == nullptr) {
+		return 1;
+	} else if (image->backing.image != mark.image) {
+		return 2;
+	} else if (image->registered != mark.registered) {
+		return 3;
+	} else if (image->binding.needs_rebind) {
+		return 4;
+	} else if (image->resident_first != mark.resident_first) {
+		return 5;
+	} else if (image->backing.state.layout != mark.layout) {
+		return 6;
+	} else if (image->backing.state.access_mask != mark.access) {
+		return 7;
+	} else if (image->backing.state.pl_stage != mark.stage) {
+		return 8;
+	} else if (image->backing.subresource_states.empty() != mark.single_state) {
+		return 9;
+	} else if (compare_serial && image->ContentSerial() != mark.serial) {
+		return 10;
+	} else if (!image->info.data.Empty() && !image->registered) {
+		return 11;
+	} else if (!image->info.data.Empty() && image->IsCpuDirty()) {
+		return 12;
+	} else if (!image->info.data.Empty() && image->IsBufferModified()) {
+		return 13;
+	} else if (mark.texture && !DrawRunTextureReady(*image)) {
+		return 14;
+	}
+	return 0;
+}
+
 // Whether every image the recorded structure refers to still has the identity and state the
 // previous draw left it in, with nothing the normal path's resolution would refresh (CPU-dirty or
 // buffer-modified contents, a released tracking range, a rebind request) (GPU thread; images change
@@ -2561,43 +2598,12 @@ uint32_t RenderExecutor::DrawRunImagesChange(bool compare_serials, bool attachme
 			continue;
 		}
 		const auto* image = images.try_get(mark.id);
-		uint32_t    field = 0;
-		if (image == nullptr) {
-			field = 1;
-		} else if (image->backing.image != mark.image) {
-			field = 2;
-		} else if (image->registered != mark.registered) {
-			field = 3;
-		} else if (image->binding.needs_rebind) {
-			field = 4;
-		} else if (image->resident_first != mark.resident_first) {
-			field = 5;
-		} else if (image->backing.state.layout != mark.layout) {
-			field = 6;
-		} else if (image->backing.state.access_mask != mark.access) {
-			field = 7;
-		} else if (image->backing.state.pl_stage != mark.stage) {
-			field = 8;
-		} else if (image->backing.subresource_states.empty() != mark.single_state) {
-			field = 9;
-		} else if (compare_serials && (mark.texture || attachment_serials) &&
-		           image->ContentSerial() != mark.serial) {
-			field = 10;
-		} else if (!image->info.data.Empty() && !image->registered) {
-			field = 11;
-		} else if (!image->info.data.Empty() && image->IsCpuDirty()) {
-			field = 12;
-		} else if (!image->info.data.Empty() && image->IsBufferModified()) {
-			field = 13;
-		} else if (mark.texture && !DrawRunTextureReady(*image)) {
-			field = 14;
-		}
+		const auto  field =
+		    DrawRunImageChange(mark, image, compare_serials && (mark.texture || attachment_serials));
 		if (field != 0) {
 			static uint32_t logged = 0;
 			if (log_change && logged++ < DrawRun::MismatchLogLimit()) {
-				static const char* names[] = {"none", "slot freed", "native image", "registration",
-				    "rebind", "residency", "layout", "access", "stage", "subresource state",
-				    "content serial", "unregistered", "CPU dirty", "buffer modified", "texture refresh"};
+				const auto& names = TextureSetCensus::ImageChangeNames;
 				std::printf("DrawRunVerifyImage: mark=%u role=%s field=%s guest=0x%llx size=0x%llx "
 				            "layout=%u->%u access=0x%llx->0x%llx stage=0x%llx->0x%llx "
 				            "serial=%llu->%llu subresources=%zu feedback=%llu/%llu attachment=%llu run=%llu active=%llu\n",
@@ -2659,6 +2665,132 @@ bool RenderExecutor::DrawRunImagesUnchanged(bool compare_serials, bool attachmen
 		m_run.image_epoch = epoch;
 	}
 	return unchanged;
+}
+
+uint64_t RenderExecutor::CensusSetKey(const ShaderStageRuntime& runtime) {
+	const auto&           program = *runtime.program;
+	const auto&           words   = *runtime.resources;
+	std::vector<uint64_t> key {static_cast<uint64_t>(program.stage)};
+	for (size_t i = 0; i < program.info.images.size(); i++) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(words.images[i]);
+		key.push_back(TextureBindingMemo::Hash(
+		    TextureBindingMemo::MakeKey(program.info.images[i], descriptor.fields)));
+	}
+	for (const auto& sampler: words.samplers) {
+		key.push_back(XXH3_64bits(sampler.dwords.data(), sizeof(sampler.dwords)));
+	}
+	return XXH3_64bits(key.data(), key.size() * sizeof(uint64_t));
+}
+
+uint64_t RenderExecutor::CensusPageVersion(const DrawRunImage& mark) const {
+	TextureCache::ImagePageTable::PageRange pages {};
+	return mark.size != 0 && TextureCache::ImagePageTable::TryGetPageRange(mark.address, mark.size, pages)
+	           ? m_context.GetTextureCache().PageVersion(pages.first)
+	           : 0;
+}
+
+// The draw's sets as earlier draws left them, before the draw resolves or refreshes anything.
+void RenderExecutor::CensusLookup(const CommandBuffer& buffer, const DrawRenderState& state) {
+	TextureSetCensus::Lookup lookup;
+	if (state.vertex_stages_written != 1) {
+		lookup.reusable = false;
+	}
+	auto&            cache = m_context.GetTextureCache();
+	std::scoped_lock lock {cache.m_lock};
+	const auto       stage = [&](const ShaderStageRuntime& runtime) {
+		if (runtime.program->info.images.empty()) {
+			return;
+		}
+		lookup.images += static_cast<uint32_t>(runtime.program->info.images.size());
+		const auto found = m_census.sets.find(CensusSetKey(runtime));
+		if (found == m_census.sets.end()) {
+			lookup.seen = TextureSetCensus::Seen::Never;
+			return;
+		}
+		const auto& set = found->second;
+		if (set.rendering_serial != buffer.ActiveRenderingSerial()) {
+			lookup.seen = std::min(lookup.seen, TextureSetCensus::Seen::EarlierInstance);
+		}
+		lookup.reusable = lookup.reusable && set.reusable;
+		for (const auto& image: set.images) {
+			auto change = DrawRunImageChange(image.mark, cache.m_slot_images.try_get(image.mark.id), true);
+			if (change == 0 && CensusPageVersion(image.mark) != image.page_version) {
+				change = TextureSetCensus::ImageChanges - 1;
+			}
+			if (change != 0) {
+				lookup.changed++;
+				lookup.changes[change]++;
+			}
+		}
+	};
+	stage(state.vertex_info[0].stage);
+	if (state.ps_active) {
+		stage(state.ps_input_info.stage);
+	}
+	if (lookup.images == 0) {
+		lookup.seen = TextureSetCensus::Seen::NoTextures;
+	}
+	m_census.lookup = lookup;
+}
+
+// The recorded draw: its kind, and its sets as it leaves them.
+void RenderExecutor::CensusRecord(const CommandBuffer& buffer, const DrawRenderState& state,
+                                  std::span<PreparedBindings* const> stages,
+                                  const PipelineCache::Pipeline&     pipeline) {
+	auto&      census = TextureSetCensus::Get();
+	auto&      past   = m_census;
+	const auto serial = buffer.ActiveRenderingSerial();
+	const auto handle = static_cast<uint64_t>(
+	    reinterpret_cast<uintptr_t>(static_cast<VkPipeline>(pipeline.pipeline)));
+	std::vector<uint64_t> words;
+	for (const auto* stage: stages) {
+		if (!stage->runtime->program->info.images.empty()) {
+			words.push_back(CensusSetKey(*stage->runtime));
+		}
+	}
+	const auto structure = XXH3_64bits(words.data(), words.size() * sizeof(uint64_t));
+	if (past.lookup) {
+		using Kind = TextureSetCensus::Kind;
+		census.NoteDraw(past.rendering_serial == 0 || past.rendering_serial != serial ? Kind::Instance
+		                : past.pipeline != handle                                     ? Kind::Pipeline
+		                : past.structure != structure                                 ? Kind::Structure
+		                                                                              : Kind::Same,
+		                *past.lookup);
+	} else {
+		census.NoteContinued(!m_run_active);
+	}
+	past.lookup.reset();
+	past.rendering_serial = serial;
+	past.pipeline         = handle;
+	past.structure        = structure;
+
+	auto&                     cache = m_context.GetTextureCache();
+	std::scoped_lock          lock {cache.m_lock};
+	std::vector<DrawRunImage> attachments;
+	for (uint32_t i = 0; i < state.color_count; i++) {
+		attachments.push_back(MakeDrawRunImage(state.color_info[i].image_id, false));
+	}
+	if (state.depth_info.image_id) {
+		attachments.push_back(MakeDrawRunImage(state.depth_info.image_id, false));
+	}
+	if (past.sets.size() > 65536) {
+		past.sets.clear();
+	}
+	for (const auto* stage: stages) {
+		if (stage->images.empty()) {
+			continue;
+		}
+		auto& set            = past.sets[CensusSetKey(*stage->runtime)];
+		set.rendering_serial = serial;
+		set.reusable         = true;
+		set.images.clear();
+		for (const auto& binding: stage->images) {
+			const auto mark = MakeDrawRunImage(binding.image_id, true);
+			set.images.push_back({mark, CensusPageVersion(mark)});
+			set.reusable = set.reusable && binding.desc.type != TextureCache::BindingType::Storage &&
+			               !DrawRunOverAttachment(attachments, mark.address, mark.size);
+		}
+	}
 }
 
 void RenderExecutor::DrawRunMarkBindings() {
@@ -4996,6 +5128,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	CommitStats::StepMark(CommitStats::Step::RunRecord);
+	if (TextureSetCensus::Enabled()) [[unlikely]] {
+		CensusRecord(buffer, state, stages, pipeline);
+	}
 	if (CommitStats::Enabled()) [[unlikely]] {
 		CommitStats::Mark(CommitStats::Phase::Emit);
 		uint64_t textures = 0;

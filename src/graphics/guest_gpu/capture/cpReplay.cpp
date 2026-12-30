@@ -9,8 +9,10 @@
 #include "graphics/shader/shader.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
+#include "graphics/host_gpu/renderer/drawPrep/textureSetCensus.h"
 #include "kernel/memory.h"
 #include "libs/agc.h"
 
@@ -216,6 +218,10 @@ public:
 		DrawPrep::ResolveDigest::Report();
 		DrawPrep::ReportResolveTotals();
 		CommitStats::Report();
+		DrawRun::PrintSummary(true);
+		if (TextureSetCensus::Enabled()) {
+			TextureSetCensus::Get().Report();
+		}
 		CpSeq::ReportVerifyTotals();
 		CpSeq::UnitCensus::Report();
 		if (meter != nullptr) {

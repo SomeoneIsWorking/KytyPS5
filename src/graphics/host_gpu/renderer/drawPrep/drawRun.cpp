@@ -464,7 +464,7 @@ void ReportMismatch(const char* what, uint64_t detail) {
 	}
 }
 
-void PrintSummary() {
+void PrintSummary(bool at_end) {
 	if (!Enabled()) {
 		return;
 	}
@@ -474,7 +474,7 @@ void PrintSummary() {
 	// KYTY_CP_OWNED_COUNTERS (ownedCounters.h): the clock is read every 256th call (the line is
 	// due every 10 s; the commit path calls this once per draw).
 	static uint32_t calls = 0;
-	if (OwnedCounters::g_mode.Get() != 0 && last_ns != 0 && (++calls & 255u) != 0) {
+	if (!at_end && OwnedCounters::g_mode.Get() != 0 && last_ns != 0 && (++calls & 255u) != 0) {
 		return;
 	}
 	const auto                                               now = NowNs();
@@ -482,7 +482,7 @@ void PrintSummary() {
 		last_ns = now;
 		return;
 	}
-	if (now - last_ns < 10'000'000'000ull) {
+	if (!at_end && now - last_ns < 10'000'000'000ull) {
 		return;
 	}
 	const std::array<uint64_t, 27> values {

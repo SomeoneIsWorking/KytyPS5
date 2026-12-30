@@ -21569,6 +21569,8 @@ public:
 
       // Serial reference with textures 0 and 1 (draw k samples texture k % 2).
       clear();
+      auto &census = TextureSetCensus::Get();
+      census = {};
       for (u32 k = 0; k < 2 * draws_per_stream; k++) {
         if (k == draws_per_stream) {
           rewrite(0);
@@ -21581,6 +21583,34 @@ public:
         }
         RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
                                            {.vertex_count = 3, .instance_count = 1});
+      }
+      if (TextureSetCensus::Enabled()) {
+        // Draws 0, 1 and 6 bring a texture's first or new contents, which begins an instance. Draws
+        // 2 and 7 bind a set of the instance before; the others one of their own, unchanged. Draw 1
+        // registered its texture in the 1 MB page of draw 2's, whose lookup is therefore changed.
+        using Kind = TextureSetCensus::Kind;
+        using Seen = TextureSetCensus::Seen;
+        // The optimised build of the pipeline may replace the fast one between two draws, and the
+        // draw after it then counts as Pipeline.
+        const auto within = [&](Seen seen, size_t changed) {
+          return census.At(Kind::Pipeline, seen).changed[changed] +
+                 census.At(Kind::Structure, seen).changed[changed];
+        };
+        census.Print();
+        Require(name, "census of the sets",
+                census.At(Kind::Instance, Seen::Never).draws == 2 &&
+                    census.At(Kind::Instance, Seen::ThisInstance).changed[1] == 1 &&
+                    within(Seen::EarlierInstance, 0) == 1 &&
+                    within(Seen::EarlierInstance, 1) == 1 &&
+                    census.At(Kind::Pipeline, Seen::EarlierInstance).lookup_only +
+                            census.At(Kind::Structure, Seen::EarlierInstance).lookup_only ==
+                        1 &&
+                    within(Seen::ThisInstance, 0) == 7,
+                "the counted draws are not the drawn ones");
+        Require(name, "census of the instances",
+                census.Instances(TextureSetCensus::Next::Same) == 2 &&
+                    census.Instances(TextureSetCensus::Next::DifferentTargets) == 0,
+                "the two instances after a texture upload do not count as the same attachments");
       }
       const auto serial = read();
 
