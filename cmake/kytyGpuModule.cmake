@@ -11,7 +11,7 @@ set(KYTY_GPU_HOST_NIDS "doCCHPPfxkI=KytyGpuAstroHdr" "KMphJjTcNgk=KytyGpuAstroTo
 function(kyty_gpu_module_exports nids_file out_asm out_map)
 	file(STRINGS "${nids_file}" rows REGEX "^KYTY_GPU_NID\\(")
 	set(asm ".text\n")
-	set(map "{\n  global:\n    KytyGpuGetApi;\n    KytyGpuGetNid;\n    KytyGpuCpReplay;\n    KytyGpuSceneDepth;\n    KytyGpuDrawPacketVersion;\n    KytyGpuSetOption;\n")
+	set(map "{\n  global:\n    KytyGpuGetApi;\n    KytyGpuGetNid;\n    KytyGpuCpReplay;\n    KytyGpuSceneDepth;\n    KytyGpuDrawPacketVersion;\n    KytyGpuSetOption;\n    KytyGpuListenOptions;\n")
 	foreach(row IN LISTS rows)
 		if(NOT row MATCHES "^KYTY_GPU_NID\\(([0-9]+), \"([^\"]+)\", \"([^\"]+)\"")
 			message(FATAL_ERROR "kyty_gpu: unreadable NID row: ${row}")

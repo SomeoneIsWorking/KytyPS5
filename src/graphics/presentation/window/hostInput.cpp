@@ -1104,8 +1104,13 @@ void HostInputSetMenuCapture(bool capture) {
 	g_menu_restore_relative = false;
 }
 
+static bool HidesIdleCursor() {
+	return Config::HideCursorEnabled() ||
+	       (g_mouse_window != nullptr && (SDL_GetWindowFlags(g_mouse_window) & SDL_WINDOW_FULLSCREEN) != 0);
+}
+
 static void FinishHostEvent(SDL_Event* event, bool has_event) {
-	if (Config::HideCursorEnabled() && !TouchPadModeActive() && !g_menu_capture) {
+	if (HidesIdleCursor() && !TouchPadModeActive() && !g_menu_capture) {
 		const auto now_ms = SDL_GetTicks();
 		if (has_event && !g_mouse.enabled && IsCursorActivity(*event) &&
 		    SDL_GetWindowFromEvent(event) == g_mouse_window) {

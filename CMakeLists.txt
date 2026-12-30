@@ -785,6 +785,7 @@ endif()
 # Options changed while the game runs (hybrid/kytyGpuOptions.h).
 add_executable(live_option_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LiveOptionTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/window/fullscreen.cpp"
 	"${KYTY_SOURCE_DIR}/hybrid/kytyGpuOptions.cpp"
 	"${KYTY_SOURCE_DIR}/hybrid/padMotionRelay.cpp"
 )

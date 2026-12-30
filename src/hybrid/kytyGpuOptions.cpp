@@ -1,11 +1,40 @@
 #include "hybrid/kytyGpuOptions.h"
 
+#include "graphics/presentation/window/fullscreen.h"
 #include "hybrid/padMotionRelay.h"
+
+#include <atomic>
+
+namespace {
+
+class OptionListener {
+public:
+	static void Set(KytyGpuOptionListener listener) {
+		s_listener.store(listener, std::memory_order_release);
+		Libs::Graphics::Fullscreen::Listen(
+		    [](bool fullscreen) { Tell(KYTY_GPU_OPTION_FULLSCREEN, fullscreen ? 1 : 0); });
+	}
+
+private:
+	static void Tell(uint32_t option, uint32_t value) {
+		if (const auto listener = s_listener.load(std::memory_order_acquire); listener != nullptr) {
+			listener(option, value);
+		}
+	}
+
+	inline static std::atomic<KytyGpuOptionListener> s_listener {nullptr};
+};
+
+} // namespace
 
 extern "C" int KytyGpuSetOption(uint32_t option, uint32_t value) {
 	switch (option) {
 		case KYTY_GPU_OPTION_MOTION_CONTROLS: Hybrid::PadMotionRelay::Enable(value != 0); return 1;
+		case KYTY_GPU_OPTION_FULLSCREEN: Libs::Graphics::Fullscreen::Request(value != 0); return 1;
 		default: return 0;
 	}
 }
 
+extern "C" void KytyGpuListenOptions(KytyGpuOptionListener listener) {
+	OptionListener::Set(listener);
+}

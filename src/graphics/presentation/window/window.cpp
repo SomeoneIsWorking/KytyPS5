@@ -18,6 +18,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/fullscreen.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowFit.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -210,15 +211,17 @@ static void RefitAfterFullscreen(SDL_Window* window) {
 	}
 }
 
-static void ToggleDesktopFullscreen() {
-	if (g_window == nullptr || g_window->window == nullptr) {
-		return;
-	}
-
-	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
-	const bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0u;
-	if (!SDL_SetWindowFullscreen(g_window->window, !fullscreen)) {
-		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
+static void ApplyFullscreen(bool fullscreen) {
+	const auto change = [](void* wanted) {
+		if (g_window == nullptr || g_window->window == nullptr) {
+			return;
+		}
+		if (!SDL_SetWindowFullscreen(g_window->window, wanted != nullptr)) {
+			LOGF("Change to or from fullscreen failed: %s\n", SDL_GetError());
+		}
+	};
+	if (!SDL_RunOnMainThread(change, fullscreen ? g_window.get() : nullptr, false)) {
+		LOGF("Change to or from fullscreen failed: %s\n", SDL_GetError());
 	}
 }
 
@@ -242,13 +245,13 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 				break;
 			case SDLK_F11:
 				if (!key.repeat) {
-					ToggleDesktopFullscreen();
+					Fullscreen::Toggle();
 				}
 				break;
 			case SDLK_RETURN:
 			case SDLK_KP_ENTER:
 				if (!key.repeat && (key.mod & SDL_KMOD_ALT) != 0) {
-					ToggleDesktopFullscreen();
+					Fullscreen::Toggle();
 					fullscreen_key = key.key_code;
 				}
 				break;
@@ -527,10 +530,12 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
 			Log::WriteToConsoleAndLog("Window: fullscreen\n");
+			Fullscreen::Changed(true);
 			break;
 		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
 			Log::WriteToConsoleAndLog("Window: left fullscreen\n");
 			RefitAfterFullscreen(window);
+			Fullscreen::Changed(false);
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			LOGF("Window %" PRIu32 " gained keyboard focus\n", window_event.windowID);
@@ -1112,6 +1117,9 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
 	window->CreateVulkan();
 	auto& presenter = *window->presenter;
 	g_window        = std::move(window);
+	if (!g_window->hidden_for_tools) {
+		Fullscreen::Attach(ApplyFullscreen, (SDL_GetWindowFlags(g_window->window) & SDL_WINDOW_FULLSCREEN) != 0);
+	}
 	return presenter;
 }
 
@@ -1125,6 +1133,7 @@ void WindowRun() {
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		Fullscreen::Detach();
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
 		g_window.reset();

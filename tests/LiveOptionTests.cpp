@@ -1,6 +1,7 @@
 // Options changed while the game runs (hybrid/kytyGpuOptions.h): the motion sensors switched while the
-// relay reads the pad.
+// relay reads the pad, and the window's fullscreen state between the options menu, F11 and the desktop.
 
+#include "graphics/presentation/window/fullscreen.h"
 #include "hybrid/kytyGpuOptions.h"
 #include "hybrid/padMotionRelay.h"
 #include "libs/padData.h"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -79,11 +81,61 @@ void MotionSensors(bool gyroscope) {
 	(void)KytyGpuSetOption(KYTY_GPU_OPTION_MOTION_CONTROLS, 0);
 }
 
+// A window that follows after a while, as a desktop's does.
+struct Window {
+	inline static std::vector<bool> asked;
+	inline static std::vector<uint32_t> told;
+
+	static void Follow() {
+		const auto changes = std::move(asked);
+		asked.clear();
+		for (const bool fullscreen: changes) {
+			Libs::Graphics::Fullscreen::Changed(fullscreen);
+		}
+	}
+};
+
+void FullscreenState() {
+	using Libs::Graphics::Fullscreen;
+	const auto request = [](uint32_t value) { (void)KytyGpuSetOption(KYTY_GPU_OPTION_FULLSCREEN, value); };
+	KytyGpuListenOptions([](uint32_t option, uint32_t value) {
+		Check(option == KYTY_GPU_OPTION_FULLSCREEN, "the option that changed");
+		Window::told.push_back(value);
+	});
+	request(1);
+	Fullscreen::Attach([](bool fullscreen) { Window::asked.push_back(fullscreen); }, false);
+	Check(Window::asked == std::vector<bool> {true}, "asked before there is a window");
+	Window::Follow();
+	Check(Window::told.empty(), "the menu is not told of its own change");
+
+	Fullscreen::Toggle();
+	Window::Follow();
+	Check(Window::told == std::vector<uint32_t> {0}, "F11 reaches the menu");
+	request(0);
+	Check(Window::asked.empty(), "a value the window has asks nothing");
+
+	Fullscreen::Changed(true);
+	Check(Window::told == std::vector<uint32_t>({0, 1}), "so does the desktop's change");
+
+	// F11 and at once the row, the window follows both later.
+	Fullscreen::Toggle();
+	request(1);
+	Window::Follow();
+	Fullscreen::Toggle();
+	Check(Window::asked == std::vector<bool> {false}, "the last change wins, and F11 leaves it");
+	Window::Follow();
+	Check(Window::told.back() == 0, "and is told");
+	Fullscreen::Detach();
+	request(1);
+	Check(Window::asked.empty(), "a window that is gone is left alone");
+}
+
 } // namespace
 
 int main() {
 	MotionSensors(true);
 	MotionSensors(false);
+	FullscreenState();
 	Check(KytyGpuSetOption(999, 1) == 0, "an option the renderer does not have");
 	std::printf("LiveOptionTests: passed\n");
 	return 0;
