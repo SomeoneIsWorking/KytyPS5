@@ -1,0 +1,22 @@
+#ifndef KYTY_HYBRID_KYTYGPUOPTIONS_H_
+#define KYTY_HYBRID_KYTYGPUOPTIONS_H_
+
+/* kyty_gpu.so's options that change while the game runs, for native code in the game's process. The
+ * environment gives each its value at start. */
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KYTY_GPU_OPTION_MOTION_CONTROLS 1u /* 0 or 1 */
+
+/* Any thread. 0 for an option this renderer does not have, else 1. */
+__attribute__((visibility("default"))) int KytyGpuSetOption(uint32_t option, uint32_t value);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KYTY_HYBRID_KYTYGPUOPTIONS_H_ */

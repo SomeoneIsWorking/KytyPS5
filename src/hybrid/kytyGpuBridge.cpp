@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "hybrid/cheats/astroCheatRuntime.h"
 #include "hybrid/kytyGpuApi.h"
+#include "hybrid/padMotionRelay.h"
 
 #include "common/abi.h"
 #include "common/emulatorConfig.h"
@@ -310,16 +311,9 @@ void Relay() {
 	// ASTROHYBRID_PAD_MOTION=1: the controller's accelerometer and gyroscope reach the host's pad
 	// library too (ABI 1.5), for games that read shaking or tilting. Off by default.
 	const char* motion_env = std::getenv("ASTROHYBRID_PAD_MOTION");
-	const bool  motion     = motion_env != nullptr && motion_env[0] == '1' && g_host.publish_pad_motion != nullptr;
-	bool        motion_seen = false;
-	// A pad without a gyroscope (Kyty's emulated tilt: View/Back, then the right stick) reports its
-	// tilt as an orientation and accelerometer only, with angular velocity at rest; the host's pad
-	// library turns angular velocity into orientation, so the rate is derived here from the change
-	// of orientation between two reads whenever the pad reports none.
-	float prev_q[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
-	auto  prev_time  = std::chrono::steady_clock::now();
-	bool  prev_valid = false;
-	Log(0, "input relay: motion sensors %s", motion ? "-> host" : "not relayed");
+	Hybrid::PadMotionRelay::Enable(motion_env != nullptr && motion_env[0] == '1');
+	Hybrid::PadMotionRelay motion;
+	Log(0, "input relay: motion sensors %s", Hybrid::PadMotionRelay::Enabled() ? "-> host" : "not relayed");
 	uint32_t         output_seen = 0;
 	KytyGpuPadOutput output_applied {};
 	while (!g_relay_stop.load(std::memory_order_acquire)) {
@@ -340,43 +334,9 @@ void Relay() {
 				state.touch[i].y      = data.touch_data.touch[i].y;
 				state.touch[i].id     = data.touch_data.touch[i].id;
 			}
-			if (motion) {
-				constexpr float  gravity = 9.80665f;
-				KytyGpuPadMotion sensors {};
-				sensors.acceleration[0]     = data.acceleration_x * gravity;
-				sensors.acceleration[1]     = data.acceleration_y * gravity;
-				sensors.acceleration[2]     = data.acceleration_z * gravity;
-				sensors.angular_velocity[0] = data.angular_velocity_x;
-				sensors.angular_velocity[1] = data.angular_velocity_y;
-				sensors.angular_velocity[2] = data.angular_velocity_z;
-				const float q[4] = {data.orientation_x, data.orientation_y, data.orientation_z, data.orientation_w};
-				const auto  now  = std::chrono::steady_clock::now();
-				if (prev_valid && sensors.angular_velocity[0] == 0.0f && sensors.angular_velocity[1] == 0.0f &&
-				    sensors.angular_velocity[2] == 0.0f) {
-					const float dt = std::chrono::duration<float>(now - prev_time).count();
-					// Body-frame rate from conj(prev) * q.
-					const float w = prev_q[3] * q[3] + prev_q[0] * q[0] + prev_q[1] * q[1] + prev_q[2] * q[2];
-					float       d[3] = {prev_q[3] * q[0] - prev_q[0] * q[3] - prev_q[1] * q[2] + prev_q[2] * q[1],
-					                    prev_q[3] * q[1] + prev_q[0] * q[2] - prev_q[1] * q[3] - prev_q[2] * q[0],
-					                    prev_q[3] * q[2] - prev_q[0] * q[1] + prev_q[1] * q[0] - prev_q[2] * q[3]};
-					const float sign = w < 0.0f ? -1.0f : 1.0f;
-					if (dt > 0.0005f && dt < 0.1f) {
-						for (int i = 0; i < 3; ++i) {
-							sensors.angular_velocity[i] = sign * 2.0f * d[i] / dt;
-						}
-					}
-				}
-				std::memcpy(prev_q, q, sizeof(prev_q));
-				prev_time  = now;
-				prev_valid = true;
-				if (!motion_seen && (sensors.angular_velocity[0] != 0.0f || sensors.angular_velocity[1] != 0.0f ||
-				                     sensors.angular_velocity[2] != 0.0f)) {
-					motion_seen = true;
-					Log(0, "input relay: first motion sample, accel %.2f %.2f %.2f m/s^2, gyro %.3f %.3f %.3f rad/s",
-					    sensors.acceleration[0], sensors.acceleration[1], sensors.acceleration[2],
-					    sensors.angular_velocity[0], sensors.angular_velocity[1], sensors.angular_velocity[2]);
-				}
-				g_host.publish_pad_motion(g_host.user, 0, &sensors);
+			const auto sensors = motion.Next(data, std::chrono::steady_clock::now());
+			if (sensors && g_host.publish_pad_motion != nullptr) {
+				g_host.publish_pad_motion(g_host.user, 0, &*sensors);
 			}
 			g_host.publish_pad(g_host.user, 0, &state);
 		}

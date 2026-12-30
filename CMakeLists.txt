@@ -782,6 +782,14 @@ if(LINUX)
 	target_link_libraries(cpu_placement_tests Threads::Threads)
 endif()
 
+# Options changed while the game runs (hybrid/kytyGpuOptions.h).
+add_executable(live_option_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/LiveOptionTests.cpp"
+	"${KYTY_SOURCE_DIR}/hybrid/kytyGpuOptions.cpp"
+	"${KYTY_SOURCE_DIR}/hybrid/padMotionRelay.cpp"
+)
+target_include_directories(live_option_tests PRIVATE ${inc_headers})
+
 # Live switches (common/liveSwitch.h, KYTY_LIVE_FILE): parsing, application at the flip, the
 # synthetic CP spin and the live-control thread.
 add_executable(live_switch_tests EXCLUDE_FROM_ALL
@@ -1338,6 +1346,7 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache affinity)
 	add_test(NAME cpu_placement_vcache_pending
 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache pending)
+	add_test(NAME live_option COMMAND $<TARGET_FILE:live_option_tests>)
 	add_test(NAME live_switch COMMAND $<TARGET_FILE:live_switch_tests>)
 	add_test(NAME guest_probe_retire COMMAND $<TARGET_FILE:guest_probe_tests>)
 	add_test(NAME guest_probe_shared COMMAND $<TARGET_FILE:guest_probe_tests> --shared)
