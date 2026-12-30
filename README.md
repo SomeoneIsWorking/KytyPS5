@@ -354,6 +354,11 @@ ctest --test-dir _Build/windows --output-on-failure
 
 Use `_Build/linux` instead of `_Build/windows` for a Linux build.
 
+`shader_recompiler_compute_tests` takes about 200 MB for one focused option (`--draw-run-only`,
+`--draw-run-recall-only`), whether it passes or fails. A failed check aborts. On Linux the guest
+memory is left out of core dumps (`GuestBackingStore`, `MADV_DONTDUMP`): without that, writing the
+dump makes the guest memory present page by page, and the same failing test was seen at 7.3 GB.
+
 ### Visual Studio Code
 
 A ready-made Visual Studio Code setup is included in [`.vscode`](.vscode). It configures CMake

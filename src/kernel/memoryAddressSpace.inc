@@ -191,6 +191,7 @@ public:
 			m_fd = -1;
 			return;
 		}
+		LeaveOutOfCoreDumps(backing, m_size);
 		m_backing_base = static_cast<uint8_t*>(backing);
 #endif
 	}
@@ -1204,7 +1205,17 @@ private:
 			SetFailure(failure_reason, FailureReason::FixedMapViewFailed);
 			return nullptr;
 		}
+		LeaveOutOfCoreDumps(ptr, size);
 		return ptr;
+	}
+
+	// A core dump would make every page of the guest memory present to write it out.
+	static void LeaveOutOfCoreDumps(void* start, uint64_t size) {
+#if defined(MADV_DONTDUMP)
+		if (madvise(start, size, MADV_DONTDUMP) != 0) {
+			LOGF_COLOR(Log::Color::Red, "\t direct-memory backing: MADV_DONTDUMP failed: %d\n", errno);
+		}
+#endif
 	}
 
 	// Replace the file view atomically instead of exposing an unmapped hole in the
