@@ -19338,7 +19338,7 @@ public:
   // mode with the texturememo part (verify off), every binding of the second round is resolved in
   // a memo run, and so is every view when KYTY_DRAW_SEQUENCE_FAST leaves textures to it.
   // KYTY_COARSE_TRANSPARENTS=1: a blended draw that leaves its depth target unwritten is shaded once
-  // per 2x2 pixels, and one that writes depth once per pixel.
+  // per 2x2 pixels, and one that writes depth once per pixel unless it is a costly surface.
   void CheckCoarseTransparents() {
     constexpr const char *name = "CoarseTransparents";
     constexpr uintptr_t base = 0x0000000209000000ull;
@@ -19487,6 +19487,25 @@ public:
       const auto before = shaded_by(true, 1);
       const auto transparent = shaded_by(false, 2);
       const auto after = shaded_by(true, 1);
+      // The same shader once more, one instruction longer, as a costly surface that does not blend.
+      auto costly_code = pixel_code;
+      costly_code.insert(costly_code.begin(), 0xbf800000u); // s_nop
+      const auto costly_address = pixel_address + 0x400;
+      std::memcpy(memory + pixel_offset + 0x400, costly_code.data(),
+                  costly_code.size() * sizeof(u32));
+      ShaderMapUserData(costly_address,
+                        {.type = Prospero::ShaderBinaryType::kPs,
+                         .user_data = user_data,
+                         .code_size_bytes = static_cast<uint32_t>(costly_code.size() * sizeof(u32))});
+      CoarseShading::AddCostlySurface(
+          XXH3_64bits(costly_code.data(), costly_code.size() * sizeof(u32)));
+      shaders.SetPsShaderBase(costly_address);
+      blend.enable = false;
+      registers.SetBlendControl(0, blend);
+      const auto costly = shaded_by(true, 2);
+      std::printf("[gpu]     %-32s costly surface with depth written, once per 2x2: %u of %u pixels\n",
+                  name, costly, all);
+      Require(name, "costly surface", costly == all, "not shaded once per 2x2 pixels");
       std::printf("[gpu]     %-32s once per 2x2: %u of %u pixels; with depth written, once per "
                   "pixel: %u and %u\n",
                   name, transparent, all, before, after);

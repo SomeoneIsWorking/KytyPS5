@@ -4286,7 +4286,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 
 	if (SceneDepthWanted()) [[unlikely]] {
-		TakeSceneDepth(buffer, state.color_count, state.depth_info.image_id, stages);
+		TakeSceneDepth(buffer,
+		               std::span<const RenderColorInfo> {state.color_info, state.color_count},
+		               state.depth_info.image_id, stages);
 	}
 	// ASTROHYBRID_DLSS (dlss.h), ASTROHYBRID_FSR (fsrUpscale.h) and ASTROHYBRID_XESS (xess.h): depth
 	// attachments by colour target, and the game's temporal upscale replaced by DLSS, FSR or XeSS

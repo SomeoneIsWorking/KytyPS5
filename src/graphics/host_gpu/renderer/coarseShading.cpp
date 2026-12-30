@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 
+#include <atomic>
 #include <cstdlib>
 
 namespace Libs::Graphics::CoarseShading {
@@ -13,13 +14,21 @@ constexpr uint32_t MaxTargets = 2;
 
 static Live::Switch g_transparents("KYTY_COARSE_TRANSPARENTS", Live::ParseDefaultOff);
 
+static std::atomic<uint64_t> g_added_surface {0};
+
 bool Requested() {
 	const char* const value = std::getenv("KYTY_COARSE_TRANSPARENTS");
 	return value != nullptr && value[0] != '\0';
 }
 
 bool IsCostlySurface(uint64_t pixel_shader_hash) {
-	return pixel_shader_hash == 0x7ff67fdbf6604603u;
+	return pixel_shader_hash == 0x7ff67fdbf6604603u ||
+	       (pixel_shader_hash != 0 &&
+	        pixel_shader_hash == g_added_surface.load(std::memory_order_relaxed));
+}
+
+void AddCostlySurface(uint64_t pixel_shader_hash) {
+	g_added_surface.store(pixel_shader_hash, std::memory_order_relaxed);
 }
 
 bool PipelineTakesRate(const GraphicContext& graphics, bool blends, bool costly_surface,

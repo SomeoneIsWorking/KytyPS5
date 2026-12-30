@@ -1215,7 +1215,7 @@ private:
 	// The solid objects' depth, taken when a draw after them comes (sceneDepth.h, sceneDepthCells.h):
 	// each draw's colour targets, depth attachment and bindings, while it is wanted.
 	[[nodiscard]] static bool SceneDepthWanted();
-	void TakeSceneDepth(CommandBuffer& buffer, uint32_t color_targets, ImageId depth,
+	void TakeSceneDepth(CommandBuffer& buffer, std::span<const RenderColorInfo> colors, ImageId depth,
 	                    std::span<PreparedBindings* const> stages);
 	// ASTROHYBRID_XESS (xess.h): the same pass replaced by XeSS Super Resolution.
 	[[nodiscard]] bool TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
@@ -1409,6 +1409,7 @@ private:
 	struct SolidObjects {
 		bool                                 drawing = false;
 		ImageId                              depth;
+		std::vector<ImageId>                 colors; // KYTY_SCENE_TARGETS
 		std::optional<std::array<float, 32>> camera; // viewConstants.h
 	};
 	SolidObjects                     m_solids;

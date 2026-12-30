@@ -23,6 +23,8 @@ namespace CoarseShading {
 // Whether the pixel shader is that of a surface shaded coarsely even where it writes depth: Astro
 // Bot's walls of sand, with about 300 texture reads a pixel.
 [[nodiscard]] bool IsCostlySurface(uint64_t pixel_shader_hash);
+// Counts one more pixel shader among them. Before its pipelines are made.
+void AddCostlySurface(uint64_t pixel_shader_hash);
 
 // Whether a pipeline takes its shading rate from the draw.
 [[nodiscard]] bool PipelineTakesRate(const GraphicContext& graphics, bool blends, bool costly_surface,
