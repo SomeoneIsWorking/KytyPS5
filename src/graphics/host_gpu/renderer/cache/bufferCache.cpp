@@ -2070,7 +2070,24 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	                        g_readback_side_writes.On();
 	const bool side_path  = m_side != nullptr && (!is_write || side_write) &&
 	                       (!gpu_thread || SideReadbackGpuThreadEnabled());
+	// KYTY_FAULT_MAP: what this guest thread's fault waits for.
+	const bool            map_wait = !gpu_thread && FaultCost::MapEnabled();
+	FaultCost::WaitRecord wait;
+	const auto            wait_start = map_wait ? FaultCost::NowNs() : 0;
+	const auto            begin_wait = [&](FaultCost::WaitPath path) {
+		if (map_wait) {
+			wait.path = path;
+			NotePendingWait(vaddr, size, wait);
+		}
+	};
+	const auto end_wait = [&] {
+		if (map_wait) {
+			wait.chip_ns = FaultCost::NowNs() - wait_start - wait.service_ns;
+			FaultCost::NoteWait(wait);
+		}
+	};
 	if (OverlapsPendingSideReadback(page_begin, page_end)) {
+		begin_wait(FaultCost::WaitPath::PendingSide);
 		// Another fault already copies these pages (or an eager copy publishes them): wait for
 		// (or finish) its publication instead of copying again. Writes and GPU-thread reads must
 		// also be ordered after it.
@@ -2085,6 +2102,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		// A GPU-thread read continues below: bytes re-dirtied since that copy was issued still
 		// need their own readback before the caller reads.
 		if (side_path && !gpu_thread) {
+			end_wait();
 			diag_path(eager != 0 ? "pending-eager" : "pending-side");
 			// If a newer writer re-dirtied the page meanwhile it stays protected, and the
 			// retried access faults into a fresh readback.
@@ -2106,12 +2124,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		diag_path("drain-nonside");
 		gpu.SendCommandSync(
 		    ServiceKind::FaultReadback, [&, this, vaddr, size, is_write, gpu_thread] {
+			    if (map_wait) {
+				    NoteServicedWait(vaddr, size, wait_start, wait);
+			    }
 			    if (!is_write || g_readback_eager_writes.On()) {
 				    NoteEagerRead(vaddr, size, gpu_thread);
 			    }
 			    CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
 			    ReadMemoryDrain(vaddr, size, is_write, trace);
 		    });
+		end_wait();
 		record(std::nullopt);
 		return;
 	}
@@ -2152,6 +2174,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	auto                          result    = SideIssueResult::Other;
 	const auto                    sync_mark = diag ? ReadFaultDiag::NowNs() : 0;
 	gpu.SendCommandSync(ServiceKind::FaultReadback, [&, this, vaddr, size, is_write] {
+		if (map_wait) {
+			NoteServicedWait(vaddr, size, wait_start, wait);
+			wait.path = FaultCost::WaitPath::SideCopy;
+		}
 		if (!is_write || g_readback_eager_writes.On()) {
 			NoteEagerRead(vaddr, size, false);
 		}
@@ -2162,7 +2188,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			// recording, then copy aside.
 			CpGaps::Note(CpGaps::Event::SideFlushes);
 			(void)m_scheduler.FlushObservable();
-			result = TryIssueSideReadback(vaddr, size, issued);
+			result    = TryIssueSideReadback(vaddr, size, issued);
+			wait.path = FaultCost::WaitPath::SubmitAndCopy;
 			if (result == SideIssueResult::Issued) {
 				CpGaps::Note(CpGaps::Event::SideFlushCopies);
 				g_readback_flush_side_copies.fetch_add(1, std::memory_order_relaxed);
@@ -2176,6 +2203,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			             : result == SideIssueResult::CurrentWriter ? CpGaps::Event::DrainCurrentWriter
 			             : result == SideIssueResult::Unbounded     ? CpGaps::Event::DrainUnbounded
 			                                                        : CpGaps::Event::DrainOther);
+			wait.path = FaultCost::WaitPath::Drain;
 			ReadMemoryDrain(vaddr, size, is_write, trace);
 		}
 	});
@@ -2196,6 +2224,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 				Profiler::ScopedFrameWait side_wait(Profiler::FrameWait::ReadbackSideWait);
 				CompleteSideReadback(*issued);
 			}
+			end_wait();
 			trace.begin      = issued->begin;
 			trace.size       = issued->end - issued->begin;
 			trace.downloaded = true;
@@ -2205,11 +2234,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		case SideIssueResult::Pending: {
 			// Another thread's side copy (or an eager copy) of the faulting page was issued after
 			// the check above.
+			begin_wait(FaultCost::WaitPath::PendingSide);
 			uint32_t eager = 0;
 			{
 				Profiler::ScopedFrameWait side_wait(Profiler::FrameWait::ReadbackSideWait);
 				eager = CompleteSideReadbacks(page_begin, page_end - page_begin);
 			}
+			end_wait();
 			Profiler::CountFrameEvent(eager != 0 ? Profiler::FrameEvent::ReadbackEagerWaits
 			                                     : Profiler::FrameEvent::ReadbackSideDuplicateWaits);
 			record(eager != 0 ? HangTrace::ReadbackKind::FaultReadEager
@@ -2226,7 +2257,40 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackSideFallbackOther);
 			break;
 	}
+	end_wait();
 	record(std::nullopt);
+}
+
+void BufferCache::NotePendingWait(uint64_t vaddr, uint64_t size, FaultCost::WaitRecord& wait) {
+	auto& master = m_scheduler.GetMasterSemaphore();
+	master.Refresh();
+	std::lock_guard lock(m_side->pending_mutex);
+	for (const auto& entry: m_side->pending) {
+		if (entry->begin >= vaddr + size || vaddr >= entry->end) {
+			continue;
+		}
+		if (entry->eager) {
+			wait.path = FaultCost::WaitPath::PendingEager;
+		}
+		wait.writer_done = master.IsFree(entry->producer);
+		wait.own_byte    = std::any_of(entry->ranges.begin(), entry->ranges.end(), [&](const auto& range) {
+			return range.address < vaddr + size && vaddr < range.address + range.size;
+		});
+	}
+}
+
+void BufferCache::NoteServicedWait(uint64_t vaddr, uint64_t size, uint64_t start_ns,
+                                   FaultCost::WaitRecord& wait) {
+	auto& master = m_scheduler.GetMasterSemaphore();
+	master.Refresh();
+	uint64_t newest = m_write_tick_floor;
+	m_gpu_modified_ranges.ForEachInRange(
+	    Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), TRACKER_PAGE_SIZE, [&](uint64_t begin, uint64_t end) {
+		    newest = std::max(newest, m_write_ticks.MaxTick(begin, end - begin));
+	    });
+	wait.writer_done = master.IsFree(newest);
+	wait.own_byte    = m_gpu_modified_ranges.Intersects(vaddr, size);
+	wait.service_ns  = FaultCost::NowNs() - start_ns;
 }
 
 uint64_t BufferCache::ReadbackFlushSideCopies() noexcept {
@@ -2942,6 +3006,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 	readback->value    = tick;
 	readback->slot     = slot;
 	readback->eager    = true;
+	readback->producer = newest;
 	readback->issue_ns = HangTrace::Enabled() ? HangTrace::NowNs() : 0;
 	readback->ranges   = dirty;
 	std::vector<vk::BufferCopy> copies;

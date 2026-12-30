@@ -713,6 +713,10 @@ private:
 		uint64_t size       = 0;
 		bool     downloaded = false;
 	};
+	// KYTY_FAULT_MAP: whether the last writer was done and the faulting bytes are its own, for a wait
+	// on a pending copy (any thread) and one the command processor serves (GPU thread).
+	void NotePendingWait(uint64_t vaddr, uint64_t size, FaultCost::WaitRecord& wait);
+	void NoteServicedWait(uint64_t vaddr, uint64_t size, uint64_t start_ns, FaultCost::WaitRecord& wait);
 	// The drain path: GPU thread only.
 	void ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write, ReadMemoryTrace& trace);
 	// KYTY_FALSE_SHARING_WRITES (default off; =1 on). A guest write fault on a GPU-owned tracker

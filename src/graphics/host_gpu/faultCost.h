@@ -163,6 +163,27 @@ struct FaultRecord {
 	bool     found_dirty = false; // the buffer tracker found the page CPU-dirty already
 };
 void MapFault(const FaultRecord& record) noexcept;
+// What a fault on a page the GPU wrote waited for (BufferCache::ReadMemory on guest threads), as
+// "FaultMap   write waits" and "read waits" lines, and the code whose faults waited longest.
+enum class WaitPath : uint8_t {
+	PendingEager = 0, // the end of a recording an eager copy was added to
+	PendingSide,      // a side copy another fault issued
+	SideCopy,         // its own side copy
+	SubmitAndCopy,    // the same after submitting the current recording, which wrote the bytes
+	Drain,            // everything recorded, on the command processor
+	Count
+};
+struct WaitRecord {
+	WaitPath path = WaitPath::Drain;
+	// The GPU wrote the faulting byte itself (or a writable binding covers it), not only its page.
+	bool own_byte = false;
+	// The bytes' last writer had completed when the wait began: only younger work was waited for.
+	bool     writer_done = false;
+	uint64_t service_ns  = 0; // until the command processor took the request
+	uint64_t chip_ns     = 0; // from there until the bytes were in guest memory
+};
+// The wait of the fault this thread resolves; its MapFault takes it.
+void NoteWait(const WaitRecord& wait) noexcept;
 void MapProtect(bool unprotect, bool no_access, uint64_t pages, uint64_t ns) noexcept;
 // Inside the tracker's write-fault resolution on this thread (protection calls count as "in fault").
 void MapInFault(bool inside) noexcept;

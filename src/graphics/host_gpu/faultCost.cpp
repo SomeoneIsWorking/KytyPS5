@@ -13,8 +13,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -235,7 +237,35 @@ struct ProtectStats {
 // [thread class][0 read-only, 1 no-access, 2 read-write][0 outside, 1 inside a fault]
 using ProtectTable = std::array<std::array<std::array<ProtectStats, 2>, 3>, ThreadClasses>;
 
+constexpr int WaitPaths = static_cast<int>(WaitPath::Count);
+const char* const kWaitPaths[WaitPaths] = {"pending eager copy", "pending side copy", "side copy",
+                                           "submit and side copy", "drain"};
+// The wait of the fault this thread resolves (NoteWait).
+thread_local std::optional<WaitRecord> t_wait;
+
+struct WaitStats {
+	uint64_t faults = 0, own_byte = 0, writer_done = 0, service_ns = 0, chip_ns = 0;
+
+	void Add(const WaitRecord& wait) {
+		faults++;
+		own_byte += wait.own_byte ? 1u : 0u;
+		writer_done += wait.writer_done ? 1u : 0u;
+		service_ns += wait.service_ns;
+		chip_ns += wait.chip_ns;
+	}
+};
+
+struct WaitingCode {
+	WaitStats   stats;
+	uint64_t    paths[WaitPaths] {};
+	uint64_t    address = 0;
+	bool        write   = false;
+	std::string thread;
+};
+
 struct MapWindow {
+	WaitStats                                 waits[2][WaitPaths] {}; // [write][path]
+	std::unordered_map<uint64_t, WaitingCode> waiting_code;           // by instruction
 	std::unordered_map<uint64_t, BlockStats> blocks; // key: address >> 16
 	uint64_t faults[ThreadClasses] {};
 	uint64_t fault_ns[ThreadClasses] {};
@@ -316,6 +346,45 @@ void DumpMap(const MapWindow& window, uint32_t frame, double seconds) {
 			            static_cast<double>(window.split_calls[c]) / w, us(static_cast<int>(Split::Flush)),
 			            std::max(0.0, handler - split), static_cast<double>(window.split_concurrent[c]) / w,
 			            100.0 * static_cast<double>(window.split_concurrent_any[c]) / w);
+		}
+	}
+	for (int write = 1; write >= 0; write--) {
+		for (int path = 0; path < WaitPaths; path++) {
+			const auto& w = window.waits[write][path];
+			if (w.faults == 0) {
+				continue;
+			}
+			const auto n = static_cast<double>(w.faults);
+			std::printf("FaultMap   %s waits, %s: %.2f/frame, %.3f ms/frame; %.1f us until the command processor "
+			            "came, %.1f us for the copy; writer done already %.0f%%, at a byte the GPU wrote %.0f%%\n",
+			            write != 0 ? "write" : "read", kWaitPaths[path], per(w.faults),
+			            per(w.service_ns + w.chip_ns) / 1e6, static_cast<double>(w.service_ns) / n / 1e3,
+			            static_cast<double>(w.chip_ns) / n / 1e3, 100.0 * static_cast<double>(w.writer_done) / n,
+			            100.0 * static_cast<double>(w.own_byte) / n);
+		}
+	}
+	{
+		std::vector<std::pair<uint64_t, const WaitingCode*>> code;
+		code.reserve(window.waiting_code.size());
+		for (const auto& [rip, entry]: window.waiting_code) {
+			code.emplace_back(rip, &entry);
+		}
+		std::sort(code.begin(), code.end(), [](const auto& a, const auto& b) {
+			return a.second->stats.service_ns + a.second->stats.chip_ns >
+			       b.second->stats.service_ns + b.second->stats.chip_ns;
+		});
+		for (size_t i = 0; i < std::min<size_t>(code.size(), 16); i++) {
+			const auto& [rip, entry] = code[i];
+			const auto& w            = entry->stats;
+			const auto  n            = static_cast<double>(w.faults);
+			std::printf("FaultMap   waiting %s at 0x%" PRIx64 ": %.2f/frame, %.1f us each, writer done already "
+			            "%.0f%%, own bytes %.0f%%, paths %" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+			            ", last address 0x%" PRIx64 " thread '%s'\n",
+			            entry->write ? "write" : "read", rip, per(w.faults),
+			            static_cast<double>(w.service_ns + w.chip_ns) / n / 1e3,
+			            100.0 * static_cast<double>(w.writer_done) / n, 100.0 * static_cast<double>(w.own_byte) / n,
+			            entry->paths[0], entry->paths[1], entry->paths[2], entry->paths[3], entry->paths[4],
+			            entry->address, entry->thread.c_str());
 		}
 	}
 	std::printf("FaultMap   same page faulted again after: same frame %.1f, 1 frame %.1f, 2 %.1f, 3 %.1f, 4-7 %.1f, "
@@ -1286,10 +1355,17 @@ void SplitAdd(Split part, uint64_t ns) noexcept {
 	}
 }
 
+void NoteWait(const WaitRecord& wait) noexcept {
+	if (g_map_enabled) {
+		t_wait = wait;
+	}
+}
+
 void MapFault(const FaultRecord& record) noexcept {
 	if (!g_map_enabled) {
 		return;
 	}
+	const auto wait = std::exchange(t_wait, std::nullopt);
 	char       name[24] {};
 	const int  thread = CurrentThreadClass(name, sizeof(name));
 	const auto frame  = Frame();
@@ -1318,6 +1394,16 @@ void MapFault(const FaultRecord& record) noexcept {
 		window.split_calls[thread] += t_split_calls;
 		window.split_concurrent[thread] += t_split_concurrent;
 		window.split_concurrent_any[thread] += t_split_concurrent != 0 ? 1u : 0u;
+	}
+	if (wait) {
+		const auto path = static_cast<int>(wait->path);
+		window.waits[record.write ? 1 : 0][path].Add(*wait);
+		auto& code = window.waiting_code[t_fault_rip];
+		code.stats.Add(*wait);
+		code.paths[path]++;
+		code.address = record.address;
+		code.write   = record.write;
+		code.thread.assign(name, strnlen(name, sizeof(name)));
 	}
 	if (t_fault_rip >= g_exe_begin && t_fault_rip < g_exe_end) {
 		window.emulator_rip++;
