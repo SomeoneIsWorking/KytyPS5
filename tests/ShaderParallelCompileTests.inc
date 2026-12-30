@@ -41,7 +41,7 @@ struct Job {
   std::shared_ptr<const ShaderRecompiler::TranslateResult> kept;
   // Single-threaded reference.
   std::vector<u32> spirv;
-  std::vector<u32> spirv_plain;
+  std::vector<u32> spirv_second;
 };
 
 bool CopyTranslation(const ShaderRecompiler::TranslateResult &from,
@@ -88,7 +88,7 @@ Outcome CompileOnce(const Job &job, bool from_copy) {
   if (CountDeadPlanReferences(result.program) != 0) {
     return {false, "the compiled program names instructions it does not have"};
   }
-  if (result.spirv != job.spirv || result.spirv_plain != job.spirv_plain) {
+  if (result.spirv != job.spirv || result.spirv_second != job.spirv_second) {
     return {false, std::string("SPIR-V differs from the single-threaded compile (") +
                        (from_copy ? "copied" : "fresh") + " translation)"};
   }
@@ -163,7 +163,7 @@ bool Finish(Job &job, bool strict, size_t *dead_programs = nullptr) {
     (*dead_programs)++;
   }
   job.spirv = std::move(result.spirv);
-  job.spirv_plain = std::move(result.spirv_plain);
+  job.spirv_second = std::move(result.spirv_second);
   return true;
 }
 
@@ -348,7 +348,7 @@ int JournalCompile(const char *path, uint32_t threads) {
     options.shader_hash = source.hash;
     options.wave_size = source.wave_size;
     options.user_data_base = source.user_data_base;
-    options.plain_mip_stats_variant = source.plain_mip_stats_variant;
+    options.second_module = source.second_module;
     options.dump_ir = false;
     options.user_data = job->user_data;
     options.back_code = job->back_code;
@@ -385,7 +385,7 @@ int JournalCompile(const char *path, uint32_t threads) {
   uint64_t digest = 0;
   for (const auto &job : jobs) {
     digest = XXH3_64bits_withSeed(job->spirv.data(), job->spirv.size() * sizeof(u32), digest);
-    digest = XXH3_64bits_withSeed(job->spirv_plain.data(), job->spirv_plain.size() * sizeof(u32),
+    digest = XXH3_64bits_withSeed(job->spirv_second.data(), job->spirv_second.size() * sizeof(u32),
                                   digest);
   }
   const auto run_begin = std::chrono::steady_clock::now();

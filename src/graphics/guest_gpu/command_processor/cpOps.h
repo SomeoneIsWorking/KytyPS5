@@ -187,7 +187,7 @@ struct DrawIndexOp {
 	uint32_t flags                      = 0;
 	uint64_t window                     = 0; // DrawFlagPublished
 	uint32_t snapshot                   = 0; // DrawFlagSnapshot
-	uint32_t reserved                   = 0;
+	uint32_t following                  = 0; // DrawIndexArgs::following
 };
 
 struct DrawAutoOp {

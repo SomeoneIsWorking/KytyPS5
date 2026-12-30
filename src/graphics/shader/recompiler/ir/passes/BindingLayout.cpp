@@ -137,6 +137,36 @@ std::vector<uint32_t> UniformBufferResources(const Program& program) {
 	return result;
 }
 
+JoinedDrawLine JoinedDrawLineOf(const BindingLayout& layout, uint32_t flattened) {
+	return {.user_data = layout.memory_offset_dword,
+	        .buffers   = layout.memory_offset_count,
+	        .flattened = flattened};
+}
+
+bool CanJoinDraws(const Program& program) {
+	const auto& info = program.info;
+	if (program.stage != ShaderType::Vertex || program.srt_reads.empty() || info.buffers.empty() ||
+	    info.uses_dma || info.uses_bvh) {
+		return false;
+	}
+	for (const auto& binding: program.bindings.descriptors) {
+		if (binding.kind == DescriptorBindingKind::UniformBuffers ||
+		    binding.kind == DescriptorBindingKind::Gds ||
+		    binding.kind == DescriptorBindingKind::SharedMemory) {
+			return false;
+		}
+	}
+	return std::ranges::none_of(info.buffers,
+	                            [](const BufferResource& buffer) {
+		                            return buffer.written || buffer.atomic ||
+		                                   buffer.indirect_root != BufferResource::NoIndirectBuffer ||
+		                                   !buffer.indirect_resources.empty();
+	                            }) &&
+	       std::ranges::none_of(info.images, [](const ImageResource& image) {
+		       return image.written || image.atomic || image.indirect_search_iterations != 0u;
+	       });
+}
+
 bool UsesBvhNodeCount(const Program& program) {
 	const auto& options = GetCodegenOptions();
 	if (options.rt_node_budget == 0 && !options.rt_node_stats) {

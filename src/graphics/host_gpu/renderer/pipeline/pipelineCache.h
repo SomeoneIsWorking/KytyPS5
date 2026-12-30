@@ -174,9 +174,9 @@ public:
 	// holds; otherwise it only writes vertex_info[0].
 	[[nodiscard]] static bool TessellationActive(const HW::UserConfig& user_config);
 
-	// KYTY_LOD_STATS_PLAIN_VARIANT: the prepared pixel program compiled without GET_LOD_STATS
-	// feedback (same bindings and pipeline layout), or an empty program when it has none.
-	[[nodiscard]] static ShaderProgram PlainPixelProgram(const StagePrep& prep);
+	// The prepared program's second module (ShaderRecompiler::CompileOptions::second_module; same
+	// bindings and pipeline layout), or an empty program when it has none.
+	[[nodiscard]] static ShaderProgram SecondProgram(const StagePrep& prep);
 
 	GraphicsPrograms
 	GetGraphicsPrograms(const HW::VertexShaderInfo& vertex_regs,
@@ -233,6 +233,14 @@ public:
 	                                 CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
 	                                 vk::PrimitiveTopology topology, bool primitive_restart_enable,
 	                                 const GraphicsPrograms& programs, bool skippable);
+	// A pipeline the draw can do without: null until it is built, with KYTY_PIPELINE_SKIP by a
+	// background thread and without waiting for it.
+	Pipeline* OptionalGraphicsPipeline(std::span<const RenderColorInfo>       colors,
+	                                   const RenderDepthInfo&                 depth,
+	                                   std::span<const ShaderVertexInputInfo> vertex_info,
+	                                   CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
+	                                   vk::PrimitiveTopology topology, bool primitive_restart_enable,
+	                                   const GraphicsPrograms& programs);
 	[[nodiscard]] bool PipelineSkipEnabled() const noexcept { return m_skip != nullptr; }
 	struct SkipTotals {
 		uint64_t requested = 0, published = 0, skipped_draws = 0, ready_in_wait = 0, not_queued = 0;
@@ -462,11 +470,17 @@ private:
 	std::unique_ptr<PrefetchState> m_skip;
 	uint64_t                       m_skip_wait_ns = 0;
 	std::atomic<uint64_t>          m_skip_draws {0}, m_skip_ready_in_wait {0}, m_skip_not_queued {0};
+	// What the lookup does with a pipeline that does not exist yet.
+	enum class Missing : uint8_t {
+		Build,   // builds it
+		Skip,    // has the background builder build it and waits a little (TryGetGraphicsPipeline)
+		Request, // the same without the wait (OptionalGraphicsPipeline)
+	};
 	Pipeline* GetGraphicsPipelineImpl(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
 	                                  std::span<const ShaderVertexInputInfo> vertex_info,
 	                                  CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
 	                                  vk::PrimitiveTopology topology, bool primitive_restart_enable,
-	                                  const GraphicsPrograms& programs, bool skippable);
+	                                  const GraphicsPrograms& programs, Missing missing);
 	// The 10 s "Pipelines" console line (KYTY_PIPELINE_STATS=1, pipelineStats.h); null when off.
 	struct StatsReporter;
 	std::unique_ptr<StatsReporter> m_stats_reporter;

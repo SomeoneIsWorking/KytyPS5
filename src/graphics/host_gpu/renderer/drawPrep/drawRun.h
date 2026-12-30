@@ -297,6 +297,8 @@ struct Totals {
 	std::atomic<uint64_t> alias_excluded {0};  // eligible, but a texture lies over an attachment
 	std::atomic<uint64_t> acquire_reused {0};  // KYTY_DRAW_RUN_ACQUIRE (verify: would have)
 	std::atomic<uint64_t> partial_pushes {0};  // KYTY_DRAW_RUN_PUSH (verify: would have)
+	std::atomic<uint64_t> join_groups {0};     // KYTY_JOIN_DRAWS: draws recorded to be joined
+	std::atomic<uint64_t> joined {0};          // draws added to them
 	std::atomic<uint64_t> write_records {0};   // KYTY_DRAW_RUN_WRITES: eligible draws with buffer writes
 	std::atomic<uint64_t> write_continued {0}; // continuations (verify: would-be) whose programs write
 	std::atomic<uint64_t> recall_matches {0};  // KYTY_DRAW_RUN_RECALL: a kept record had the key

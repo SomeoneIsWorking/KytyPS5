@@ -1776,6 +1776,15 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_size);
 	EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
+	// The game's own draw in front of a packet of draws.
+	constexpr uint32_t length = 5;
+	if (dw > length) {
+		if (const auto group = DrawGroup::Find(buffer[length - 1u], buffer + length, dw - length);
+		    group && !group->Indirect()) {
+			cp.SetFollowingDraws(group->Draws());
+		}
+	}
+
 	cp.DrawIndexOffset(index_offset, index_count);
 
 	return 4;

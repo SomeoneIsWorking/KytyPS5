@@ -52,7 +52,7 @@ public:
 	};
 
 	// One program source. Identity: stage, hash, user_data_count, code_size, wave_size,
-	// user_data_base, plain_mip_stats_variant and static_state; code and input_info are the
+	// user_data_base, second_module and static_state; code and input_info are the
 	// translation inputs that identity stands for.
 	struct Source {
 		uint32_t              stage                   = 0; // ShaderType
@@ -62,7 +62,7 @@ public:
 		uint32_t              code_size               = 0; // words; code.size() once filled
 		uint32_t              wave_size               = 0;
 		uint32_t              user_data_base          = 0;
-		bool                  plain_mip_stats_variant = false;
+		bool                  second_module = false;
 		std::vector<uint32_t> static_state;
 		std::vector<uint32_t> code;
 		// The stage input info struct, bytes as in memory, with its runtime pointers cleared.

@@ -37,17 +37,17 @@ inline constexpr uint32_t PipelineJournalPayloadMagic = 0x314a4c50u; // "PLJ1"
 
 // The translator-independent identity of a program permutation, which its shader modules carry
 // (ShaderModuleRegistry, pipelineCache.cpp): the shader journal's source identity, the push-data cursor
-// and the encoded specialization. The mip-statistics "plain" module of the same permutation has
-// identity ^ PlainModuleIdentitySalt.
+// and the encoded specialization. The second module of the same permutation has
+// identity ^ SecondModuleIdentitySalt.
 [[nodiscard]] uint64_t PermutationIdentity(uint32_t stage, uint64_t hash, uint32_t user_data_count, uint32_t code_size,
-                                           uint32_t wave_size, uint32_t user_data_base, bool plain_mip_stats_variant,
+                                           uint32_t wave_size, uint32_t user_data_base, bool second_module,
                                            uint32_t push_data_cursor, std::span<const uint32_t> static_state,
                                            std::span<const uint8_t> specialization);
 [[nodiscard]] uint64_t PermutationIdentity(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry);
 // A program source's guest hash from its code: XXH3-64 of the code, or for a merged stage the XXH3-64
 // of the two halves' XXH3-64 hashes (shader.cpp, the NGG GS front and back halves).
 [[nodiscard]] uint64_t MergedSourceHash(std::span<const uint32_t> code, std::span<const uint32_t> back_code);
-inline constexpr uint64_t PlainModuleIdentitySalt = 0x9E3779B97F4A7C15ull;
+inline constexpr uint64_t SecondModuleIdentitySalt = 0x9E3779B97F4A7C15ull;
 
 // KYPLST1: a shareable, keys-only list of the pipelines a game needs (KYTY_PIPELINE_LIST,
 // pipelineCache.cpp; kyty_pipeline_list exports, merges and verifies it).
@@ -115,7 +115,7 @@ struct Shader {
 	uint32_t              user_data_count         = 0;
 	uint32_t              wave_size               = 0;
 	uint32_t              user_data_base          = 0;
-	bool                  plain_mip_stats_variant = false;
+	bool                  second_module = false;
 	std::vector<uint32_t> static_state;
 	std::vector<uint8_t>  input_info;
 };
@@ -128,7 +128,7 @@ struct Permutation {
 
 struct Stage {
 	uint32_t permutation = 0;
-	bool     plain       = false; // the permutation's mip-statistics plain module
+	bool     second      = false; // the permutation's second module
 	uint64_t bindings    = 0;     // the producer's descriptor bindings hash (a different one: skipped)
 };
 

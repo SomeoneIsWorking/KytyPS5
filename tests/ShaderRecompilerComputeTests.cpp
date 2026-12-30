@@ -39,6 +39,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+#include "graphics/host_gpu/renderer/drawPrep/joinedDraws.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/eopTimestamps.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
@@ -1938,8 +1939,8 @@ struct CompiledShader {
   ShaderRecompiler::IR::Program program;
   ShaderRecompiler::IR::ResourceSnapshot resources;
   std::vector<u32> packed_user_data;
-  // CompileOptions::plain_mip_stats_variant (KYTY_LOD_STATS_PLAIN_VARIANT).
-  std::vector<u32> spirv_plain;
+  // CompileOptions::second_module (KYTY_LOD_STATS_PLAIN_VARIANT).
+  std::vector<u32> spirv_second;
   // The compute LDS as compiled (ShaderRecompiler::PlanComputeLds): its size, and whether it
   // lives in the SharedMemory device buffer (KYTY_LDS_DEVICE_BUFFER).
   u32 lds_dwords = 0;
@@ -2296,7 +2297,7 @@ public:
             "the specialization did not come back");
     auto second = ShaderRecompiler::CompileProgram(std::move(m_second), options, specialization);
     Require(m_name, "program cache determinism",
-            second.spirv == original.spirv && second.spirv_plain == original.spirv_plain,
+            second.spirv == original.spirv && second.spirv_second == original.spirv_second,
             "emitting the program again gave other SPIR-V");
     const auto info = std::move(second.program).TakeCompiledInfo();
     Require(m_name, "program cache determinism",
@@ -2840,7 +2841,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test, bool plain_variant 
   pixel_info.wave_size = test.wave_size;
   options.input_info.pixel = &pixel_info;
   options.user_data = user_data;
-  options.plain_mip_stats_variant = plain_variant;
+  options.second_module = plain_variant;
 
   auto translated =
       ShaderRecompiler::TranslateProgram(test.fragment_code, options);
@@ -2884,11 +2885,11 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test, bool plain_variant 
         resources.user_data[reg - result.program.user_data_base]);
   }
   packed_user_data.resize(result.program.bindings.ShaderDataDwords());
-  if (!result.spirv_plain.empty()) {
-    ValidateSpirv(test.name, result.spirv_plain);
+  if (!result.spirv_second.empty()) {
+    ValidateSpirv(test.name, result.spirv_second);
   }
   return {std::move(result.spirv), std::move(result.program),
-          std::move(resources), std::move(packed_user_data), std::move(result.spirv_plain)};
+          std::move(resources), std::move(packed_user_data), std::move(result.spirv_second)};
 }
 
 std::array<u32, 64> MakeSampledTextureData(Prospero::BufferFormat format) {
@@ -20339,6 +20340,7 @@ public:
       m_rows.insert(m_rows.end(), vertex.begin(), vertex.end());
       m_rows.insert(m_rows.end(), pixel.begin(), pixel.end());
     }
+    [[nodiscard]] bool Empty() const { return m_group.draws == 0; }
     void AppendTo(std::vector<u32> &stream) const {
       std::array<u32, sizeof(m_group) / sizeof(u32)> words{};
       std::memcpy(words.data(), &m_group, sizeof(m_group));
@@ -20357,7 +20359,8 @@ public:
   // layout: stride, attribute offset (in the V# and in the attribute word), one or two bindings,
   // vertex or instance rate, and back. Each draw's pipeline must follow its own vertex input
   // (PipelineVertexInputState identity), through the command processor as serially, and every draw
-  // after the stream's first continues the run.
+  // after the stream's first continues the run. With KYTY_JOIN_DRAWS the draws of a packet that differ
+  // in their data alone are one multi-draw.
   void CheckDrawRunVertexInput() {
     constexpr const char *name = "DrawRunVertexInput";
     constexpr uintptr_t base = 0x000000020d000000ull;
@@ -20374,7 +20377,8 @@ public:
     constexpr uint32_t extent = 32;
     constexpr float junk = 1000.0f;
 
-    // Attribute 0 (position xy) from buffer-table V# 0, attribute 1 (a colour value) from V# 1;
+    // Attribute 0 (position xy) from buffer-table V# 0, attribute 1 (a colour value) from V# 1, plus
+    // a bias from the storage buffer whose V# is behind the attribute table;
     // the fetch index selects the vertex (v5) or instance (v8) index, as fetch code does.
     std::vector<u32> vertex_code;
     vertex_code.push_back(EncodeSMovB32(0, InlineU32(0)));
@@ -20388,7 +20392,13 @@ public:
     vertex_code.push_back(EncodeMubuf1(10, 5, 0));
     vertex_code.push_back(EncodeMubuf0(0x00u, 0, true, false)); // buffer_load_format_x v12
     vertex_code.push_back(EncodeMubuf1(12, 6, 0));
+    vertex_code.push_back(EncodeSmem0(0x02u, 28, 5)); // s_load_dwordx4 s[28:31], s[10:11], 32
+    vertex_code.push_back(EncodeSmem1(32));
     vertex_code.push_back(EncodeSopp(0x0c, 0));
+    vertex_code.push_back(EncodeMubuf0(0x0cu, 0, false, false)); // buffer_load_dword v15
+    vertex_code.push_back(EncodeMubuf1(15, 7, 0));
+    vertex_code.push_back(EncodeSopp(0x0c, 0));
+    vertex_code.push_back(EncodeVop2(0x03u, 12, Vgpr(12), 15)); // v_add_f32
     AppendVMovU32(&vertex_code, 13, 0);
     AppendVMovLiteral(&vertex_code, 14, 0x3f800000u);
     vertex_code.push_back(EncodeExp0(0x0c, 0xf));
@@ -20463,6 +20473,7 @@ public:
                                             Layout::Packed12};
     constexpr std::array<float, 6> positions{-1, -1, 3, -1, -1, 3};
     const auto value = [](u32 k) { return static_cast<float>(k + 1u); };
+    const auto bias = [](u32 k) { return static_cast<float>(16u * (k + 1u)); };
     std::array<std::array<u32, 4>, layouts.size()> user_sgprs{};
     for (u32 k = 0; k < layouts.size(); k++) {
       const auto data = base + data_offset + uint64_t{k} * 0x1000u;
@@ -20514,7 +20525,7 @@ public:
         break;
       }
       }
-      const auto buffer_table = base + tables_offset + uint64_t{k} * 0x40u;
+      const auto buffer_table = base + tables_offset + uint64_t{k} * 0x80u;
       const auto attribute_table = buffer_table + 0x20u;
       auto *sharps = reinterpret_cast<u32 *>(memory + (buffer_table - base));
       auto *words = reinterpret_cast<u32 *>(memory + (attribute_table - base));
@@ -20529,6 +20540,16 @@ public:
         words[a] = a | (attributes[a].word_offset << 14u) |
                    (attributes[a].instance ? 1u << 26u : 0u);
       }
+      const auto bias_address = data + 0x204u; // no descriptor alignment
+      const float own_bias = bias(k);
+      std::memcpy(memory + (bias_address - base), &own_bias, sizeof(own_bias));
+      ShaderBufferResource bias_sharp{};
+      bias_sharp.UpdateAddress48(bias_address);
+      bias_sharp.fields[2] = 4;
+      bias_sharp.fields[3] = DstSel(4, 5, 6, 7) |
+                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) |
+                             (3u << 28u); // bounds in bytes
+      std::memcpy(words + 8, bias_sharp.fields, sizeof(bias_sharp.fields));
       user_sgprs[k] = {static_cast<u32>(buffer_table), static_cast<u32>(buffer_table >> 32u),
                        static_cast<u32>(attribute_table),
                        static_cast<u32>(attribute_table >> 32u)};
@@ -20559,6 +20580,10 @@ public:
       std::memcpy(memory + indices_offset + 0x200 + k * 0x20u, arguments.data(), sizeof(arguments));
     }
 
+    std::optional<IndirectDrawScope> indirect_draws;
+    if (JoinedDraws::Enabled()) {
+      indirect_draws.emplace(*this);
+    }
     const auto context_owner = MakeRenderContext();
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
@@ -20566,6 +20591,7 @@ public:
     uint64_t continued = 0;
     uint64_t kept = 0;
     uint64_t kept_continued = 0;
+    uint64_t joined = 0;
     context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
@@ -20638,7 +20664,7 @@ public:
       const auto serial = read();
       float sum = 0;
       for (u32 k = 0; k < layouts.size(); k++) {
-        sum += value(k);
+        sum += value(k) + bias(k);
       }
       bool drawn = serial.size() == size_t{extent} * extent * 4u;
       for (size_t i = 0; drawn && i < serial.size(); i++) {
@@ -20696,7 +20722,7 @@ public:
         std::array<u32, 2> constants;
         bool rewrite = false; // a WRITE_DATA of the first constant and the colours before it
       };
-      constexpr std::array<Step, 9> steps{{{3, {0, 1}},
+      constexpr std::array<Step, 13> steps{{{3, {0, 1}},
                                            {3, {0, 1}},
                                            {3, {2, 1}},
                                            {3, {2, 3}},
@@ -20704,7 +20730,11 @@ public:
                                            {3, {2, 3}},
                                            {5, {0, 3}},
                                            {3, {3, 0}},
-                                           {3, {3, 0}, true}}};
+                                           {3, {3, 0}, true},
+                                           {6, {1, 0}},
+                                           {0, {1, 0}},
+                                           {6, {1, 0}},
+                                           {0, {1, 0}}}};
       const auto color_address = [&](u32 k) { return base + data_offset + uint64_t{k} * 0x1000u + 0x100u; };
       std::array<float, layouts.size()> colors{};
       for (u32 k = 0; k < layouts.size(); k++) {
@@ -20716,11 +20746,13 @@ public:
       const auto resolve_mismatches = memory_reads.verify_mismatches.load();
       float next = 8.0f; // every rewritten value is another one
       // The same draws unindexed, indexed, and indexed as the port's packets (DrawGroup), whose rows
-      // name an index buffer, first vertex and instance count only where these change.
-      enum class Form : uint8_t { Auto, Indexed, Group, IndirectGroup };
-      constexpr std::array<Form, 10> forms{Form::Auto,  Form::Auto,  Form::Indexed,       Form::Indexed,
+      // name an index buffer, first vertex and instance count only where these change. A led packet
+      // follows its first draw, as the port writes them.
+      enum class Form : uint8_t { Auto, Indexed, Group, IndirectGroup, LedGroup };
+      constexpr std::array<Form, 11> forms{Form::Auto,  Form::Auto,  Form::Indexed,       Form::Indexed,
                                            Form::Group, Form::Group, Form::IndirectGroup, Form::IndirectGroup,
-                                           Form::Group, Form::Indexed};
+                                           Form::Group, Form::Indexed, Form::LedGroup};
+      const auto joined_before = totals.joined.load();
       for (u32 round = 0; round < forms.size(); round++) {
         const auto form = forms[round];
         const auto write_backing = [&](uint64_t address, const void *data, uint64_t size) {
@@ -20751,10 +20783,10 @@ public:
         }
         std::optional<DrawGroupWriter> group;
         const auto end_group = [&] {
-          if (group) {
+          if (group && !group->Empty()) {
             group->AppendTo(stream);
-            group.reset();
           }
+          group.reset();
         };
         uint64_t bound_indices = 0;
         bool first_draw = true;
@@ -20772,7 +20804,7 @@ public:
           const bool empty = first_draw && form != Form::Auto;
           if (!empty) {
             constant_sum += constants[step.constants[0]] + constants[step.constants[1]];
-            color_sum += colors[step.layout];
+            color_sum += colors[step.layout] + bias(step.layout);
           }
           std::vector<u32> pixel_words;
           for (const auto c: step.constants) {
@@ -20800,7 +20832,7 @@ public:
             row.index_type = index_type;
             bound_indices = index_address;
           }
-          if (form == Form::Group || form == Form::IndirectGroup) {
+          if (form == Form::Group || form == Form::IndirectGroup || (form == Form::LedGroup && group)) {
             if (form == Form::IndirectGroup) {
               const auto arguments = base + indices_offset + 0x200u;
               row.sets |= KYTY_GPU_DRAW_ARGUMENTS;
@@ -20837,6 +20869,9 @@ public:
               stream.push_back(KYTY_PM4(5, Pm4::IT_DRAW_INDEX_OFFSET_2, 0));
               stream.insert(stream.end(), std::begin(row.draw), std::end(row.draw));
             }
+            if (form == Form::LedGroup) {
+              group.emplace(false);
+            }
           }
         }
         end_group();
@@ -20856,6 +20891,16 @@ public:
                                              std::to_string(std::bit_cast<float>(image[3]))
                                        : std::string("no pixels")));
       }
+      // Of each direct packet's draws with one index type: the second, the one after the first rewrite
+      // and the last three.
+      joined = totals.joined.load() - joined_before;
+      const auto wanted_joined = JoinedDraws::Enabled() && DrawRun::GetMode() == DrawRun::Mode::On &&
+                                         DrawPrep::GetMode() != DrawPrep::Mode::Off && certified
+                                     ? 15u
+                                     : 0u;
+      Require(name, "joined draws", joined == wanted_joined,
+              std::to_string(joined) + " draws were joined to others; expected " +
+                  std::to_string(wanted_joined));
       kept = memory_reads.read_kept.load() - kept_before;
       kept_continued = totals.continued.load() - rounds_before;
       Require(name, "kept binding verify",
@@ -20885,9 +20930,10 @@ public:
     Require(name, "release direct backing",
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
             "vertex input allocation release failed");
-    std::printf("[gpu]     %-32s ok (continued %llu and %llu, reads kept %llu)\n", name,
+    std::printf("[gpu]     %-32s ok (continued %llu and %llu, reads kept %llu, joined %llu)\n", name,
                 static_cast<unsigned long long>(continued),
-                static_cast<unsigned long long>(kept_continued), static_cast<unsigned long long>(kept));
+                static_cast<unsigned long long>(kept_continued), static_cast<unsigned long long>(kept),
+                static_cast<unsigned long long>(joined));
   }
 
   // KYTY_DRAW_PREP_DISPATCH (drawPrep.h): direct dispatches of a compute shader that stores its

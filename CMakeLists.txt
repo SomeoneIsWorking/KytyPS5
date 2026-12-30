@@ -1858,6 +1858,11 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-run-only)
 	set_tests_properties(draw_run_parallel_bindings_verify PROPERTIES
 		ENVIRONMENT "KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_RUN=exit")
+	# KYTY_JOIN_DRAWS (drawPrep/joinedDraws.h): draws of a packet as one multi-draw.
+	add_test(NAME draw_run_joined
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-run-vertex-input-only)
+	set_tests_properties(draw_run_joined PROPERTIES
+		ENVIRONMENT "KYTY_JOIN_DRAWS=1;KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_RUN=1")
 	add_test(NAME draw_prep_engine_parallel_run
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
 	set_tests_properties(draw_prep_engine_parallel_run PROPERTIES

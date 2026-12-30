@@ -1233,11 +1233,11 @@ void CheckLodStatsPlainVariant() {
                   ShaderOpcode::S_ENDPGM};
   const auto without = CompileFragmentCase(test);
   const auto with = CompileFragmentCase(test, true);
-  Require(name, "only on request", without.spirv_plain.empty() && !with.spirv_plain.empty(),
+  Require(name, "only on request", without.spirv_second.empty() && !with.spirv_second.empty(),
           "the plain variant was emitted without being requested, or not at all");
   Require(name, "instrumented module unchanged", with.spirv == without.spirv,
           "requesting the plain variant changed the instrumented module");
-  const auto &plain = with.spirv_plain;
+  const auto &plain = with.spirv_second;
   const auto count = [](const std::vector<u32> &spirv, const char *op) {
     return CountSpirv(spirv, op);
   };

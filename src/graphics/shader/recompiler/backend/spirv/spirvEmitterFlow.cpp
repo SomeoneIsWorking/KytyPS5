@@ -95,6 +95,10 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto bits  = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, TypeI32(state), value, variable);
 		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+		if (state.joined_draws && kind == IR::StageInputKind::VertexIndex) {
+			return EmitBinaryU32(state, spv::OpISub, bits,
+			                     EmitJoinedLineDword(state, IR::JoinedDrawLine::FirstVertexDword));
+		}
 		return bits;
 	}
 	if (kind == IR::StageInputKind::FragCoord || kind == IR::StageInputKind::TessCoord) {

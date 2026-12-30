@@ -153,6 +153,8 @@ struct EmitterState {
 	uint32_t                                         storage_buffer_u16_variable = 0;
 	uint32_t                                         storage_buffer_u64_variable = 0;
 	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> memory_byte_offsets {};
+	// Joined draws: the end of each buffer's range, in bytes.
+	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> memory_byte_ends {};
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
@@ -167,6 +169,11 @@ struct EmitterState {
 	// the mip_stats binding stays declared, but no sample records GET_LOD_STATS feedback.
 	bool                                             mip_stats_records            = true;
 	uint32_t                                         flattened_srt_variable  = 0;
+	// The variant for joined draws (IR::JoinedDrawLine): flattened_srt_variable is the table of
+	// lines, joined_line the first dword of this draw's.
+	bool                                             joined_draws            = false;
+	uint32_t                                         draw_index_variable     = 0;
+	uint32_t                                         joined_line             = 0;
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;
 	// StorageBuffer LDS (KYTY_LDS_DEVICE_BUFFER), set at function entry: the workgroup's first dword
 	// in the buffer, and the bound of its accesses (LdsDwordCount, or 0 when the bound range holds
@@ -526,6 +533,10 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
 uint32_t StorageBufferElementBits(const IR::Program& program, const IR::MemoryInfo& mem);
 
 void EmitMemoryOffsets(EmitterState& state);
+// Joined draws: the start of this draw's line, before anything reads from it.
+void     EmitJoinedLine(EmitterState& state);
+uint32_t EmitJoinedLineDword(EmitterState& state, uint32_t dword);
+IR::JoinedDrawLine JoinedLineLayout(const EmitterState& state);
 
 uint32_t LdsDwordCount(const EmitterState& state);
 void EnsureLdsStorage(EmitterState& state);

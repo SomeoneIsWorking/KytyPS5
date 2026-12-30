@@ -346,6 +346,10 @@ void DefineDescriptors(EmitterState& state) {
 				break;
 			case IR::DescriptorBindingKind::FlattenedSrt:
 				state.flattened_srt_variable = Define(StorageBufferType(state), "flattened_srt");
+				if (state.joined_draws) {
+					state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
+					                            spv::DecorationNonWritable);
+				}
 				break;
 			case IR::DescriptorBindingKind::Samplers:
 				state.sampler_variable = Define(ArrayType(state.builder.Type(spv::OpTypeSampler)),
@@ -590,6 +594,12 @@ void DefineInputs(EmitterState& state) {
 		// KYTY_LANE_LOCAL: the guest lane of ADD_TID buffers (BufferLane). KYTY_WAVE64_WARPS: the
 		// guest lane (EmitSubgroupLocalInvocationId) and the exchange slot.
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+	}
+	if (state.joined_draws) {
+		state.draw_index_variable =
+		    DefineInterfaceVariable(state, TypeI32(state), spv::StorageClassInput, "gl_DrawID");
+		state.builder.AddAnnotation(spv::OpDecorate, state.draw_index_variable, spv::DecorationBuiltIn,
+		                            spv::BuiltInDrawIndex);
 	}
 	for (auto& input: state.inputs) {
 		if (state.program.stage == ShaderType::Pixel &&
@@ -906,7 +916,7 @@ void DefineModule(EmitterState& state) {
 	if (InputVariableForKind(state, IR::StageInputKind::SampleId) != 0) {
 		state.builder.RequireCapability(spv::CapabilitySampleRateShading);
 	}
-	if (InputVariableForKind(state, IR::StageInputKind::BaseInstance) != 0) {
+	if (InputVariableForKind(state, IR::StageInputKind::BaseInstance) != 0 || state.joined_draws) {
 		state.builder.RequireCapability(spv::CapabilityDrawParameters);
 	}
 	if (state.requirements.image_gather_extended) {

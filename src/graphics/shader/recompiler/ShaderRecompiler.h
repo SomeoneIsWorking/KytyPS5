@@ -25,9 +25,10 @@ struct CompileOptions {
 	std::span<const uint32_t>   user_data;
 	std::span<const uint32_t>   back_code;
 	ShaderStageInputInfo        input_info;
-	// Also emit CompileResult::spirv_plain for a GET_LOD_STATS-instrumented pixel shader
-	// (KYTY_LOD_STATS_PLAIN_VARIANT).
-	bool                        plain_mip_stats_variant = false;
+	// Also emit CompileResult::spirv_second: of a GET_LOD_STATS-instrumented pixel shader the one
+	// without that feedback (KYTY_LOD_STATS_PLAIN_VARIANT), of a vertex shader the one for joined
+	// draws (KYTY_JOIN_DRAWS).
+	bool                        second_module = false;
 };
 
 // A function an S_SWAPPC_B64 call jumps to, as the dispatch's user data gives it: `address` is the
@@ -49,10 +50,10 @@ struct TranslateResult {
 
 struct CompileResult {
 	std::vector<uint32_t>  spirv;
-	// The same program without GET_LOD_STATS feedback (Spirv::EmitProgram mip_stats_records=false):
-	// its only difference is the absent per-sample recording. Empty unless requested and the
-	// program is instrumented.
-	std::vector<uint32_t>  spirv_plain;
+	// The second module of the program, with the same bindings: a pixel shader without its
+	// GET_LOD_STATS feedback (Spirv::EmitProgram mip_stats_records=false), a vertex shader for joined
+	// draws (Spirv::EmitJoinedProgram). Empty unless requested and the program has one.
+	std::vector<uint32_t>  spirv_second;
 	std::string            decoded_dump;
 	std::string            ir_dump;
 	IR::Program            program;

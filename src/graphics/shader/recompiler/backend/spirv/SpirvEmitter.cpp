@@ -611,8 +611,10 @@ int32_t RealtimeClockShift(double timestamp_period_ns) {
 	return shift;
 }
 
-std::vector<uint32_t> EmitProgram(const IR::Program& program,
-                                  ShaderStageInputInfo input_info, bool mip_stats_records) {
+namespace {
+
+std::vector<uint32_t> Emit(const IR::Program& program, ShaderStageInputInfo input_info,
+                           bool mip_stats_records, bool joined_draws) {
 	using namespace Emitter;
 
 	if (program.stage != ShaderType::Compute && program.stage != ShaderType::Vertex &&
@@ -632,6 +634,7 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
 	}
 	EmitterState state(program, input_info);
 	state.mip_stats_records = mip_stats_records;
+	state.joined_draws      = joined_draws;
 	// KYTY_LANE_LOCAL: a proven lane-local wave64 program runs one guest lane per invocation.
 	state.lane_count =
 	    program.lane_local ? 1u : ShaderLanesPerInvocation(program.stage, program.wave_size, input_info);
@@ -689,6 +692,20 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
 	                            "main", state.interface_variables);
 
 	return state.builder.Build();
+}
+
+} // namespace
+
+std::vector<uint32_t> EmitProgram(const IR::Program& program, ShaderStageInputInfo input_info,
+                                  bool mip_stats_records) {
+	return Emit(program, input_info, mip_stats_records, false);
+}
+
+std::vector<uint32_t> EmitJoinedProgram(const IR::Program& program, ShaderStageInputInfo input_info) {
+	if (!IR::CanJoinDraws(program)) {
+		Fail(program, "the program has no variant for joined draws");
+	}
+	return Emit(program, input_info, true, true);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

@@ -117,6 +117,9 @@ HostWaveClusters GetHostWaveClusters();
 // atomics, which force depth/stencil tests after the shader for a shader that can discard).
 std::vector<uint32_t> EmitProgram(const IR::Program& program,
                                   ShaderStageInputInfo input_info, bool mip_stats_records = true);
+// The joined variant of a program IR::CanJoinDraws accepts: the same bindings and code, with each
+// draw's data read from its line of the table (IR::JoinedDrawLine).
+std::vector<uint32_t> EmitJoinedProgram(const IR::Program& program, ShaderStageInputInfo input_info);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
 

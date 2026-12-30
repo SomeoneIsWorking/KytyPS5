@@ -61,6 +61,7 @@ namespace NativeIndexClamp {
 class Converter;
 } // namespace NativeIndexClamp
 class SceneDepthCells;
+class JoinedDraws;
 
 enum class CommandBufferDebugOp : uint32_t {
 	DispatchDirect,
@@ -93,6 +94,8 @@ struct DrawIndexArgs {
 	uint32_t         first_instance             = 0;
 	DrawOffsetSource offset_source              = DrawOffsetSource::DrawState;
 	uint32_t         render_target_slice_offset = 0;
+	// Draws of the same draw packet after this one (JoinedDraws).
+	uint32_t         following                  = 0;
 };
 
 // GPU-resident draw arguments for vkCmdDraw*Indirect*. Guest DrawIndexedIndirect (20 bytes) and
@@ -1405,6 +1408,8 @@ private:
 	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
 	// KYTY_NATIVE_INDEX_CLAMP (indexClamp.h): created by the first native indirect indexed draw.
 	std::unique_ptr<NativeIndexClamp::Converter> m_index_clamp;
+	// KYTY_JOIN_DRAWS (drawPrep/joinedDraws.h): created by the first draw that may lead a group.
+	std::unique_ptr<JoinedDraws> m_joined;
 	// TakeSceneDepth: the solid objects drawn last, and their depth's reduction, made when first wanted.
 	struct SolidObjects {
 		bool                                 drawing = false;

@@ -130,7 +130,7 @@ std::vector<uint8_t> EncodeShaders(const std::vector<PipelineList::Shader>& shad
 		Put<uint32_t>(out, s.user_data_count);
 		Put<uint32_t>(out, s.wave_size);
 		Put<uint32_t>(out, s.user_data_base);
-		Put<uint8_t>(out, s.plain_mip_stats_variant ? 1u : 0u);
+		Put<uint8_t>(out, s.second_module ? 1u : 0u);
 		PutArray<uint32_t>(out, s.static_state);
 		PutBytes(out, s.input_info);
 	}
@@ -157,7 +157,7 @@ std::vector<uint8_t> EncodePipelines(const std::vector<PipelineList::Pipeline>& 
 		Put<uint32_t>(out, static_cast<uint32_t>(p.stages.size()));
 		for (const auto& stage: p.stages) {
 			Put<uint32_t>(out, stage.permutation);
-			Put<uint8_t>(out, stage.plain ? 1u : 0u);
+			Put<uint8_t>(out, stage.second ? 1u : 0u);
 			Put<uint64_t>(out, stage.bindings);
 		}
 		Put<uint32_t>(out, p.snapshot_words);
@@ -206,7 +206,7 @@ bool DecodeShaders(std::span<const uint8_t> bytes, std::vector<PipelineList::Sha
 		s.user_data_count         = r.Get<uint32_t>();
 		s.wave_size               = r.Get<uint32_t>();
 		s.user_data_base          = r.Get<uint32_t>();
-		s.plain_mip_stats_variant = r.Get<uint8_t>() != 0;
+		s.second_module = r.Get<uint8_t>() != 0;
 		s.static_state            = r.Array<uint32_t>();
 		s.input_info              = r.Bytes();
 		if (file != static_cast<uint32_t>(PipelineList::CodeFile::Executable) ||
@@ -250,7 +250,7 @@ bool DecodePipelines(std::span<const uint8_t> bytes, size_t permutations, size_t
 		for (uint32_t j = 0; j < stages; j++) {
 			PipelineList::Stage stage;
 			stage.permutation = r.Get<uint32_t>();
-			stage.plain       = r.Get<uint8_t>() != 0;
+			stage.second       = r.Get<uint8_t>() != 0;
 			stage.bindings    = r.Get<uint64_t>();
 			if (stage.permutation >= permutations) return false;
 			p.stages.push_back(stage);
@@ -279,7 +279,7 @@ uint64_t ShaderDigest(const PipelineList::Shader& s) {
 	Put<uint32_t>(bytes, s.code_size);
 	Put<uint32_t>(bytes, s.wave_size);
 	Put<uint32_t>(bytes, s.user_data_base);
-	Put<uint8_t>(bytes, s.plain_mip_stats_variant ? 1u : 0u);
+	Put<uint8_t>(bytes, s.second_module ? 1u : 0u);
 	PutArray<uint32_t>(bytes, s.static_state);
 	return XXH3_64bits(bytes.data(), bytes.size());
 }
@@ -287,7 +287,7 @@ uint64_t ShaderDigest(const PipelineList::Shader& s) {
 bool SameShader(const PipelineList::Shader& a, const PipelineList::Shader& b) {
 	return a.stage == b.stage && a.kind == b.kind && a.hash == b.hash && a.user_data_count == b.user_data_count &&
 	       a.code_size == b.code_size && a.wave_size == b.wave_size && a.user_data_base == b.user_data_base &&
-	       a.plain_mip_stats_variant == b.plain_mip_stats_variant && a.static_state == b.static_state;
+	       a.second_module == b.second_module && a.static_state == b.static_state;
 }
 
 uint64_t PermutationDigest(const PipelineList::Permutation& p) {
@@ -299,7 +299,7 @@ uint64_t PipelineDigest(const PipelineList::Pipeline& p) {
 	std::vector<uint32_t> words;
 	for (const auto& stage: p.stages) {
 		words.push_back(stage.permutation);
-		words.push_back(stage.plain ? 1u : 0u);
+		words.push_back(stage.second ? 1u : 0u);
 		words.push_back(static_cast<uint32_t>(stage.bindings));
 		words.push_back(static_cast<uint32_t>(stage.bindings >> 32u));
 	}
@@ -311,7 +311,7 @@ uint64_t PipelineDigest(const PipelineList::Pipeline& p) {
 bool SamePipeline(const PipelineList::Pipeline& a, const PipelineList::Pipeline& b) {
 	if (a.stages.size() != b.stages.size() || a.snapshot_words != b.snapshot_words || a.words != b.words) return false;
 	for (size_t i = 0; i < a.stages.size(); i++) {
-		if (a.stages[i].permutation != b.stages[i].permutation || a.stages[i].plain != b.stages[i].plain ||
+		if (a.stages[i].permutation != b.stages[i].permutation || a.stages[i].second != b.stages[i].second ||
 		    a.stages[i].bindings != b.stages[i].bindings) {
 			return false;
 		}
@@ -396,7 +396,7 @@ bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJourna
 }
 
 uint64_t PermutationIdentity(uint32_t stage, uint64_t hash, uint32_t user_data_count, uint32_t code_size,
-                             uint32_t wave_size, uint32_t user_data_base, bool plain_mip_stats_variant,
+                             uint32_t wave_size, uint32_t user_data_base, bool second_module,
                              uint32_t push_data_cursor, std::span<const uint32_t> static_state,
                              std::span<const uint8_t> specialization) {
 	std::vector<uint32_t> words {stage,
@@ -406,7 +406,7 @@ uint64_t PermutationIdentity(uint32_t stage, uint64_t hash, uint32_t user_data_c
 	                             code_size,
 	                             wave_size,
 	                             user_data_base,
-	                             plain_mip_stats_variant ? 1u : 0u,
+	                             second_module ? 1u : 0u,
 	                             push_data_cursor,
 	                             static_cast<uint32_t>(static_state.size())};
 	words.insert(words.end(), static_state.begin(), static_state.end());
@@ -423,7 +423,7 @@ uint64_t MergedSourceHash(std::span<const uint32_t> code, std::span<const uint32
 
 uint64_t PermutationIdentity(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry) {
 	return PermutationIdentity(source.stage, source.hash, source.user_data_count, source.code_size, source.wave_size,
-	                           source.user_data_base, source.plain_mip_stats_variant, entry.push_data_cursor,
+	                           source.user_data_base, source.second_module, entry.push_data_cursor,
 	                           source.static_state, entry.specialization);
 }
 
@@ -747,7 +747,7 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
 		shader.user_data_count         = source.user_data_count;
 		shader.wave_size               = source.wave_size;
 		shader.user_data_base          = source.user_data_base;
-		shader.plain_mip_stats_variant = source.plain_mip_stats_variant;
+		shader.second_module = source.second_module;
 		shader.static_state            = source.static_state;
 		shader.input_info              = source.input_info;
 		bool added = false;
@@ -758,7 +758,7 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
 			stats.sources_duplicate++;
 		}
 	}
-	// Entries -> permutations; the recording run's permutation identities (and their plain-module
+	// Entries -> permutations; the recording run's permutation identities (and their second-module
 	// variants) -> list permutations.
 	std::unordered_map<uint64_t, std::pair<uint32_t, bool>> by_identity;
 	for (const auto& entry: entries) {
@@ -776,7 +776,7 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
 		if (added) stats.entries_kept++;
 		const auto identity = PermutationIdentity(sources[entry.source], entry);
 		by_identity.try_emplace(identity, index, false);
-		by_identity.try_emplace(identity ^ PlainModuleIdentitySalt, index, true);
+		by_identity.try_emplace(identity ^ SecondModuleIdentitySalt, index, true);
 	}
 	for (const auto& record: pipelines) {
 		stats.pipelines++;
@@ -932,7 +932,7 @@ Resolved Resolve(const File& file, const std::array<uint32_t, 3>& input_info_siz
 		source.code_size               = s.code_size;
 		source.wave_size               = s.wave_size;
 		source.user_data_base          = s.user_data_base;
-		source.plain_mip_stats_variant = s.plain_mip_stats_variant;
+		source.second_module = s.second_module;
 		source.static_state            = s.static_state;
 		source.input_info              = s.input_info;
 		source.code                    = std::move(piece.code);

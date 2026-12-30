@@ -118,7 +118,7 @@ std::vector<uint8_t> EncodeSource(const ShaderJournal::Source& source) {
 	Put<uint32_t>(payload, source.user_data_count);
 	Put<uint32_t>(payload, source.wave_size);
 	Put<uint32_t>(payload, source.user_data_base);
-	Put<uint8_t>(payload, source.plain_mip_stats_variant ? 1u : 0u);
+	Put<uint8_t>(payload, source.second_module ? 1u : 0u);
 	PutWords(payload, source.static_state);
 	PutWords(payload, source.code);
 	PutBytes(payload, source.input_info);
@@ -152,7 +152,7 @@ ShaderJournal::Source IdentityOf(const ShaderJournal::Source& source) {
 	out.code_size               = source.code_size;
 	out.wave_size               = source.wave_size;
 	out.user_data_base          = source.user_data_base;
-	out.plain_mip_stats_variant = source.plain_mip_stats_variant;
+	out.second_module = source.second_module;
 	out.static_state            = source.static_state;
 	out.code.resize(0);
 	return out;
@@ -171,7 +171,7 @@ uint64_t ShaderJournal::SourceDigest(const Source& source) {
 	Put<uint32_t>(bytes, source.code_size);
 	Put<uint32_t>(bytes, source.wave_size);
 	Put<uint32_t>(bytes, source.user_data_base);
-	Put<uint8_t>(bytes, source.plain_mip_stats_variant ? 1u : 0u);
+	Put<uint8_t>(bytes, source.second_module ? 1u : 0u);
 	PutWords(bytes, source.static_state);
 	return XXH3_64bits(bytes.data(), bytes.size());
 }
@@ -180,7 +180,7 @@ bool ShaderJournal::SameIdentity(const Source& a, const Source& b) {
 	return a.stage == b.stage && a.kind == b.kind && a.hash == b.hash &&
 	       a.user_data_count == b.user_data_count && a.code_size == b.code_size && a.wave_size == b.wave_size &&
 	       a.user_data_base == b.user_data_base &&
-	       a.plain_mip_stats_variant == b.plain_mip_stats_variant && a.static_state == b.static_state;
+	       a.second_module == b.second_module && a.static_state == b.static_state;
 }
 
 void ShaderJournal::Log(const std::string& message) const {
@@ -247,7 +247,7 @@ void ShaderJournal::Load() {
 					source.user_data_count         = cursor.Get<uint32_t>();
 					source.wave_size               = cursor.Get<uint32_t>();
 					source.user_data_base          = cursor.Get<uint32_t>();
-					source.plain_mip_stats_variant = cursor.Get<uint8_t>() != 0;
+					source.second_module = cursor.Get<uint8_t>() != 0;
 					source.static_state            = cursor.Words();
 					source.code                    = cursor.Words();
 					source.input_info              = cursor.Bytes();

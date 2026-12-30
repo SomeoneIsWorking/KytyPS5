@@ -175,7 +175,7 @@ Recording MakeRecording(const std::string& level, vk::PrimitiveTopology topology
 		const std::vector<std::pair<uint64_t, uint64_t>> identities = {
 		    {PermutationIdentity(r.sources[0], r.entries[vs]), 0x51},
 		    // The pixel stage's mip-statistics plain module.
-		    {PermutationIdentity(r.sources[1], r.entries[2]) ^ PlainModuleIdentitySalt, 0x52}};
+		    {PermutationIdentity(r.sources[1], r.entries[2]) ^ SecondModuleIdentitySalt, 0x52}};
 		r.pipelines.push_back({0x1000u + static_cast<uint64_t>(vs) + static_cast<uint64_t>(topology) * 16,
 		                       EncodePipelineJournalPayload(level, words, snapshot_words, identities)});
 	}
@@ -212,8 +212,8 @@ void TestExportAndRoundTrip() {
 	CHECK(file.shaders.size() == 2 && file.permutations.size() == 3 && file.pipelines.size() == 2);
 	CHECK(file.shaders[0].offset == offsets[0] && file.shaders[1].offset == offsets[1]);
 	CHECK(file.levels.size() == 1 && file.levels[0] == "level_a");
-	CHECK(file.pipelines[0].stages.size() == 2 && !file.pipelines[0].stages[0].plain &&
-	      file.pipelines[0].stages[1].plain && file.pipelines[0].stages[1].bindings == 0x52);
+	CHECK(file.pipelines[0].stages.size() == 2 && !file.pipelines[0].stages[0].second &&
+	      file.pipelines[0].stages[1].second && file.pipelines[0].stages[1].bindings == 0x52);
 	CHECK(file.pipelines[0].stages[0].permutation == 0 && file.pipelines[1].stages[0].permutation == 1);
 	// No translator output: the module hashes are cleared.
 	const auto modules = GraphicsPipelineSnapshot::SerializedModules(

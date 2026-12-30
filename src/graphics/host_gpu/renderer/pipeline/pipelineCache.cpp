@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/joinedDraws.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -1534,11 +1535,12 @@ struct PipelineCache::Permutation {
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 	ShaderRecompiler::IR::CompiledShaderInfo     program;
 	ShaderProgram                                handle;
-	// KYTY_LOD_STATS_PLAIN_VARIANT: the same pixel program without GET_LOD_STATS feedback, for
-	// draws in which no image has a mip-statistics counter (then the feedback code records nothing,
-	// but its atomics alone make the driver run the depth/stencil tests after a shader that can
-	// discard). Empty for programs without the instrumentation.
-	ShaderProgram                                plain;
+	// The program's second module (ShaderRecompiler::CompileOptions::second_module); empty when it
+	// has none. Of a pixel program the one without GET_LOD_STATS feedback, for draws in which no image
+	// has a mip-statistics counter (then that code records nothing, but its atomics alone make the
+	// driver run the depth/stencil tests after a shader that can discard). Of a vertex program the
+	// one for joined draws.
+	ShaderProgram                                second;
 	// Position in the owning source's PermutationList, fixed when it is published.
 	uint32_t                                     index = 0;
 };
@@ -1915,7 +1917,7 @@ struct PipelineCache::ProgramCache {
 	// One emitted permutation: what the persistent program cache stores and reloads.
 	struct EmittedProgram {
 		std::vector<uint32_t>                    spirv;
-		std::vector<uint32_t>                    spirv_plain;
+		std::vector<uint32_t>                    spirv_second;
 		ShaderRecompiler::IR::CompiledShaderInfo info;
 	};
 
@@ -1944,7 +1946,7 @@ struct PipelineCache::ProgramCache {
 		AstroShaderDump(stage_name, options.shader_hash, options.wave_size, params.code,
 		                result.decoded_dump, result.spirv);
 		return {.spirv       = std::move(result.spirv),
-		        .spirv_plain = std::move(result.spirv_plain),
+		        .spirv_second = std::move(result.spirv_second),
 		        .info        = std::move(result.program).TakeCompiledInfo()};
 	}
 
@@ -1960,7 +1962,7 @@ struct PipelineCache::ProgramCache {
 		                           static_cast<uint64_t>(options.stage));
 		if (words != nullptr) {
 			words->spirv       = emitted.spirv;
-			words->spirv_plain = emitted.spirv_plain;
+			words->spirv_second = emitted.spirv_second;
 		}
 		if (validator == nullptr) {
 			const auto validate_begin = CompileClockNs();
@@ -2000,32 +2002,32 @@ struct PipelineCache::ProgramCache {
 		}
 		const auto id = next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
 		GpuOpProfiler::RegisterShader(id, stage_name, options.shader_hash);
-		ShaderProgram plain {};
-		if (!emitted.spirv_plain.empty()) {
+		ShaderProgram second {};
+		if (!emitted.spirv_second.empty()) {
 			if (validator == nullptr) {
 				if (!ValidateShaderSpirv(options.dump_label, options.shader_hash,
-				                         emitted.spirv_plain, options.maintenance8_enabled)) {
-					DumpShaderSpirv(stage_name, options.shader_hash, emitted.spirv_plain);
-					EXIT("%s failed hash=0x%016" PRIx64 ": plain variant SPIR-V validation failed\n",
+				                         emitted.spirv_second, options.maintenance8_enabled)) {
+					DumpShaderSpirv(stage_name, options.shader_hash, emitted.spirv_second);
+					EXIT("%s failed hash=0x%016" PRIx64 ": second module SPIR-V validation failed\n",
 					     options.dump_label, options.shader_hash);
 				}
 			}
-			const auto plain_module = CompileSPV(emitted.spirv_plain, device);
-			EXIT_IF(plain_module == nullptr);
-			g_shader_modules.Add(plain_module, emitted.spirv_plain);
+			const auto second_handle = CompileSPV(emitted.spirv_second, device);
+			EXIT_IF(second_handle == nullptr);
+			g_shader_modules.Add(second_handle, emitted.spirv_second);
 			if (validator != nullptr) {
 				validator->Submit(options.dump_label, stage_name, options.shader_hash,
-				                  std::move(emitted.spirv_plain), options.maintenance8_enabled);
+				                  std::move(emitted.spirv_second), options.maintenance8_enabled);
 			}
-			const auto plain_id = next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
-			GpuOpProfiler::RegisterShader(plain_id, stage_name, options.shader_hash);
-			plain = {.id = plain_id, .module = plain_module};
+			const auto second_id = next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
+			GpuOpProfiler::RegisterShader(second_id, stage_name, options.shader_hash);
+			second = {.id = second_id, .module = second_handle};
 		}
 		return {
 		    .specialization = std::move(specialization),
 		    .program        = std::move(emitted.info),
 		    .handle         = {.id = id, .module = module},
-		    .plain          = plain,
+		    .second         = second,
 		};
 	}
 
@@ -2361,7 +2363,7 @@ struct PipelineCache::ProgramCache {
 	// KYTY_PROGRAM_CACHE_VERIFY:
 	// - unset/0: off.
 	// - 1: every reloaded source and permutation is translated and emitted anyway and compared
-	//   with the stored one (plans by their encoding, permutations by SPIR-V, plain variant and
+	//   with the stored one (plans by their encoding, permutations by SPIR-V, second module and
 	//   every metadata member); a difference is logged and counted, the stored record dropped and
 	//   the fresh result used. As slow as no cache; exact even if a key were incomplete.
 	// - exit: 1, and the emulator stops on the first difference.
@@ -2394,7 +2396,7 @@ struct PipelineCache::ProgramCache {
 
 #if defined(_MSC_VER) && defined(_WIN64) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL == 0
 	// CompileOptions (11 members): stage, wave_size, user_data_base, shader_hash (the guest hash)
-	// and plain_mip_stats_variant are key fields; user_data is read for its size only (the
+	// and second_module are key fields; user_data is read for its size only (the
 	// user-data count); back_code is keyed word for word; input_info through the stage static key;
 	// dump_ir, early_dump and dump_label only select logs and dumps (which bypass the cache). A
 	// new member must join BuildDiskKey (or be shown not to change a translation) before this
@@ -2429,7 +2431,7 @@ struct PipelineCache::ProgramCache {
 		     .static_state            = key.static_state,
 		     .wave_size               = options.wave_size,
 		     .user_data_base          = options.user_data_base,
-		     .plain_mip_stats_variant = options.plain_mip_stats_variant,
+		     .second_module = options.second_module,
 		     .code                    = code_words,
 		     .back_code               = back_code_words},
 		    disk_key);
@@ -2444,7 +2446,7 @@ struct PipelineCache::ProgramCache {
 		uint32_t                                     wave_size       = 64;
 		uint32_t                                     user_data_base  = 0;
 		uint32_t                                     user_data_count = 0;
-		bool                                         plain_mip_stats_variant = false;
+		bool                                         second_module = false;
 		std::vector<uint32_t>                        code;
 		std::vector<uint32_t>                        back_code;
 		std::unique_ptr<ShaderVertexInputInfo>       vertex;
@@ -2457,7 +2459,7 @@ struct PipelineCache::ProgramCache {
 		uint32_t                                     permutation_record = UINT32_MAX;
 		std::span<const uint8_t>                     stored_info;
 		std::span<const uint8_t>                     stored_spirv;
-		std::span<const uint8_t>                     stored_spirv_plain;
+		std::span<const uint8_t>                     stored_spirv_second;
 	};
 
 	// The background thread of KYTY_PROGRAM_CACHE_VERIFY=background (started on first use).
@@ -2558,7 +2560,7 @@ struct PipelineCache::ProgramCache {
 		options.shader_hash             = job.shader_hash;
 		options.wave_size               = job.wave_size;
 		options.user_data_base          = job.user_data_base;
-		options.plain_mip_stats_variant = job.plain_mip_stats_variant;
+		options.second_module = job.second_module;
 		options.dump_ir                 = false;
 		options.early_dump              = false;
 		options.dump_label              = "ProgramCache check";
@@ -2602,8 +2604,8 @@ struct PipelineCache::ProgramCache {
 		};
 		const char* what =
 		    !std::ranges::equal(words(result.spirv), job.stored_spirv) ? "SPIR-V (background check)"
-		    : !std::ranges::equal(words(result.spirv_plain), job.stored_spirv_plain)
-		        ? "plain-variant SPIR-V (background check)"
+		    : !std::ranges::equal(words(result.spirv_second), job.stored_spirv_second)
+		        ? "second-module SPIR-V (background check)"
 		    : !ShaderRecompiler::IR::DecodeCompiledShaderInfo(job.stored_info, stored_info) ||
 		            !(stored_info == info)
 		        ? "shader metadata (background check)"
@@ -2663,7 +2665,7 @@ struct PipelineCache::ProgramCache {
 	static bool DiskPermutationMatches(const EmittedProgram& fresh, const EmittedProgram& stored,
 	                                   const ShaderRecompiler::CompileOptions& options) {
 		const char* what = fresh.spirv != stored.spirv               ? "SPIR-V"
-		                   : fresh.spirv_plain != stored.spirv_plain ? "plain-variant SPIR-V"
+		                   : fresh.spirv_second != stored.spirv_second ? "second-module SPIR-V"
 		                   : !(fresh.info == stored.info)            ? "shader metadata"
 		                                                             : nullptr;
 		NoteDiskVerify(what == nullptr, what != nullptr ? what : "", options);
@@ -2915,8 +2917,9 @@ struct PipelineCache::ProgramCache {
 		options.early_dump  = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 		options.dump_label  = label;
 		options.input_info  = stage_input;
-		options.plain_mip_stats_variant =
-		    stage == ShaderType::Pixel && LodStatsCounter::PlainVariant() != LodStatsCounter::Plain::Off;
+		options.second_module =
+		    (stage == ShaderType::Pixel && LodStatsCounter::PlainVariant() != LodStatsCounter::Plain::Off) ||
+		    (stage == ShaderType::Vertex && JoinedDraws::Requested());
 
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 			options.user_data_base = 8;
@@ -3139,7 +3142,7 @@ struct PipelineCache::ProgramCache {
 			bool usable = stored.has_value() &&
 			              ShaderRecompiler::IR::DecodeCompiledShaderInfo(stored->info, loaded.info) &&
 			              CopyStoredWords(stored->spirv, loaded.spirv) &&
-			              CopyStoredWords(stored->spirv_plain, loaded.spirv_plain);
+			              CopyStoredWords(stored->spirv_second, loaded.spirv_second);
 			times.load_ns += CompileClockNs() - load_begin;
 			if (stored.has_value() && !usable) {
 				disk->Invalidate(stored->id);
@@ -3218,8 +3221,8 @@ struct PipelineCache::ProgramCache {
 			// Only possible when another cursor mapped to the same push-data start (both
 			// NoStart): keep permutations unique and drop this equal copy.
 			g_shader_modules.Destroy(device, compiled->handle.module);
-			if (compiled->plain.module != nullptr) {
-				g_shader_modules.Destroy(device, compiled->plain.module);
+			if (compiled->second.module != nullptr) {
+				g_shader_modules.Destroy(device, compiled->second.module);
 			}
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ProgramCompileDuplicates);
 			FinishInFlight(record);
@@ -3259,7 +3262,7 @@ struct PipelineCache::ProgramCache {
 			check.wave_size               = options.wave_size;
 			check.user_data_base          = options.user_data_base;
 			check.user_data_count         = static_cast<uint32_t>(options.user_data.size());
-			check.plain_mip_stats_variant = options.plain_mip_stats_variant;
+			check.second_module = options.second_module;
 			check.code                    = std::move(code_words);
 			check.back_code               = std::move(back_code_words);
 			if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
@@ -3279,7 +3282,7 @@ struct PipelineCache::ProgramCache {
 			check.permutation_record = reloaded->id;
 			check.stored_info        = reloaded->info;
 			check.stored_spirv       = reloaded->spirv;
-			check.stored_spirv_plain = reloaded->spirv_plain;
+			check.stored_spirv_second = reloaded->spirv_second;
 			SubmitBackgroundCheck(std::move(check));
 		}
 		scratch.published_new = true;
@@ -3288,7 +3291,7 @@ struct PipelineCache::ProgramCache {
 			std::vector<uint8_t> info;
 			ShaderRecompiler::IR::EncodeCompiledShaderInfo(permutation.program, info);
 			disk->AddPermutation(disk_key.digest, push_data_cursor, specialization_bytes, info,
-			                     words.spirv, words.spirv_plain);
+			                     words.spirv, words.spirv_second);
 		}
 		if (journal != nullptr && !replay) {
 			JournalPermutation(params, translation_code, key, options, input_info,
@@ -3314,7 +3317,7 @@ struct PipelineCache::ProgramCache {
 		}
 		const auto identity =
 		    PermutationIdentity(static_cast<uint32_t>(key.stage), key.hash, key.user_data_count, key.code_size,
-		                        options.wave_size, options.user_data_base, options.plain_mip_stats_variant,
+		                        options.wave_size, options.user_data_base, options.second_module,
 		                        push_data_cursor, key.static_state, specialization_bytes);
 		std::vector<uint32_t> layout;
 		const auto&           program = permutation.program;
@@ -3325,8 +3328,8 @@ struct PipelineCache::ProgramCache {
 		}
 		const auto bindings = XXH3_64bits(layout.data(), layout.size() * sizeof(uint32_t)) | 1u;
 		g_shader_modules.SetIdentity(permutation.handle.module, identity, bindings);
-		if (permutation.plain.module != nullptr) {
-			g_shader_modules.SetIdentity(permutation.plain.module, identity ^ PlainModuleIdentitySalt, bindings);
+		if (permutation.second.module != nullptr) {
+			g_shader_modules.SetIdentity(permutation.second.module, identity ^ SecondModuleIdentitySalt, bindings);
 		}
 	}
 	// Called by the precompile replay for each software RT compute program it publishes: starts the
@@ -3370,7 +3373,7 @@ struct PipelineCache::ProgramCache {
 		source.code_size               = key.code_size;
 		source.wave_size               = options.wave_size;
 		source.user_data_base          = options.user_data_base;
-		source.plain_mip_stats_variant = options.plain_mip_stats_variant;
+		source.second_module = options.second_module;
 		source.static_state            = key.static_state;
 		if (!journal->HasSource(source)) {
 			if (!code_words.empty()) {
@@ -3835,8 +3838,8 @@ struct PipelineCache::ProgramCache {
 			(void)key;
 			entry.permutations.ForEach([&](const Permutation& permutation) {
 				g_shader_modules.Destroy(device, permutation.handle.module);
-				if (permutation.plain.module != nullptr) {
-					g_shader_modules.Destroy(device, permutation.plain.module);
+				if (permutation.second.module != nullptr) {
+					g_shader_modules.Destroy(device, permutation.second.module);
 				}
 			});
 		}
@@ -5505,7 +5508,7 @@ void PipelineCache::InitializePipelineJournal() {
 			for (const auto& stage: pipeline.stages) {
 				const auto identity = m_list->identities[stage.permutation];
 				if (identity == 0) break;
-				identities.emplace_back(stage.plain ? identity ^ PlainModuleIdentitySalt : identity, stage.bindings);
+				identities.emplace_back(stage.second ? identity ^ SecondModuleIdentitySalt : identity, stage.bindings);
 			}
 			if (identities.size() != pipeline.stages.size()) continue;
 			JournalReplay::Item item;
@@ -6993,8 +6996,8 @@ void PipelineCache::PipelineKeyHash::MixStaticParams(std::size_t& hash,
 	for (std::size_t i = 0; i < sizeof(params); ++i) Mix(hash, bytes[i]);
 }
 
-ShaderProgram PipelineCache::PlainPixelProgram(const StagePrep& prep) {
-	return prep.permutation != nullptr ? prep.permutation->plain : ShaderProgram {};
+ShaderProgram PipelineCache::SecondProgram(const StagePrep& prep) {
+	return prep.permutation != nullptr ? prep.permutation->second : ShaderProgram {};
 }
 
 // Pipeline: temporary acceptance of EXEC_ON_NOOP with the depth test enabled (first 16 draws).
@@ -7397,7 +7400,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
     bool primitive_restart_enable, const GraphicsPrograms& programs) {
 	return *GetGraphicsPipelineImpl(colors, depth, vertex_info, command, ps_input_info, topology,
-	                                primitive_restart_enable, programs, false);
+	                                primitive_restart_enable, programs, Missing::Build);
 }
 
 PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
@@ -7406,7 +7409,18 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
     bool primitive_restart_enable, const GraphicsPrograms& programs, bool skippable) {
 	return GetGraphicsPipelineImpl(colors, depth, vertex_info, command, ps_input_info, topology,
-	                               primitive_restart_enable, programs, skippable && m_skip != nullptr);
+	                               primitive_restart_enable, programs,
+	                               skippable && m_skip != nullptr ? Missing::Skip : Missing::Build);
+}
+
+PipelineCache::Pipeline* PipelineCache::OptionalGraphicsPipeline(
+    std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
+    std::span<const ShaderVertexInputInfo> vertex_info, CommandBuffer& command,
+    const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
+    bool primitive_restart_enable, const GraphicsPrograms& programs) {
+	return GetGraphicsPipelineImpl(colors, depth, vertex_info, command, ps_input_info, topology,
+	                               primitive_restart_enable, programs,
+	                               m_skip != nullptr ? Missing::Request : Missing::Build);
 }
 
 PipelineCache::SkipTotals PipelineCache::GetSkipTotals() const {
@@ -7423,7 +7437,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
     std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
     std::span<const ShaderVertexInputInfo> vertex_info, CommandBuffer& command,
     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
-    bool primitive_restart_enable, const GraphicsPrograms& programs, bool skippable) {
+    bool primitive_restart_enable, const GraphicsPrograms& programs, Missing missing) {
+	const bool  skippable      = missing != Missing::Build;
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;
@@ -7516,7 +7531,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
 			}
 			queued = m_skip->Request(key, vs_input_info, ps_input_info, programs);
 		}
-		const auto poll = m_skip->TryTake(key, queued ? m_skip_wait_ns : 0, ready);
+		const bool optional = missing == Missing::Request;
+		const auto poll = m_skip->TryTake(key, queued && !optional ? m_skip_wait_ns : 0, ready);
+		if (optional && poll != PrefetchState::Poll::Ready) {
+			return nullptr;
+		}
 		// Totals at most every 2 s while skips or skip builds happen (the exit report may not run).
 		const auto report = [this] {
 			static uint64_t last_ns = 0;

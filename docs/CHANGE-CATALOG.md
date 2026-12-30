@@ -6512,7 +6512,7 @@ Keeps feedback/residency aligned with what sampling needs, avoiding unnecessary 
 >
 > Every instrumented pixel permutation is now also emitted without the feedback (same program,
 > bindings and pipeline layout; the mip_stats binding stays declared: Spirv::EmitProgram
-> mip_stats_records=false, CompileOptions::plain_mip_stats_variant, Permutation::plain). A draw
+> mip_stats_records=false, CompileOptions::second_module, Permutation::second). A draw
 > whose pixel-stage fields all have the no-counter bit uses that plain program; the instrumented
 > one would have recorded nothing, so the rendering and the reported statistics are identical. The
 > plain draw also counts as barrier-safe for the mip-statistics binding (DrawIsBarrierSafe).

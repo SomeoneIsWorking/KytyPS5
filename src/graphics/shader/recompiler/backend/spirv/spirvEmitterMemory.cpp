@@ -314,8 +314,10 @@ uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& 
 // is modelled today by that same descriptor-range check, so nothing changes for any mode. LDS,
 // GDS, scratch, formatted (all-or-nothing) accesses, stores and atomics keep their explicit checks.
 // KYTY_ROBUST_BUFFER_LOADS=0 keeps the explicit check everywhere.
-bool DeviceChecksDwordLoad(const MemoryResourceAccess& resource) {
-	return (resource.kind == IR::ResourceKind::Buffer ||
+bool DeviceChecksDwordLoad(const EmitterState& state, const MemoryResourceAccess& resource) {
+	// Joined draws: the descriptor is wider than the draw's range.
+	return !state.joined_draws &&
+	       (resource.kind == IR::ResourceKind::Buffer ||
 	        resource.kind == IR::ResourceKind::ScalarBuffer) &&
 	       GetCodegenOptions().robust_buffer_loads &&
 	       GetHostBufferRobustness().storage_dword_loads_return_zero;
@@ -338,7 +340,7 @@ bool DeviceLoadsAnyIndex(const MemoryResourceAccess& resource) {
 // A raw dword load at a dword index, with the bounds rule of the resource.
 uint32_t LoadWordAtIndex(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
                          uint32_t index) {
-	if (DeviceChecksDwordLoad(resource)) {
+	if (DeviceChecksDwordLoad(ctx.state, resource)) {
 		return LoadWordInBounds(ctx, resource, index);
 	}
 	if (DeviceLoadsAnyIndex(resource)) {
@@ -429,7 +431,7 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 	const auto index = Binary(
 	    ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state), address,
 	    ConstantU32(ctx.state, std::countr_zero(resource.element_bits / 8u)));
-	if (DeviceChecksDwordLoad(resource)) {
+	if (DeviceChecksDwordLoad(ctx.state, resource)) {
 		return LoadSubwordInBounds(ctx, resource, address, index, bits, sign_extend);
 	}
 	if (DeviceLoadsAnyIndex(resource)) {
@@ -1965,6 +1967,10 @@ uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (state.flattened_srt_variable == 0) {
 		ctx.Fail(inst, "requires the flattened SRT descriptor");
 	}
+	if (state.joined_draws) {
+		return EmitJoinedLineDword(state, JoinedLineLayout(state).FlattenedDword() +
+		                                      inst.Arg(1).Resolve().U32());
+	}
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
 	                          state.flattened_srt_variable, ConstantU32(state, 0),
@@ -2051,7 +2057,7 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto element = Binary(
 	    state, spv::OpIAdd, TypeU32(state), index,
 	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset, ConstantU32(state, 2)));
-	if (DeviceChecksDwordLoad(access)) {
+	if (DeviceChecksDwordLoad(state, access)) {
 		ctx.Define(inst, EmitNative<spv::OpLoad, IR::Type::U32>(
 		                     state, EmitMemoryElementPointer(state, access, element)));
 		return;

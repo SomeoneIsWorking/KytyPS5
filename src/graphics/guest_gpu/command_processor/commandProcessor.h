@@ -165,6 +165,8 @@ public:
 	void SetIndexType(uint32_t index_type_and_size);
 	void SetIndexBaseAddress(uint64_t index_base_addr);
 	void SetIndexBufferSize(uint32_t index_buffer_size);
+	// For the next indexed draw: DrawIndexArgs::following.
+	void SetFollowingDraws(uint32_t draws) { m_following_draws = draws; }
 	void SetDrawIndirectArgsBaseAddress(uint64_t draw_indirect_args_base_addr);
 	void SetDispatchIndirectArgsBaseAddress(uint64_t dispatch_indirect_args_base_addr);
 	[[nodiscard]] uint64_t GetDispatchIndirectArgsBaseAddress() const {
@@ -462,6 +464,7 @@ private:
 	HW::UserSgprType m_user_data_marker                 = HW::UserSgprType::Unknown;
 	uint32_t         m_index_type_and_size              = 0;
 	uint32_t         m_index_buffer_size                = 0;
+	uint32_t         m_following_draws                  = 0;
 	uint64_t         m_index_base_addr                  = 0;
 	uint64_t         m_draw_indirect_args_base_addr     = 0;
 	// Draw SET_BASE packets parsed and the stream of the last one, for IndirectDrawOp's fatal.

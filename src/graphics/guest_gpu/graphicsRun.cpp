@@ -2557,6 +2557,7 @@ static DrawIndexArgs DrawArgsOf(const CpSeq::DrawIndexOp& op) {
 	args.first_instance             = op.first_instance;
 	args.offset_source              = static_cast<DrawOffsetSource>(op.offset_source);
 	args.render_target_slice_offset = op.render_target_slice_offset;
+	args.following                  = op.following;
 	return args;
 }
 
@@ -2610,6 +2611,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	op.first_instance             = args.first_instance;
 	op.render_target_slice_offset = args.render_target_slice_offset;
 	op.offset_source              = static_cast<uint32_t>(args.offset_source);
+	op.following                  = std::exchange(m_following_draws, 0u);
 	if (args.instance_count == 0) {
 		if (m_front_mode != FrontMode::Direct && m_front_instances_known) {
 			op.instance_count = m_front_num_instances;

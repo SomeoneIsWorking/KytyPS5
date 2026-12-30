@@ -257,6 +257,30 @@ preparation window, one of indirect draws a fence; one of another version is ski
 - Test: `shader_recompiler_compute_tests --draw-run-vertex-input-only` draws while the guest and the command stream rewrite the
   constants and vertices of draws that keep them, and sends the same draws as register packets and as draw groups.
 
+## Joined draws
+
+`KYTY_JOIN_DRAWS` (live, default 0; set at start-up it also compiles the shader variants, without which nothing joins) records
+direct indexed draws of one packet as one multi-draw (`drawPrep/joinedDraws.h`). The game's own draw in front of a packet counts
+as one of them.
+
+- `DrawIndexArgs::following` says how many draws of the packet come after a draw. The first one that has followers and whose
+  pipeline exists with the joined variant of its vertex shader is recorded as `drawIndexedIndirectCount`. Its records, its count
+  and a table with one line a draw are in the stream ring. Until the variant's pipeline is built the draws go out one by one.
+- A line (`IR::JoinedDrawLine`) holds the first vertex, the user data, the byte range of each storage buffer and the flattened
+  SRT. The variant reads its line by `gl_DrawID` and checks each buffer access against the range in the line, because the
+  descriptors cover the whole host buffers.
+- A later draw is resolved and uploaded like any other. It joins when it continues the run with the same pipeline, the pixel
+  stage reads the same data, its storage, vertex and index buffers are the same host buffers, and its vertices lie the same whole
+  number of vertices away in every per-vertex stream. It then writes its record and line and raises the count; nothing is
+  recorded for it.
+- That is safe because the count is raised in the same command buffer, tick and rendering instance the group was recorded in,
+  and inside one instance only draws are recorded. Any draw that does not join closes the group, so the order stays.
+- Not joined: draws whose arguments are in guest memory, mesh shaders, user clip planes, legacy quad lists, and draws whose pixel
+  shader writes buffers. Vertex attributes past the end of a joined draw's own vertices read what follows them instead of zero.
+- The 10 s `DrawRun` line counts the groups and the draws added to them.
+- Test: `KYTY_JOIN_DRAWS=1 shader_recompiler_compute_tests --draw-run-vertex-input-only` (`draw_run_joined`) compares the picture
+  with the draws' own sums and the number of joined draws with the wanted one.
+
 ## Resolution digest
 
 `KYTY_DRAW_RESOLVE_DIGEST=1` (drawPrep/resolveDigest.h) hashes what the resolver decided for

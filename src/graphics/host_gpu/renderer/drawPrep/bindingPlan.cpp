@@ -339,7 +339,7 @@ void PlanPipeline(const BindingPlanContext& context, const RegisterSnapshot& reg
 	}
 	auto programs = prepared.programs;
 	if (plan.plain_pixel) {
-		programs.pixel = PipelineCache::PlainPixelProgram(prepared.pixel_prep);
+		programs.pixel = PipelineCache::SecondProgram(prepared.pixel_prep);
 	}
 	if (prefetch_only) {
 		context.pipelines->PrefetchGraphicsPipeline(plan.targets, ctx, ucfg, prepared.vertex_info,
@@ -547,7 +547,7 @@ void PrefetchBindingPipeline(const BindingPlanContext& context, const RegisterSn
 	if (BindingPartEnabled(BindingParts(), BindingPart::Pipeline)) return;
 	BindingPlan plan;
 	if (prepared.pixel_active && LodStatsCounter::PlainVariant() == LodStatsCounter::Plain::On &&
-	    PipelineCache::PlainPixelProgram(prepared.pixel_prep)) {
+	    PipelineCache::SecondProgram(prepared.pixel_prep)) {
 		bool active = false;
 		static thread_local std::vector<uint32_t> scratch;
 		if (!PlanShaderData(*prepared.pixel_info.stage.program, prepared.pixel_prep.resources, scratch, active)) return;
@@ -609,7 +609,7 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
 	// KYTY_LOD_STATS_PLAIN_VARIANT=on: ExecutePreparedDraw's choice of the plain pixel program
 	// (none of the stage's images has a mip-statistics counter).
 	if (pixel_program != nullptr && LodStatsCounter::PlainVariant() == LodStatsCounter::Plain::On &&
-	    PipelineCache::PlainPixelProgram(prepared.pixel_prep)) {
+	    PipelineCache::SecondProgram(prepared.pixel_prep)) {
 		bool mip_stats_active = plan.pixel.mip_stats_active;
 		if (!plan.pixel.shader_data_valid) {
 			static thread_local std::vector<uint32_t> scratch;

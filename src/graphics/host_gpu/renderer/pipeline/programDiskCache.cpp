@@ -107,7 +107,7 @@ void ProgramDiskCache::BuildSourceKey(const SourceKeyInputs& inputs, SourceKey& 
 	PutWords(bytes, inputs.static_state);
 	Put<uint32_t>(bytes, inputs.wave_size);
 	Put<uint32_t>(bytes, inputs.user_data_base);
-	Put<uint8_t>(bytes, inputs.plain_mip_stats_variant ? 1u : 0u);
+	Put<uint8_t>(bytes, inputs.second_module ? 1u : 0u);
 	PutWords(bytes, inputs.code);
 	PutWords(bytes, inputs.back_code);
 	const auto digest = XXH3_128bits(bytes.data(), bytes.size());
@@ -177,7 +177,7 @@ bool ProgramDiskCache::ParseRecord(std::span<const uint8_t> bytes, Record& recor
 		record.specialization = c.Sized();
 		record.info           = c.Sized();
 		record.spirv          = c.SizedWords();
-		record.spirv_plain    = c.SizedWords();
+		record.spirv_second    = c.SizedWords();
 		if (record.spirv.empty()) return false;
 	}
 	return c.AtEnd();
@@ -356,7 +356,7 @@ ProgramDiskCache::FindPermutation(const Digest& source, uint32_t push_data_curso
 				    Equal(record.specialization, specialization)) {
 					m_stats.permutation_hits++;
 					return PermutationRecord {.id = id, .info = record.info, .spirv = record.spirv,
-					                          .spirv_plain = record.spirv_plain};
+					                          .spirv_second = record.spirv_second};
 				}
 			}
 		}
@@ -423,17 +423,17 @@ void ProgramDiskCache::AddPermutation(const Digest& source, uint32_t push_data_c
                                       std::span<const uint8_t> specialization,
                                       std::span<const uint8_t> info,
                                       std::span<const uint32_t> spirv,
-                                      std::span<const uint32_t> spirv_plain) {
+                                      std::span<const uint32_t> spirv_second) {
 	WaitLoaded();
 	std::vector<uint8_t> payload;
 	payload.reserve(source.size() + specialization.size() + info.size() + spirv.size_bytes() +
-	                spirv_plain.size_bytes() + 32);
+	                spirv_second.size_bytes() + 32);
 	payload.insert(payload.end(), source.begin(), source.end());
 	Put<uint32_t>(payload, push_data_cursor);
 	PutBytes(payload, specialization);
 	PutBytes(payload, info);
 	PutWords(payload, spirv);
-	PutWords(payload, spirv_plain);
+	PutWords(payload, spirv_second);
 	{
 		std::scoped_lock lock(m_mutex);
 		AppendRecord(RecordPermutation, payload, source);

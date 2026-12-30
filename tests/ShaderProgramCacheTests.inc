@@ -96,7 +96,7 @@ void CheckSourceKeys() {
       .static_state = static_state,
       .wave_size = 64,
       .user_data_base = 0,
-      .plain_mip_stats_variant = false,
+      .second_module = false,
       .code = code,
       .back_code = {},
   };
@@ -136,7 +136,7 @@ void CheckSourceKeys() {
   differs("wave size", [](Inputs &in, Words &, Words &, Words &) { in.wave_size = 32; });
   differs("user-data base", [](Inputs &in, Words &, Words &, Words &) { in.user_data_base = 8; });
   differs("the plain LOD-stats variant", [](Inputs &in, Words &, Words &, Words &) {
-    in.plain_mip_stats_variant = true;
+    in.second_module = true;
   });
   differs("a code word", [](Inputs &, Words &, Words &c, Words &) { c[3] ^= 0x80000000u; });
   differs("the code length", [](Inputs &, Words &, Words &c, Words &) { c.push_back(0); });
@@ -480,11 +480,11 @@ void CheckCacheFile() {
     Require(name, "reload permutation",
             permutation.has_value() && SameBytes(permutation->info, first.info) &&
                 SameBytes(permutation->spirv, WordBytes(first.spirv)) &&
-                permutation->spirv_plain.empty(),
+                permutation->spirv_second.empty(),
             "the stored permutation did not come back");
     const auto plain = cache.FindPermutation(first.key.digest, 4, first.specialization);
     Require(name, "reload plain variant",
-            plain.has_value() && SameBytes(plain->spirv_plain, WordBytes(first.spirv)),
+            plain.has_value() && SameBytes(plain->spirv_second, WordBytes(first.spirv)),
             "the plain variant did not come back");
     Require(name, "exact permutation key",
             !cache.FindPermutation(first.key.digest, 8, first.specialization).has_value() &&
@@ -1033,7 +1033,7 @@ int CorpusProgramCache(const char *path) {
       mode = 4;
     }
     options.input_info.pixel = &pixel;
-    options.plain_mip_stats_variant = true;
+    options.second_module = true;
   } else {
     std::printf("%s,skip,stage\n", path);
     return 0;
@@ -1130,11 +1130,11 @@ int CorpusProgramCache(const char *path) {
           "a second translation gave another plan");
   auto second_result = ShaderRecompiler::CompileProgram(std::move(second), options, specialization);
   Require(path, "determinism",
-          second_result.spirv == result.spirv && second_result.spirv_plain == result.spirv_plain &&
+          second_result.spirv == result.spirv && second_result.spirv_second == result.spirv_second &&
               std::move(second_result.program).TakeCompiledInfo() == info,
           "a second emission gave other SPIR-V or metadata");
   std::printf("%s,ok,%zu,%zu,%zu,%zu,%zu,%lld,%lld,%lld,%lld,%lld\n", path, code.size(),
-              plan_bytes.size(), info_bytes.size(), result.spirv.size(), result.spirv_plain.size(),
+              plan_bytes.size(), info_bytes.size(), result.spirv.size(), result.spirv_second.size(),
               us(t0, t1), us(t5, t6), us(t2, t3), us(t3, t4), us(t7, t8));
   return 0;
 }

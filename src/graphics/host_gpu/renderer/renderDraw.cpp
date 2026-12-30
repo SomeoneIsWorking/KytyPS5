@@ -33,8 +33,10 @@
 #include "graphics/host_gpu/renderer/fsrUpscale.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawGeometry.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+#include "graphics/host_gpu/renderer/drawPrep/joinedDraws.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/indexClamp.h"
 #include "graphics/host_gpu/renderer/sceneDepthCells.h"
@@ -835,30 +837,6 @@ static bool PixelShaderHasDepthOrCoverageSideEffects(const HW::ShaderRegisters& 
 	       db.shader_dual_export_enable || db.shader_execute_on_noop || sh_regs.AlphaToMask();
 }
 
-struct PreparedIndexBuffer {
-	vk::Buffer     buffer = nullptr;
-	vk::DeviceSize offset = 0;
-	vk::IndexType  type   = vk::IndexType::eUint16;
-
-	bool operator==(const PreparedIndexBuffer&) const = default;
-};
-
-struct PreparedVertexBuffers {
-	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
-
-	std::array<vk::Buffer, MaxBuffers>     buffers {};
-	std::array<vk::DeviceSize, MaxBuffers> offsets {};
-	std::array<vk::DeviceSize, MaxBuffers> sizes {};
-	uint32_t                               count = 0;
-
-	bool operator==(const PreparedVertexBuffers& other) const {
-		return count == other.count &&
-		       std::equal(buffers.begin(), buffers.begin() + count, other.buffers.begin()) &&
-		       std::equal(offsets.begin(), offsets.begin() + count, other.offsets.begin()) &&
-		       std::equal(sizes.begin(), sizes.begin() + count, other.sizes.begin());
-	}
-};
-
 // The vertex and index buffers of the last draw: the reads they came from, and what is bound.
 struct DrawGeometry {
 	std::array<BufferCache::KeptRead, PreparedVertexBuffers::MaxBuffers> vertex_reads;
@@ -1297,6 +1275,8 @@ struct DrawEmitInfo {
 	// (meshIndirect.h) with these inputs.
 	bool                 mesh_indirect = false;
 	MeshIndirect::Inputs mesh_inputs;
+	// Draws of the same draw packet after this one.
+	uint32_t             following = 0;
 };
 
 struct DrawIndexBufferSource {
@@ -4327,7 +4307,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (state.ps_active && bindings.pixel.has_value()) {
 		const auto plain_mode = LodStatsCounter::PlainVariant();
 		const auto plain      = plain_mode != LodStatsCounter::Plain::Off
-		                            ? PipelineCache::PlainPixelProgram(state.stage_preps.pixel)
+		                            ? PipelineCache::SecondProgram(state.stage_preps.pixel)
 		                            : ShaderProgram {};
 		if (plain) {
 			if (bindings.pixel->mip_stats_active) {
@@ -4389,7 +4369,54 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			}
 		}
 	}
-	const auto& pipeline = *pipeline_object;
+	// KYTY_JOIN_DRAWS: the draw is added to the group of the draws before it, or recorded so that the
+	// draws that follow it in its packet can be.
+	const auto& graphics = m_context.GetGraphics();
+	const bool  joinable = JoinedDraws::Enabled() && draw.IsIndexed() && indirect == nullptr &&
+	                      !mesh_active && vertex_stages.size() == 1 &&
+	                      state.vertex_info[0].user_clip_planes == 0 &&
+	                      ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy &&
+	                      graphics.draw_indirect_count_enabled && graphics.multi_draw_indirect_enabled &&
+	                      graphics.draw_indirect_first_instance_enabled &&
+	                      !(state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage));
+	const JoinedDraws::Draw joinable_draw {
+	    .vertex         = &bindings.vertex[0],
+	    .pixel          = state.ps_active ? &*bindings.pixel : nullptr,
+	    .vertex_input   = &state.vertex_info[0],
+	    .vertices       = &vertex_bindings,
+	    .indices        = &index_binding,
+	    .pipeline       = pipeline_object->pipeline,
+	    .index_count    = draw.index_count,
+	    .instance_count = draw.instance_count,
+	    .vertex_offset  = emit.vertex_offset,
+	    .first_instance = emit.first_instance};
+	const PipelineCache::Pipeline* lead_pipeline = nullptr;
+	bool                           joins         = false;
+	if (joinable) {
+		if (m_joined == nullptr) {
+			m_joined = std::make_unique<JoinedDraws>();
+		}
+		joins = m_run_active && !m_run_recall && !m_run_pipeswap && m_joined->Fits(joinable_draw);
+		const auto variant = !joins && emit.following != 0 && DrawRun::GetMode() == DrawRun::Mode::On
+		                         ? PipelineCache::SecondProgram(state.stage_preps.vertex[0])
+		                         : ShaderProgram {};
+		if (variant) {
+			auto lead_programs      = *programs;
+			lead_programs.vertex[0] = variant;
+			lead_pipeline           = pipeline_cache.OptionalGraphicsPipeline(
+			    colors_span, state.depth_info, vertex_stages, buffer, ps_input, topology,
+			    primitive_restart_enable, lead_programs);
+			if (lead_pipeline != nullptr &&
+			    !m_joined->Reserve(m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream),
+			                       m_context.GetCommandScheduler().CurrentTick(), joinable_draw,
+			                       emit.following + 1u)) {
+				lead_pipeline = nullptr;
+			}
+		}
+	}
+	if (m_joined != nullptr && !joins) {
+		m_joined->Close();
+	}
 	CommitStats::StepMark(CommitStats::Step::PipelineSel);
 	CommitStats::Mark(CommitStats::Phase::Pipeline);
 	if (mesh_indirect) {
@@ -4526,7 +4553,33 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	const auto vk_buffer = buffer.EmissionSink();
 	SetDrawDebugPhase(buffer, submit_id, draw, emit, draw.IsIndexed() ? 0x100u : 0x200u);
 	CommitStats::StepMark(CommitStats::Step::DrawScope);
-	if (!mesh_active) {
+	const auto join_recording = [&] {
+		return JoinedDraws::Recording {.command   = buffer.Identity(),
+		                               .tick      = m_context.GetCommandScheduler().CurrentTick(),
+		                               .rendering = buffer.ActiveRenderingSerial()};
+	};
+	if (joins) {
+		// Records what waits for the draw's rendering, which ends the group's when it is a barrier.
+		buffer.BeginRendering(rendering);
+		if (m_joined->Add(joinable_draw, join_recording())) {
+			OwnedCounters::Add(DrawRun::GetTotals().joined, 1);
+			DrawRunRecordDraw(buffer, state, m_run_slice_offset, rendering, stages,
+			                  bounded ? &written : nullptr, *pipeline_object);
+			return;
+		}
+		m_joined->Close();
+	}
+	const bool leads = lead_pipeline != nullptr &&
+	                   m_joined->ReservedAt(m_context.GetCommandScheduler().CurrentTick());
+	const auto& pipeline = leads ? *lead_pipeline : *pipeline_object;
+	if (leads) {
+		const auto& whole = m_joined->Vertices();
+		if (whole.count != 0) {
+			vk_buffer.bindVertexBuffers2(0, whole.count, whole.buffers.data(), whole.offsets.data(),
+			                             nullptr, nullptr);
+		}
+		state.geometry.vertex_bound = whole;
+	} else if (!mesh_active) {
 		const CommitStats::SubScope vertex_scope(CommitStats::Sub::VertexCommit);
 		CommitVertexBuffers(vk_buffer, vertex_bindings, m_run_active, state.geometry.vertex_bound);
 	}
@@ -4543,7 +4596,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const CommitStats::SubScope push_scope(CommitStats::Sub::Push);
 		auto* pass = CpGaps::CurrentDrawPassSample();
 		const auto start = pass != nullptr ? CpGaps::Tsc() : 0;
+		if (leads) {
+			m_joined->SwapBindings(bindings.vertex[0]);
+		}
 		CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages, m_run_active);
+		if (leads) {
+			m_joined->SwapBindings(bindings.vertex[0]);
+		}
 		if (pass != nullptr) [[unlikely]] {
 			pass->binding_ticks += CpGaps::Tsc() - start;
 			using PushData = ShaderRecompiler::IR::PushData;
@@ -4575,7 +4634,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	CommitStats::StepMark(CommitStats::Step::CbTail);
 	CommitStats::Mark(CommitStats::Phase::CommitBindings);
-	if (!mesh_active) CommitIndexBuffer(vk_buffer, index_binding, m_run_active, state.geometry.index_bound);
+	if (!mesh_active) {
+		CommitIndexBuffer(vk_buffer, leads ? m_joined->Indices() : index_binding, m_run_active,
+		                  state.geometry.index_bound);
+	}
 	CommitStats::StepMark(CommitStats::Step::IndexCommit);
 
 	// KYTY_DRAW_RUN continuation: the dynamic state is a function of the same registers, targets and
@@ -4753,6 +4815,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				}
 			}
 		}
+	} else if (leads) {
+		OwnedCounters::Add(DrawRun::GetTotals().join_groups, 1);
+		m_joined->Open(joinable_draw, join_recording());
+		vk_buffer.drawIndexedIndirectCount(m_joined->Commands(), m_joined->RecordsOffset(),
+		                                   m_joined->Commands(), m_joined->CountOffset(),
+		                                   m_joined->Capacity(), JoinedDraws::RecordBytes);
 	} else if (index_clamp) {
 		// The clamped copies (stride RecordBytes); a count buffer stays the guest's.
 		auto clamped_source         = *indirect;
@@ -5150,6 +5218,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	DrawEmitInfo emit {};
 	emit.vertex_offset  = vertex_offset + args.base_vertex;
 	emit.first_instance = instance_offset;
+	emit.following      = args.following;
 
 	CommitStats::StepMark(CommitStats::Step::Restart);
 	ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source,

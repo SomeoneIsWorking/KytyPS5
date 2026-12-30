@@ -54,6 +54,8 @@ public:
 		return (m_group.flags & KYTY_GPU_DRAW_GROUP_INDIRECT) != 0;
 	}
 
+	[[nodiscard]] uint32_t Draws() const { return m_group.draws; }
+
 	void Draw(CommandProcessor& cp) const;
 
 private:

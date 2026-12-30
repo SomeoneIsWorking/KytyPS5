@@ -469,7 +469,7 @@ void PrintSummary() {
 		return;
 	}
 	static uint64_t                                          last_ns = 0;
-	static std::array<uint64_t, 27>                          last {};
+	static std::array<uint64_t, 29>                          last {};
 	static std::array<uint64_t, static_cast<size_t>(Miss::Count)> last_misses {};
 	// KYTY_CP_OWNED_COUNTERS (ownedCounters.h): the clock is read every 256th call (the line is
 	// due every 10 s; the commit path calls this once per draw).
@@ -485,7 +485,7 @@ void PrintSummary() {
 	if (now - last_ns < 10'000'000'000ull) {
 		return;
 	}
-	const std::array<uint64_t, 27> values {
+	const std::array<uint64_t, 29> values {
 	    g_totals.draws.load(std::memory_order_relaxed),
 	    g_totals.eligible.load(std::memory_order_relaxed),
 	    g_totals.key_matches.load(std::memory_order_relaxed),
@@ -512,8 +512,10 @@ void PrintSummary() {
 	    g_totals.targets_late.load(std::memory_order_relaxed),
 	    g_totals.swap_matches.load(std::memory_order_relaxed),
 	    g_totals.swapped.load(std::memory_order_relaxed),
-	    g_totals.swap_incompatible.load(std::memory_order_relaxed)};
-	std::array<uint64_t, 27> delta {};
+	    g_totals.swap_incompatible.load(std::memory_order_relaxed),
+	    g_totals.join_groups.load(std::memory_order_relaxed),
+	    g_totals.joined.load(std::memory_order_relaxed)};
+	std::array<uint64_t, 29> delta {};
 	for (size_t i = 0; i < values.size(); i++) {
 		delta[i] = values[i] - last[i];
 	}
@@ -546,7 +548,7 @@ void PrintSummary() {
 	            " matches, %" PRIu64 " recalled, %" PRIu64 " sets missed; image epoch: %" PRIu64
 	            " skips, verify %" PRIu64 " checks, %" PRIu64 " mismatches; targets: %" PRIu64
 	            " kept, %" PRIu64 " late; pipeswap: %" PRIu64 " matches, %" PRIu64 " swapped, %" PRIu64
-	            " incompatible\n",
+	            " incompatible; joined: %" PRIu64 " groups, %" PRIu64 " draws added\n",
 	            static_cast<double>(now - last_ns) * 1e-9,
 	            GetMode() == Mode::Verify ? "verify" : "on", delta[0], delta[1], delta[2], delta[3],
 	            delta[0] != 0 ? 100.0 * static_cast<double>(delta[3]) / static_cast<double>(delta[0])
@@ -554,7 +556,7 @@ void PrintSummary() {
 	            delta[4], misses.empty() ? " none" : misses.c_str(), delta[6], delta[7], delta[8],
 	            delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[16],
 	            delta[17], delta[18], delta[19], delta[20], delta[21], delta[22], delta[23], delta[24],
-	            delta[25], delta[26]);
+	            delta[25], delta[26], delta[27], delta[28]);
 	std::fflush(stdout);
 	if (KeyDiagEnabled()) {
 		PrintKeyDiag(static_cast<double>(now - last_ns) * 1e-9);

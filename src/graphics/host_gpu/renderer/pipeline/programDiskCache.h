@@ -77,7 +77,7 @@ public:
 		std::span<const uint32_t> static_state;
 		uint32_t                  wave_size       = 0;
 		uint32_t                  user_data_base  = 0;
-		bool                      plain_mip_stats_variant = false;
+		bool                      second_module = false;
 		std::span<const uint32_t> code;
 		std::span<const uint32_t> back_code;
 	};
@@ -96,7 +96,7 @@ public:
 		uint32_t                 id = 0;
 		std::span<const uint8_t> info;
 		std::span<const uint8_t> spirv;       // words, little-endian, not necessarily aligned
-		std::span<const uint8_t> spirv_plain; // empty when the program has no plain variant
+		std::span<const uint8_t> spirv_second; // empty when the program has no plain variant
 	};
 
 	struct Stats {
@@ -138,7 +138,7 @@ public:
 	void AddSource(const SourceKey& key, bool skip_dispatch, std::span<const uint8_t> plan);
 	void AddPermutation(const Digest& source, uint32_t push_data_cursor,
 	                    std::span<const uint8_t> specialization, std::span<const uint8_t> info,
-	                    std::span<const uint32_t> spirv, std::span<const uint32_t> spirv_plain);
+	                    std::span<const uint32_t> spirv, std::span<const uint32_t> spirv_second);
 	// A record that verification found different from a fresh translation: never returned again,
 	// and left out of every later save.
 	void Invalidate(uint32_t id);
@@ -176,7 +176,7 @@ private:
 		std::span<const uint8_t> specialization;
 		std::span<const uint8_t> info;
 		std::span<const uint8_t> spirv;
-		std::span<const uint8_t> spirv_plain;
+		std::span<const uint8_t> spirv_second;
 		bool                     invalid = false;
 	};
 

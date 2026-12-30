@@ -2,7 +2,35 @@
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
+IR::JoinedDrawLine JoinedLineLayout(const EmitterState& state) {
+	return IR::JoinedDrawLineOf(state.program.bindings,
+	                            static_cast<uint32_t>(state.program.srt_reads.size()));
+}
+
+void EmitJoinedLine(EmitterState& state) {
+	const auto index = state.builder.AllocateId();
+	const auto draw  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeI32(state), index, state.draw_index_variable);
+	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), draw, index);
+	state.joined_line = EmitBinaryU32(state, spv::OpIMul, draw,
+	                                  ConstantU32(state, JoinedLineLayout(state).Dwords()));
+}
+
+uint32_t EmitJoinedLineDword(EmitterState& state, uint32_t dword) {
+	const auto pointer = state.builder.AllocateId();
+	const auto value   = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+	    state.flattened_srt_variable, ConstantU32(state, 0),
+	    EmitBinaryU32(state, spv::OpIAdd, state.joined_line, ConstantU32(state, dword)));
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+	return value;
+}
+
 uint32_t EmitShaderDataDwordLoad(EmitterState& state, uint32_t dword_index) {
+	if (state.joined_draws) {
+		return EmitJoinedLineDword(state, IR::JoinedDrawLine::UserDataDword + dword_index);
+	}
 	if (state.program.bindings.UsesPushData()) {
 		dword_index += state.program.bindings.push_data_start_dword;
 		const auto pointer = state.builder.AllocateId();
@@ -113,6 +141,14 @@ uint32_t StorageBufferElementBits(const IR::Program& program, const IR::MemoryIn
 
 void EmitMemoryOffsets(EmitterState& state) {
 	const auto count = state.program.bindings.memory_offset_count;
+	if (state.joined_draws) {
+		const auto line = JoinedLineLayout(state);
+		for (uint32_t i = 0; i < count; i++) {
+			state.memory_byte_offsets[i] = EmitJoinedLineDword(state, line.BufferDword(i));
+			state.memory_byte_ends[i]    = EmitJoinedLineDword(state, line.BufferDword(i) + 1u);
+		}
+		return;
+	}
 	// One shader-data load per packed word of four byte offsets.
 	for (uint32_t i = 0; i < count; i += 4u) {
 		const auto word =
@@ -193,7 +229,16 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	state.builder.AddFunction(spv::OpAccessChain, pointer_type, access.object_pointer, variable,
 	                          ConstantU32(state, array_index));
 	access.byte_offset = state.memory_byte_offsets[mem.resource];
-	access.length      = state.builder.AllocateId();
+	if (state.joined_draws) {
+		// The descriptor covers the whole cache buffer: the draw's own range is the bound.
+		const auto shift = variable == state.storage_buffer_u8_variable    ? 0u
+		                   : variable == state.storage_buffer_u16_variable ? 1u
+		                                                                   : 2u;
+		access.length    = EmitBinaryU32(state, spv::OpShiftRightLogical,
+		                                 state.memory_byte_ends[mem.resource], ConstantU32(state, shift));
+		return access;
+	}
+	access.length = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), access.length,
 	                          access.object_pointer, 0);
 	return access;

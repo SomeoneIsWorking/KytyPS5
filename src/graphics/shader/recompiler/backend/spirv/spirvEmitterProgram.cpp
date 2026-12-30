@@ -1660,6 +1660,9 @@ void EmitProgram(EmitterState& state) {
 		state.lds_length = EmitSelectValueU32(state, present, ConstantU32(state, LdsDwordCount(state)),
 		                                      ConstantU32(state, 0));
 	}
+	if (state.joined_draws) {
+		EmitJoinedLine(state);
+	}
 	EmitMemoryOffsets(state);
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);

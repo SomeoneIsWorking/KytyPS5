@@ -1107,8 +1107,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		NoteBvhKernelModule(ir, spirv, options.input_info);
 	}
 	CompileResult result;
-	if (options.plain_mip_stats_variant && IR::UsesMipStats(ir)) {
-		result.spirv_plain = Spirv::EmitProgram(ir, options.input_info, false);
+	if (options.second_module) {
+		if (IR::UsesMipStats(ir)) {
+			result.spirv_second = Spirv::EmitProgram(ir, options.input_info, false);
+		} else if (IR::CanJoinDraws(ir)) {
+			result.spirv_second = Spirv::EmitJoinedProgram(ir, options.input_info);
+		}
 	}
 	result.spirv   = std::move(spirv);
 	result.program = std::move(ir);
