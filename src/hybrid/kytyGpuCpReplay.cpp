@@ -2,40 +2,81 @@
 
 #include "graphics/guest_gpu/capture/cpReplay.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/host_gpu/vramStats.h"
 #include "graphics/presentation/window.h"
 #include "hybrid/kytyGpuOptions.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <sstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
-// KYTY_CP_REPLAY_OPTION=<option>@<frames>: an option of kytyGpuOptions.h goes on and off in turn, each
-// for so many frames, as the player's menu changes it while the game runs. "fsr" for the upscaling.
-std::function<void(uint32_t)> OptionChanges() {
-	unsigned    option = 0;
-	unsigned    every  = 0;
-	const auto* value  = std::getenv("KYTY_CP_REPLAY_OPTION");
-	if (value != nullptr && std::sscanf(value, "fsr@%u", &every) == 1 && every != 0) {
-		return [every](uint32_t frame) {
-			if (frame % every == 0) {
-				const auto on = frame / every % 2;
-				// The recorded frames keep their numbers: from the first on.
-				std::printf("Replay: frame %u, FSR upscaling is %u: %s\n", frame, on,
-				            KytyGpuUpscaleFrom(0, on) != 0 ? "changed" : "refused");
-			}
-		};
+namespace VramStats = Libs::Graphics::VramStats;
+
+// KYTY_CP_REPLAY_OPTION=<option>@<frames>[:<first>],...: options of kytyGpuOptions.h, "fsr" for the upscaling,
+// go on and off in turn, each for so many frames and from <first> (default 0) on, as the player's menu changes
+// them while the game runs. With KYTY_VRAM_STATS=1 each change says how much the renderer's images hold.
+struct OptionChange {
+	bool     fsr    = false;
+	unsigned option = 0;
+	unsigned every  = 0;
+	unsigned first  = 0;
+
+	void operator()(uint32_t frame) const {
+		if (frame % every != 0) {
+			return;
+		}
+		const auto on = (frame / every + first) % 2;
+		// The recorded frames keep their numbers: from the first on.
+		const auto changed = fsr ? KytyGpuUpscaleFrom(0, on) : KytyGpuSetOption(option, on);
+		const auto images  = VramStats::Totals(VramStats::Kind::Image);
+		std::printf("Replay: frame %u, %s is %u: %s, images %.1f MiB (%lld)\n", frame,
+		            fsr ? "option fsr" : ("option " + std::to_string(option)).c_str(), on,
+		            changed != 0 ? "changed" : "refused", VramStats::ToMiB(images.bytes[1]),
+		            static_cast<long long>(images.count[1]));
 	}
-	if (value == nullptr || std::sscanf(value, "%u@%u", &option, &every) != 2 || every == 0) {
+};
+
+std::optional<OptionChange> ParseOptionChange(const std::string& text) {
+	OptionChange change;
+	const auto   at = text.find('@');
+	if (at == std::string::npos) {
+		return std::nullopt;
+	}
+	change.fsr = text.substr(0, at) == "fsr";
+	if (!change.fsr && std::sscanf(text.c_str(), "%u@", &change.option) != 1) {
+		return std::nullopt;
+	}
+	if (std::sscanf(text.c_str() + at, "@%u:%u", &change.every, &change.first) < 1 || change.every == 0) {
+		return std::nullopt;
+	}
+	return change;
+}
+
+std::function<void(uint32_t)> OptionChanges() {
+	const auto* value = std::getenv("KYTY_CP_REPLAY_OPTION");
+	if (value == nullptr) {
 		return {};
 	}
-	return [option, every](uint32_t frame) {
-		if (frame % every == 0) {
-			const auto on = frame / every % 2;
-			std::printf("Replay: frame %u, option %u is %u: %s\n", frame, option, on,
-			            KytyGpuSetOption(option, on) != 0 ? "changed" : "refused");
+	std::vector<OptionChange> changes;
+	std::istringstream        list(value);
+	for (std::string text; std::getline(list, text, ',');) {
+		const auto change = ParseOptionChange(text);
+		if (!change) {
+			std::printf("Replay: KYTY_CP_REPLAY_OPTION: \"%s\" is no <option>@<frames>[:<first>]\n", text.c_str());
+			return {};
+		}
+		changes.push_back(*change);
+	}
+	return [changes = std::move(changes)](uint32_t frame) {
+		for (const auto& change: changes) {
+			change(frame);
 		}
 	};
 }
