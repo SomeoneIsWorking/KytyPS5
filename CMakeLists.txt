@@ -844,6 +844,12 @@ add_executable(spirv_cache_salt_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SpirvC
 target_link_libraries(spirv_cache_salt_tests spirv-tools)
 target_include_directories(spirv_cache_salt_tests PRIVATE ${inc_headers})
 
+add_executable(foliage_motion_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/FoliageMotionTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/FoliageMotion.cpp"
+)
+target_include_directories(foliage_motion_tests PRIVATE ${inc_headers})
+
 add_executable(pipeline_compile_queue_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PipelineCompileQueueTests.cpp")
 target_include_directories(pipeline_compile_queue_tests PRIVATE ${inc_headers})
 

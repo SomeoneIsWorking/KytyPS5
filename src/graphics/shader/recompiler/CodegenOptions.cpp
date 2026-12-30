@@ -141,6 +141,7 @@ CodegenOptions FromEnvironment() {
 	}
 	options.ps_per_vertex = EnvFlag("KYTY_PS_PER_VERTEX", options.ps_per_vertex);
 	options.clip_guard    = EnvFlag("KYTY_CLIP_GUARD", options.clip_guard);
+	options.shared_foliage_bend = EnvFlag("KYTY_SHARED_FOLIAGE_BEND", options.shared_foliage_bend);
 	if (const auto* mode = std::getenv("KYTY_MAD_MODE"); mode != nullptr) {
 		if (std::strcmp(mode, "exact") == 0) {
 			options.mad_mode = MadMode::Exact;

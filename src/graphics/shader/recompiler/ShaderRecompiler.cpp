@@ -7,6 +7,7 @@
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
+#include "graphics/shader/recompiler/frontend/decode/FoliageMotion.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -778,6 +779,14 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	    options.stage != ShaderType::TessellationEvaluation) {
 		EXIT("shader recompiler received unsupported stage %u\n",
 		     static_cast<unsigned>(options.stage));
+	}
+
+	std::vector<uint32_t> cheaper_code;
+	if (options.stage == ShaderType::Vertex && GetCodegenOptions().shared_foliage_bend) {
+		cheaper_code = Decoder::ShareFoliageBend(options.shader_hash, code);
+		if (!cheaper_code.empty()) {
+			code = cheaper_code;
+		}
 	}
 
 	const auto compile_begin = std::chrono::steady_clock::now();

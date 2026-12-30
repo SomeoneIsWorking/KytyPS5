@@ -411,6 +411,9 @@ struct CodegenOptions {
 	// KYTY_CLIP_GUARD=0 (AMD test 3 diagnostic, default on): vertex shaders do not reserve a clip
 	// plane for the zero-position cull (the "emitted zero-position clip guard").
 	bool clip_guard = true;
+	// KYTY_SHARED_FOLIAGE_BEND=0: Astro Bot's plants work out last frame's bend again for their
+	// motion vectors (Decoder::ShareFoliageBend).
+	bool shared_foliage_bend = true;
 };
 
 // How a compute shader's LDS allocation is placed on this host (KYTY_LDS_DEVICE_BUFFER,
