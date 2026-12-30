@@ -24,6 +24,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
@@ -10768,6 +10769,168 @@ public:
                 BufferCacheTestAccess::FalseSharingVerify(context.GetBufferCache()) != 0
                     ? "on"
                     : "off");
+  }
+
+  // Guest threads write their own bytes of pages the GPU writes part of every frame, through the
+  // host fault handler. The command processor must stay free meanwhile, in either order a frame has
+  // them: the pages' writer still queued behind other work, or done long ago with only younger work
+  // queued. Every byte is compared in guest memory and in the buffer the GPU reads.
+  void CheckSharedPageWrite() {
+    constexpr const char *name = "SharedPageWrite";
+    constexpr uintptr_t base = 0x0000000208800000ull;
+    constexpr uint64_t allocation_size = 0x100000, page = 0x1000, span = 3 * page;
+    constexpr uint64_t page_offset = 0x20000, gpu_size = 0x400;
+    // One per thread: two on one page, the rest of the next page, and a page of the guest's alone.
+    struct GuestWrite {
+      uint64_t offset, size;
+    };
+    constexpr std::array<GuestWrite, 4> writes{{{0x800, 4}, {0x900, 4}, {page + gpu_size, page - gpu_size}, {2 * page, page}}};
+    constexpr int rounds = 6;
+    EnsureRuntimeContext();
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    int64_t direct = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+                &direct) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                               direct, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::vector<uint8_t> expected(span);
+    for (uint64_t index = 0; index < span; index++) {
+      expected[index] = static_cast<uint8_t>(index * 23 + index / 256);
+    }
+    std::memcpy(memory + page_offset, expected.data(), span);
+    Libs::LibKernel::Memory::InstallGpuResources(&context);
+    context.MapMemory(base, allocation_size);
+    auto &cache = context.GetBufferCache();
+    const auto address = base + page_offset;
+    auto load = CreateHostBuffer(name, 64 * 1024 * 1024, vk::BufferUsageFlagBits::eTransferDst, {0});
+    auto view = CreateHostBuffer(name, span, vk::BufferUsageFlagBits::eTransferDst, {0});
+    // Some tens of ms of work on the GPU, which nothing here reads.
+    const auto record_load = [&] {
+      for (uint32_t pass = 0; pass < 8; pass++) {
+        scheduler.Current().Sink().fillBuffer(load.buffer, 0, load.size, pass);
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+        scheduler.Current().Sink().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                                   vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0,
+                                                   nullptr, 0, nullptr);
+      }
+    };
+    const auto gpu_write = [&](uint32_t value) {
+      for (const auto at : {address, address + page}) {
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), at, gpu_size, true, false);
+        cache.FillBuffer(at, gpu_size, value, false);
+      }
+    };
+    int held_rounds = 0;
+    int waited[2]{};
+    double waited_ms[2]{};
+    for (int round = 0; round < rounds * 2; round++) {
+      const int done = round % 2; // 1: the writer is done before the load is submitted
+      const uint32_t gpu_value = 0xa5000000u + static_cast<uint32_t>(round);
+      const auto load_tick = OnGpuThread(context, [&] {
+        if (done != 0) {
+          gpu_write(gpu_value);
+          scheduler.Finish();
+        }
+        record_load();
+        if (done == 0) {
+          gpu_write(gpu_value);
+        }
+        const auto tick = scheduler.CurrentTick();
+        scheduler.Flush();
+        return tick;
+      });
+      const auto copies = BufferCache::ReadbackSideWriteCopies();
+      std::atomic<int> landed{0};
+      std::atomic<bool> was_waiting{false};
+      std::vector<std::thread> threads;
+      const auto start = std::chrono::steady_clock::now();
+      for (size_t index = 0; index < writes.size(); index++) {
+        const auto &write = writes[index];
+        for (uint64_t at = 0; at < write.size; at++) {
+          expected[write.offset + at] = static_cast<uint8_t>(round * 31 + index * 7 + at);
+        }
+        threads.emplace_back([&, write] {
+          std::memcpy(memory + page_offset + write.offset, expected.data() + write.offset, write.size);
+          auto &master = scheduler.GetMasterSemaphore();
+          master.Refresh();
+          if (master.IsFree(load_tick)) {
+            was_waiting = true;
+          }
+          landed++;
+        });
+      }
+      while (landed != static_cast<int>(writes.size()) && BufferCache::ReadbackSideWriteCopies() == copies) {
+        std::this_thread::yield();
+      }
+      // The command processor answers while the load still runs.
+      const bool held = OnGpuThread(context, [&] {
+        auto &master = scheduler.GetMasterSemaphore();
+        master.Refresh();
+        return master.IsFree(load_tick);
+      });
+      for (auto &thread : threads) {
+        thread.join();
+      }
+      const auto took = std::chrono::steady_clock::now() - start;
+      held_rounds += held ? 1 : 0;
+      if (was_waiting) {
+        waited[done]++;
+        waited_ms[done] += std::chrono::duration<double, std::milli>(took).count();
+      }
+      for (uint64_t index = 0; index < gpu_size; index += 4) {
+        std::memcpy(expected.data() + index, &gpu_value, 4);
+        std::memcpy(expected.data() + page + index, &gpu_value, 4);
+      }
+      // What a guest read finds, then what a shader reads.
+      Require(name, "guest bytes", std::memcmp(memory + page_offset, expected.data(), span) == 0,
+              "guest memory lost bytes of the shared pages");
+      OnGpuThread(context, [&] {
+        const auto [buffer, offset] =
+            cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), address, span, false, false);
+        scheduler.Current().FlushBarriers();
+        const vk::BufferCopy copy{offset, 0, span};
+        scheduler.Current().Sink().copyBuffer(buffer->Handle(), view.buffer, 1, &copy);
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        scheduler.Current().Sink().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                                   vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0,
+                                                   nullptr, 0, nullptr);
+        scheduler.Finish();
+      });
+      const auto words = ReadBuffer(name, view, span / 4);
+      Require(name, "buffer bytes", std::memcmp(words.data(), expected.data(), span) == 0,
+              "the buffer the GPU reads lost bytes of the shared pages");
+    }
+    OnGpuThread(context, [&] { scheduler.Finish(); });
+    DestroyBuffer(&load);
+    DestroyBuffer(&view);
+    context.UnmapMemory(base, allocation_size);
+    context.ShutdownGpu();
+    Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct, allocation_size) == 0,
+            "release failed");
+    std::printf("[gpu]     %-32s bytes ok; command processor held %d of %d; waited for the GPU: writer queued %d of %d (%.1f ms), writer done %d of %d (%.1f ms)\n",
+                name, held_rounds, rounds * 2, waited[0], rounds, waited_ms[0], waited[1], rounds, waited_ms[1]);
+    std::fflush(stdout);
+    Require(name, "command processor free", held_rounds == 0, "a guest write held the command processor until the GPU was done");
   }
 
   // Tracker-gap detectors (RenderContext::NoteHostBackingWrite, NoteGuestProtection): the page
@@ -60460,6 +60623,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--readback-flush-side-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckReadbackFlushSide();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--shared-page-write-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSharedPageWrite();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--readback-eager-only") == 0) {

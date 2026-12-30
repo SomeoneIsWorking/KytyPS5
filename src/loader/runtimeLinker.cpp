@@ -772,9 +772,6 @@ static bool TryHandleGuestAccessFault(const Common::HostException::ExceptionInfo
 	if (Libs::Graphics::FaultCost::MapEnabled()) {
 		Libs::Graphics::FaultCost::SetFaultInstruction(info->exception_address);
 	}
-	// The faulting instruction runs again when this handler returns (KYTY_READBACK_SIDE_WRITES),
-	// unless the handler completes a load itself (KYTY_READ_FAULT_PUBLISHED, common/guestLoad.h).
-	const Libs::Graphics::FaultCost::RetriedFaultScope retried;
 	static const bool guest_load_registered = [] {
 		GuestLoad::Register(&Loader::X64InstructionEmulator::DecodeGuestLoad,
 		                    &Loader::X64InstructionEmulator::ApplyGuestLoad);

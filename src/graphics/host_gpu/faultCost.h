@@ -142,7 +142,8 @@ int DescribeThread(char* name, uint64_t size) noexcept;
 void SetFaultInstruction(uint64_t rip) noexcept;
 // The calling thread resolves a host exception in the exception handler: the faulting instruction
 // runs again when the handler returns, so a write that leaves its page protected faults once more
-// (KYTY_READBACK_SIDE_WRITES relies on that second fault). Direct HandleFault calls are not.
+// (KYTY_READBACK_SIDE_WRITES relies on that second fault). Opened by LibKernel::Memory::HandleGpuFault,
+// which exception handlers call; direct HandleFault calls are not retried.
 class RetriedFaultScope {
 public:
 	RetriedFaultScope() noexcept;
