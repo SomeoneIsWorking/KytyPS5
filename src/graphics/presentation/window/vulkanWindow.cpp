@@ -1125,6 +1125,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		physical_device.getFeatures2(&derivatives_query);
 		compute_derivatives.computeDerivativeGroupQuads =
 		    supported_derivatives.computeDerivativeGroupQuads;
+		// FSR's mip pyramids: DXC declares the linear group for reads across a quad.
+		compute_derivatives.computeDerivativeGroupLinear =
+		    supported_derivatives.computeDerivativeGroupLinear;
 	}
 	{
 		namespace Spirv = ShaderRecompiler::Spirv;
@@ -1522,7 +1525,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		shader_clock.pNext = const_cast<void*>(create_info.pNext);
 		create_info.pNext  = &shader_clock;
 	}
-	if (compute_derivatives.computeDerivativeGroupQuads == VK_TRUE) {
+	if (compute_derivatives.computeDerivativeGroupQuads == VK_TRUE ||
+	    compute_derivatives.computeDerivativeGroupLinear == VK_TRUE) {
 		compute_derivatives.pNext = const_cast<void*>(create_info.pNext);
 		create_info.pNext         = &compute_derivatives;
 	}
