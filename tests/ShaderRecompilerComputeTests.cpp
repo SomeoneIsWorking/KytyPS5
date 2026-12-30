@@ -3105,6 +3105,34 @@ public:
     EnsureRuntimeContext();
     return std::make_unique<RenderContext>(m_runtime_context);
   }
+  // While it lives, the runtime context reports the native indirect draw features, which the harness
+  // device enables whenever supported. Opened before MakeRenderContext.
+  class IndirectDrawScope {
+   public:
+    explicit IndirectDrawScope(VulkanHarness &harness)
+        : m_context(harness.RuntimeContext()),
+          m_first_instance(m_context.draw_indirect_first_instance_enabled),
+          m_multi_draw(m_context.multi_draw_indirect_enabled),
+          m_draw_count(m_context.draw_indirect_count_enabled) {
+      m_context.draw_indirect_first_instance_enabled = harness.m_draw_indirect_first_instance;
+      m_context.multi_draw_indirect_enabled = harness.m_multi_draw_indirect;
+      m_context.draw_indirect_count_enabled = harness.m_draw_indirect_count;
+    }
+    ~IndirectDrawScope() {
+      m_context.draw_indirect_first_instance_enabled = m_first_instance;
+      m_context.multi_draw_indirect_enabled = m_multi_draw;
+      m_context.draw_indirect_count_enabled = m_draw_count;
+    }
+    IndirectDrawScope(const IndirectDrawScope &) = delete;
+    IndirectDrawScope &operator=(const IndirectDrawScope &) = delete;
+
+   private:
+    GraphicContext &m_context;
+    bool m_first_instance;
+    bool m_multi_draw;
+    bool m_draw_count;
+  };
+
   // While it lives, the runtime context reports what the emulator's device reports: mesh
   // shaders (with their limits and the subgroup size FinishMeshStage reads) and the native
   // indirect draw features, all enabled on the harness device whenever supported. Checks that
@@ -3114,26 +3142,17 @@ public:
   class MeshShaderScope {
    public:
     explicit MeshShaderScope(VulkanHarness &harness)
-        : m_context(harness.RuntimeContext()), m_supported(harness.m_mesh_shader),
+        : m_context(harness.RuntimeContext()), m_indirect(harness), m_supported(harness.m_mesh_shader),
           m_mesh(m_context.mesh_shader_enabled), m_properties(m_context.mesh_shader_properties),
-          m_subgroup_size(m_context.subgroup_size),
-          m_first_instance(m_context.draw_indirect_first_instance_enabled),
-          m_multi_draw(m_context.multi_draw_indirect_enabled),
-          m_draw_count(m_context.draw_indirect_count_enabled) {
+          m_subgroup_size(m_context.subgroup_size) {
       m_context.mesh_shader_enabled = harness.m_mesh_shader;
       m_context.mesh_shader_properties = harness.m_mesh_properties;
       m_context.subgroup_size = harness.SubgroupSize();
-      m_context.draw_indirect_first_instance_enabled = harness.m_draw_indirect_first_instance;
-      m_context.multi_draw_indirect_enabled = harness.m_multi_draw_indirect;
-      m_context.draw_indirect_count_enabled = harness.m_draw_indirect_count;
     }
     ~MeshShaderScope() {
       m_context.mesh_shader_enabled = m_mesh;
       m_context.mesh_shader_properties = m_properties;
       m_context.subgroup_size = m_subgroup_size;
-      m_context.draw_indirect_first_instance_enabled = m_first_instance;
-      m_context.multi_draw_indirect_enabled = m_multi_draw;
-      m_context.draw_indirect_count_enabled = m_draw_count;
     }
     MeshShaderScope(const MeshShaderScope &) = delete;
     MeshShaderScope &operator=(const MeshShaderScope &) = delete;
@@ -3141,13 +3160,11 @@ public:
 
    private:
     GraphicContext &m_context;
+    IndirectDrawScope m_indirect;
     bool m_supported;
     bool m_mesh;
     vk::PhysicalDeviceMeshShaderPropertiesEXT m_properties;
     u32 m_subgroup_size;
-    bool m_first_instance;
-    bool m_multi_draw;
-    bool m_draw_count;
   };
   // Runs `work` on the context's guest GPU thread (RenderContext::InitializeGpu) and returns
   // its result. Garbage collection and image downloads begin backing publications, which the
@@ -7941,7 +7958,8 @@ public:
       // Each case's records at a 4 KiB step plus an odd dword offset, its count dword after them.
       constexpr uint64_t case_step = 8192;
       Libs::Graphics::Buffer args_buffer(graphics, scheduler, MemoryUsage::Upload, 0,
-                                         vk::BufferUsageFlagBits::eStorageBuffer,
+                                         vk::BufferUsageFlagBits::eStorageBuffer |
+                                             vk::BufferUsageFlagBits::eShaderDeviceAddress,
                                          case_step * cases.size());
       Require(name, "argument buffer", !args_buffer.Mapped().empty(),
               "the argument buffer is not host visible");
@@ -7960,8 +7978,11 @@ public:
         std::memcpy(args_buffer.Mapped().data() + count_offset, &c.count, 4u);
         args_buffer.Flush(offset, count_offset + 4u - offset);
         slots.push_back(converter.Reserve(c.max_count));
-        converter.Record(scheduler.Current(), slots.back(), inputs_of(c), args_buffer.Handle(), offset,
-                         args_buffer.Handle(), count_offset, 0x1000u * i);
+        const auto address = args_buffer.BufferDeviceAddress();
+        // Every third case has a dispatch of its own, the two after it join.
+        converter.Record(scheduler.Current(), slots.back(), inputs_of(c),
+                         {address + offset, c.has_count ? address + count_offset : 0}, 0x1000u * i,
+                         i % 3u != 0);
         clamped_expected += IC::Clamp(inputs_of(c), words, c.count).clamped;
       }
       scheduler.Finish();
@@ -19472,6 +19493,174 @@ public:
       Require(name, "transparent draw", transparent == all, "not shaded once per 2x2 pixels");
       Require(name, "draws that write depth", before == all && after == all,
               "not shaded once per pixel");
+      scheduler.Finish();
+      context.UnmapMemory(base, allocation_size);
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+  }
+
+  // Native indirect indexed draws of one rendering instance share one clamp dispatch, a record written
+  // on the GPU in between is seen by the draws after it, and an index count past the bound range
+  // still draws only what is bound.
+  void CheckIndexClampSharedDispatch() {
+    constexpr const char *name = "IndexClampSharedDispatch";
+    constexpr uintptr_t base = 0x0000000209000000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t vertex_offset = 0x1000;
+    constexpr uint64_t pixel_offset = 0x2000;
+    constexpr uint64_t user_data_offset = 0x4000;
+    constexpr uint64_t index_offset = 0x8000;
+    constexpr uint64_t args_offset = 0x10000;
+    constexpr uint64_t target_offset = 0x20000;
+    constexpr uint32_t extent = 32;
+
+    // A fullscreen triangle from the vertex index.
+    std::vector<u32> vertex_code;
+    AppendVMovLiteral(&vertex_code, 1, 0xbf800000u);
+    AppendVMovLiteral(&vertex_code, 2, 0x40400000u);
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    AppendVMovU32(&vertex_code, 0, 0);
+    AppendVMovLiteral(&vertex_code, 6, 0x3f800000u);
+    vertex_code.push_back(EncodeExp0(0x0c, 0xf));
+    vertex_code.push_back(EncodeExp1(3, 4, 0, 6));
+    vertex_code.push_back(EncodeExp0(0x20, 0xf));
+    vertex_code.push_back(EncodeExp1(0, 0, 0, 0));
+    AppendEnd(&vertex_code);
+    std::vector<u32> pixel_code;
+    AppendVMovLiteral(&pixel_code, 0, 0x3f800000u);
+    pixel_code.push_back(EncodeExp0(0x00, 0xf));
+    pixel_code.push_back(EncodeExp1(0, 0, 0, 0));
+    AppendEnd(&pixel_code);
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memset(memory, 0, allocation_size);
+    const std::array<uint16_t, 6> indices{0, 1, 2, 0, 1, 2};
+    std::memcpy(memory + index_offset, indices.data(), sizeof(indices));
+    const auto vertex_address = base + vertex_offset;
+    const auto pixel_address = base + pixel_offset;
+    auto *user_data = reinterpret_cast<ShaderUserData *>(memory + user_data_offset);
+    std::memcpy(memory + vertex_offset, vertex_code.data(), vertex_code.size() * sizeof(u32));
+    std::memcpy(memory + pixel_offset, pixel_code.data(), pixel_code.size() * sizeof(u32));
+    ShaderMapUserData(vertex_address,
+                      {.type = Prospero::ShaderBinaryType::kGs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+    ShaderMapUserData(pixel_address,
+                      {.type = Prospero::ShaderBinaryType::kPs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(pixel_code.size() * sizeof(u32))});
+
+    const IndirectDrawScope indirect_draws(*this);
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
+      GraphicsInitJmpTables();
+      CommandProcessor processor(context, 0);
+      processor.Reset();
+      processor.BufferInit();
+      context.MapMemory(base, allocation_size);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &executor = context.GetRenderExecutor();
+      auto &texture_cache = context.GetTextureCache();
+      auto &cache = context.GetBufferCache();
+      auto &registers = processor.GetCtx();
+      auto &shaders = processor.GetShCtx();
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, extent, extent);
+      registers.SetWindowScissor(0, 0, extent, extent, false);
+      registers.SetGenericScissor(0, 0, extent, extent, false);
+      registers.SetViewportScissor(0, 0, 0, extent, extent, false);
+      registers.SetRenderTargetMask(0xf);
+      registers.SetShaderMask(0xf);
+      registers.SetPsInControl(0x8000);
+      registers.SetColorBase(0, {.addr = base + target_offset});
+      auto target_info = HW::ColorInfo{.format = Prospero::ChannelLayout::k32_32_32_32,
+                                       .channel_type = Prospero::ChannelType::kFloat,
+                                       .channel_order = Prospero::ChannelOrder::kStandard};
+      target_info.blend_bypass = false;
+      registers.SetColorInfo(0, target_info);
+      registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+      registers.SetTargetOutputMode(0, 4);
+      auto blend = registers.GetBlendControl(0);
+      blend.enable = true;
+      blend.color_srcblend = blend.color_destblend = blend.alpha_srcblend =
+          blend.alpha_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+      registers.SetBlendControl(0, blend);
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      shaders.SetEsShaderBase(vertex_address);
+      shaders.SetPsShaderBase(pixel_address);
+
+      RenderColorInfo color{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), color, 0);
+      Require(name, "color target", static_cast<bool>(color.image_id), "no target");
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), color.image_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+      const auto write_record = [&](const std::array<u32, 5> &record) {
+        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + args_offset,
+                                 sizeof(record), true, false);
+        Require(name, "gpu record",
+                cache.TryWriteDataGpu(base + args_offset, record.data(), sizeof(record)),
+                "the record could not be written on the GPU");
+      };
+      const auto draw = [&](u32 times) {
+        std::set<uint64_t> instances;
+        for (u32 i = 0; i < times; i++) {
+          DrawIndirectSource source;
+          source.args_addr = base + args_offset;
+          source.stride = 20;
+          source.indexed = true;
+          source.index_base_addr = base + index_offset;
+          source.index_buffer_size = 3;
+          source.index_type_and_size = static_cast<u32>(Prospero::IndexType::kIndex16);
+          Require(name, "native draw",
+                  RenderExecutorTestAccess::DrawIndirectNative(executor, scheduler.Current(), source),
+                  "the draw did not take the native path");
+          RenderExecutorTestAccess::ResetBindings(executor);
+          instances.insert(scheduler.Current().ActiveRenderingSerial());
+        }
+        return instances.size();
+      };
+      const auto dispatches = NativeIndexClamp::GetTotals().dispatches.load();
+      // Twice the bound indices: without the clamp each draw would cover the target twice.
+      write_record({6, 1, 0, 0, 0});
+      const auto first_instances = draw(20);
+      write_record({6, 2, 0, 0, 0});
+      const auto second_instances = draw(5);
+      const auto used = NativeIndexClamp::GetTotals().dispatches.load() - dispatches;
+      const auto pixels = ReadCachedTexel(name, context, color.image_id, {}, {extent, extent, 1});
+      const auto first = std::bit_cast<float>(pixels.at(0));
+      const bool uniform = std::ranges::all_of(
+          pixels, [&](u32 value) { return std::bit_cast<float>(value) == 30.0f; });
+      std::printf("[gpu]     %-32s 25 draws: %llu dispatches, %zu and %zu rendering instances, "
+                  "each pixel drawn %.0f times\n",
+                  name, static_cast<unsigned long long>(used), first_instances, second_instances,
+                  first);
+      Require(name, "pixels", uniform, "each pixel must be drawn 20 times and then 5 times 2");
+      Require(name, "shared dispatch", used == 2 && first_instances == 1 && second_instances == 1,
+              "draws of one instance did not share their clamp dispatch");
       scheduler.Finish();
       context.UnmapMemory(base, allocation_size);
     });
@@ -60934,6 +61123,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--index-clamp-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckIndexClampConversion();
+    vulkan.CheckIndexClampSharedDispatch();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-memo-only") == 0) {

@@ -1528,7 +1528,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, UploadRingSize(),
                        graphics.transfer_queue != nullptr),
       m_upload_dma(UploadDma::Create(graphics, scheduler)),
-      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB, false, {},
+      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB, false,
+                      vk::BufferUsageFlagBits::eShaderDeviceAddress, // indexClamp.h reads records in it
+                     
                       StreamRingHostEnabled()),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),

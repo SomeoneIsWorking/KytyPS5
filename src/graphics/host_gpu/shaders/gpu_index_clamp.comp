@@ -1,4 +1,6 @@
 #version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 // Native indirect indexed draws (KYTY_NATIVE_INDEX_CLAMP, renderer/indexClamp.h). Copies the
 // guest DrawIndexedIndirect records a draw reads into the host slot with the index count clamped
 // to INDEX_BUFFER_SIZE, as the CPU path (CommandProcessor::DrawIndirect) and the PS5 hardware
@@ -9,21 +11,22 @@
 // first clamped record, its count before the clamp, 0, 0}, then the records (5 dwords each). A
 // record "draws" when its count and instance count are nonzero; only those are counted.
 //
-// One workgroup: the records of one draw (at most NativeIndexClamp::MaxRecords) are few, and the
-// counts are reduced in shared memory, so the slot (host memory) needs no atomics.
+// One workgroup per draw: its records (at most NativeIndexClamp::MaxRecords) are few, and the counts
+// are reduced in shared memory, so the slot (host memory) needs no atomics. The draws of a dispatch
+// are the table's jobs (NativeIndexClamp::Job), which the host may still add to until it submits.
 layout(local_size_x = 64) in;
-layout(set = 0, binding = 0, std430) readonly buffer Args { uint words[]; } args;
-layout(set = 0, binding = 1, std430) readonly buffer Count { uint words[]; } count_buffer;
-layout(set = 0, binding = 2, std430) writeonly buffer Out { uint words[]; } slot;
-layout(push_constant) uniform Push {
-	uint args_word;
-	uint stride_dwords;
-	uint max_count;
-	uint has_count;
-	uint count_word;
-	uint index_buffer_size;
-	uint generation;
-} push_data;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
+struct Job {
+	uvec2 args;
+	uvec2 count; // zero: no count buffer
+	uvec2 slot;
+	uint  stride_dwords;
+	uint  max_count;
+	uint  index_buffer_size;
+	uint  generation;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs { Job jobs[]; };
+layout(push_constant) uniform Push { uvec2 jobs; } push_data;
 
 const uint HEADER_DWORDS = 8u;
 const uint RECORD_DWORDS = 5u;
@@ -34,6 +37,9 @@ shared uint s_largest;
 shared uint s_first_clamped;
 
 void main() {
+	const Job job = Jobs(push_data.jobs).jobs[gl_WorkGroupID.x];
+	Words args = Words(job.args);
+	Words slot = Words(job.slot);
 	const uint lane = gl_LocalInvocationIndex;
 	if (lane == 0u) {
 		s_drawn = 0u;
@@ -44,19 +50,19 @@ void main() {
 	barrier();
 
 	// drawIndexedIndirectCount draws min(*count, maxDrawCount) records.
-	const uint records = push_data.has_count != 0u
-	                         ? min(count_buffer.words[push_data.count_word], push_data.max_count)
-	                         : push_data.max_count;
+	const uint records = any(notEqual(job.count, uvec2(0u)))
+	                         ? min(Words(job.count).words[0], job.max_count)
+	                         : job.max_count;
 	uint drawn = 0u;
 	uint clamped = 0u;
 	uint largest = 0u;
 	uint first_clamped = 0xffffffffu;
 	for (uint i = lane; i < records; i += gl_WorkGroupSize.x) {
-		const uint a = push_data.args_word + i * push_data.stride_dwords;
+		const uint a = i * job.stride_dwords;
 		const uint count = args.words[a];
 		const uint instances = args.words[a + 1u];
 		const uint o = HEADER_DWORDS + i * RECORD_DWORDS;
-		slot.words[o] = min(count, push_data.index_buffer_size);
+		slot.words[o] = min(count, job.index_buffer_size);
 		slot.words[o + 1u] = instances;
 		slot.words[o + 2u] = args.words[a + 2u];
 		slot.words[o + 3u] = args.words[a + 3u];
@@ -64,7 +70,7 @@ void main() {
 		if (count != 0u && instances != 0u) {
 			drawn++;
 			largest = max(largest, count);
-			if (count > push_data.index_buffer_size) {
+			if (count > job.index_buffer_size) {
 				clamped++;
 				first_clamped = min(first_clamped, i);
 			}
@@ -81,10 +87,10 @@ void main() {
 		slot.words[0] = s_drawn;
 		slot.words[1] = s_clamped;
 		slot.words[2] = s_largest;
-		slot.words[3] = push_data.generation;
+		slot.words[3] = job.generation;
 		slot.words[4] = first;
 		slot.words[5] = first != 0xffffffffu
-		                    ? args.words[push_data.args_word + first * push_data.stride_dwords]
+		                    ? args.words[first * job.stride_dwords]
 		                    : 0u;
 		slot.words[6] = 0u;
 		slot.words[7] = 0u;

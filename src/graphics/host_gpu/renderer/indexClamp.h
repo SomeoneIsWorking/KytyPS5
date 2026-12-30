@@ -6,11 +6,13 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
 namespace Libs::Graphics {
 
+class Buffer;
 class CommandBuffer;
 class RenderContext;
 class StreamBuffer;
@@ -28,15 +30,20 @@ class StreamBuffer;
 //
 // Here a helper compute dispatch copies the draw's records (those the draw reads: max_count, or
 // min(*count, max_count) for a count buffer) into a host slot with count = min(count,
-// INDEX_BUFFER_SIZE), right before the draw, and the draw reads the slot (stride RecordBytes)
+// INDEX_BUFFER_SIZE), before the draw, and the draw reads the slot (stride RecordBytes)
 // instead; a count buffer stays the guest's. Clamp() is the C++ twin of the shader
 // (gpu_index_clamp.comp).
+//
+// A dispatch ends the rendering instance, so one serves many draws: it is indirect, one workgroup
+// per draw, and its table of jobs is host memory. A later draw adds a job to the table instead of
+// recording a dispatch while nothing has written buffers since the dispatch (Joins), as its records
+// are then what the dispatch reads. The table is complete when the recording is submitted.
 //
 // The slot also counts the records that drew (instances and indices nonzero), how many of those
 // were clamped and the largest count among them. A completion check adds them to GetTotals(), and
 // MaybeLog() prints one line every 10 s while native indexed draws happen:
 //   NativeIndexClamp 10s: N native indexed draws, R records drawn, M records clamped (largest
-//   count C, INDEX_BUFFER_SIZE S)
+//   count C, INDEX_BUFFER_SIZE S), D dispatches
 // N: native indexed draws recorded in the window (KYTY_NATIVE_INDEX_CLAMP on); R: records that
 // drew; M: records whose count exceeded their draw's INDEX_BUFFER_SIZE (the old native path drew
 // those past the bound range); C/S: the largest count of the window's records and its draw's
@@ -66,6 +73,8 @@ inline constexpr uint32_t RecordDwords          = 5;
 inline constexpr uint32_t RecordBytes           = RecordDwords * 4;
 inline constexpr uint32_t HeaderBytes           = HeaderDwords * 4;
 inline constexpr uint32_t MaxRecords            = 4096;
+// Draws one dispatch can serve.
+inline constexpr uint32_t JobsPerTable          = 256;
 
 [[nodiscard]] constexpr uint64_t SlotBytes(uint32_t max_count) {
 	return HeaderBytes + uint64_t {max_count} * RecordBytes;
@@ -96,6 +105,7 @@ struct Result {
 // Process-wide outcomes since start (tests and the 10 s line read them).
 struct Totals {
 	std::atomic<uint64_t> draws {0};    // native indexed draws recorded through the clamp
+	std::atomic<uint64_t> dispatches {0};
 	std::atomic<uint64_t> declined {0}; // more than MaxRecords records: the CPU path drew them
 	std::atomic<uint64_t> checks {0};   // completion checks run
 	std::atomic<uint64_t> drawn {0};
@@ -119,6 +129,7 @@ public:
 	struct Slot {
 		vk::Buffer buffer     = nullptr;
 		uint64_t   offset     = 0; // bytes, in `buffer`
+		vk::DeviceAddress address = 0;
 		uint32_t   max_count  = 0;
 		uint32_t   generation = 0;
 
@@ -127,27 +138,53 @@ public:
 
 	// Preparation phase: may submit the recording (ring wrap), like any stream allocation.
 	[[nodiscard]] Slot Reserve(uint32_t max_count);
-	// Ends the active rendering instance and records the clamp of the records at
-	// (args, args_offset) (count at (count, count_offset) when inputs.has_count) into `slot`,
-	// ordered after every earlier write (the batched barrier the dispatch flushes) and before the
-	// draw's indirect reads and a host read (requested, recorded at the draw's BeginRendering).
-	// Queues the completion check; args_addr only names the draw in the log.
-	void Record(CommandBuffer& buffer, const Slot& slot, const Inputs& inputs, vk::Buffer args,
-	            uint64_t args_offset, vk::Buffer count, uint64_t count_offset, uint64_t args_addr);
+	// The records a draw reads and its count (0: none), as device addresses.
+	struct Source {
+		vk::DeviceAddress args  = 0;
+		vk::DeviceAddress count = 0;
+	};
+	// Whether the clamp of a draw recorded now can still join the last dispatch. `instance`: the
+	// active rendering instance, if no buffer was written since it began; 0 otherwise.
+	[[nodiscard]] bool Joins(uint64_t instance) const;
+	// Clamps the records at `source` into `slot`. Joining, it only adds a job. Otherwise it ends the
+	// active rendering instance and records a dispatch, ordered after every earlier write (the
+	// batched barrier the dispatch flushes) and before the draws' indirect reads and a host read
+	// (requested, recorded at the draw's BeginRendering). Queues the completion check; args_addr
+	// only names the draw in the log.
+	void Record(CommandBuffer& buffer, const Slot& slot, const Inputs& inputs, const Source& source,
+	            uint64_t args_addr, bool join);
+	// The rendering instance the draw of the last Record() was recorded in.
+	void DrawnIn(uint64_t instance) { m_instance = instance; }
 
 	// Tests: the slot's words once its recording has completed.
 	[[nodiscard]] std::vector<uint32_t> ReadSlot(const Slot& slot) const;
 
 private:
-	void Initialize();
+	// The jobs of one dispatch: its group counts, then JobsPerTable jobs.
+	struct Table {
+		Buffer*  buffer = nullptr;
+		uint64_t offset = 0;
+	};
+
+	void                Initialize();
+	[[nodiscard]] Table TakeTable();
 	void Check(const Slot& slot, const Inputs& inputs, uint64_t args_addr);
 
 	RenderContext&                m_context;
-	vk::DescriptorSetLayout       m_descriptors = nullptr;
-	vk::PipelineLayout            m_layout      = nullptr;
-	vk::Pipeline                  m_pipeline    = nullptr;
+	vk::PipelineLayout            m_layout   = nullptr;
+	vk::Pipeline                  m_pipeline = nullptr;
 	std::unique_ptr<StreamBuffer> m_ring;
 	uint32_t                      m_generation = 0;
+
+	// The last dispatch: its table, the jobs in it, and where the draws that use it are recorded.
+	Table    m_table;
+	uint32_t m_jobs     = 0;
+	uint64_t m_tick     = 0;
+	uint64_t m_instance = 0;
+
+	std::vector<std::unique_ptr<Buffer>> m_table_buffers;
+	std::mutex                           m_free_mutex; // completion checks give tables back
+	std::vector<Table>                   m_free_tables;
 };
 
 } // namespace NativeIndexClamp

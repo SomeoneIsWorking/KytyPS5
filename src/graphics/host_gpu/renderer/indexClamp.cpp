@@ -65,6 +65,7 @@ namespace {
 struct Window {
 	std::atomic<uint64_t> start_ns {0};
 	std::atomic<uint64_t> draws {0};
+	std::atomic<uint64_t> dispatches {0};
 	std::atomic<uint64_t> drawn {0};
 	std::atomic<uint64_t> clamped {0};
 	std::atomic<uint64_t> largest {0};
@@ -86,17 +87,24 @@ void AtomicMax(std::atomic<uint64_t>& target, uint64_t value) {
 	}
 }
 
-// Push constants of gpu_index_clamp.comp, in declaration order.
-struct PushData {
-	uint32_t args_word         = 0;
-	uint32_t stride_dwords     = 0;
-	uint32_t max_count         = 0;
-	uint32_t has_count         = 0;
-	uint32_t count_word        = 0;
-	uint32_t index_buffer_size = 0;
-	uint32_t generation        = 0;
+// gpu_index_clamp.comp's Job.
+struct Job {
+	vk::DeviceAddress args              = 0;
+	vk::DeviceAddress count             = 0;
+	vk::DeviceAddress slot              = 0;
+	uint32_t          stride_dwords     = 0;
+	uint32_t          max_count         = 0;
+	uint32_t          index_buffer_size = 0;
+	uint32_t          generation        = 0;
 };
-static_assert(sizeof(PushData) == 28);
+static_assert(sizeof(Job) == 40);
+
+// The dispatch's group counts, one group per job, padded to the jobs' alignment.
+constexpr uint64_t TableHeaderBytes = 16;
+static_assert(sizeof(vk::DispatchIndirectCommand) <= TableHeaderBytes);
+constexpr uint64_t TableBytes = TableHeaderBytes + JobsPerTable * sizeof(Job);
+// Tables made at a time; a frame of Astro Bot uses at most a few dozen.
+constexpr uint32_t TablesPerBuffer = 64;
 
 // 4 MiB: about 50 full slots of MaxRecords, thousands of the usual one-record slots. A slot is
 // reused only after the recording that wrote it and its completion check finished (a Download ring
@@ -120,6 +128,7 @@ void MaybeLog() {
 		return;
 	}
 	const auto draws    = g_window.draws.exchange(0, std::memory_order_relaxed);
+	const auto dispatches = g_window.dispatches.exchange(0, std::memory_order_relaxed);
 	const auto drawn    = g_window.drawn.exchange(0, std::memory_order_relaxed);
 	const auto clamped  = g_window.clamped.exchange(0, std::memory_order_relaxed);
 	const auto largest  = g_window.largest.exchange(0, std::memory_order_relaxed);
@@ -131,8 +140,8 @@ void MaybeLog() {
 	}
 	std::printf("NativeIndexClamp 10s: %" PRIu64 " native indexed draws, %" PRIu64
 	            " records drawn, %" PRIu64 " records clamped (largest count %" PRIu64
-	            ", INDEX_BUFFER_SIZE %" PRIu64 ")%s\n",
-	            draws, drawn, clamped, largest >> 32u, largest & 0xffffffffu, span);
+	            ", INDEX_BUFFER_SIZE %" PRIu64 "), %" PRIu64 " dispatches%s\n",
+	            draws, drawn, clamped, largest >> 32u, largest & 0xffffffffu, dispatches, span);
 	std::fflush(stdout);
 }
 
@@ -143,31 +152,16 @@ Converter::~Converter() {
 	auto device = m_context.GetGraphics().device;
 	if (m_pipeline) device.destroyPipeline(m_pipeline);
 	if (m_layout) device.destroyPipelineLayout(m_layout);
-	if (m_descriptors) device.destroyDescriptorSetLayout(m_descriptors);
 }
 
 void Converter::Initialize() {
 	if (m_pipeline) {
 		return;
 	}
-	// Push descriptors (VK_KHR_push_descriptor) are required by the renderer itself.
-	auto&                                               graphics = m_context.GetGraphics();
-	const std::array<vk::DescriptorSetLayoutBinding, 3> bindings {{
-	    {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
-	    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
-	    {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
-	}};
-	vk::DescriptorSetLayoutCreateInfo                   descriptor {};
-	descriptor.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-	descriptor.bindingCount = static_cast<uint32_t>(bindings.size());
-	descriptor.pBindings    = bindings.data();
-	RequireVulkanSuccess(
-	    graphics.device.createDescriptorSetLayout(&descriptor, nullptr, &m_descriptors),
-	    "create index-clamp descriptors");
-	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(PushData)};
+	auto&                        graphics = m_context.GetGraphics();
+	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0,
+	                                   sizeof(vk::DeviceAddress)};
 	vk::PipelineLayoutCreateInfo layout {};
-	layout.setLayoutCount         = 1;
-	layout.pSetLayouts            = &m_descriptors;
 	layout.pushConstantRangeCount = 1;
 	layout.pPushConstantRanges    = &push;
 	RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout, nullptr, &m_layout),
@@ -183,7 +177,8 @@ void Converter::Initialize() {
 	graphics.device.destroyShaderModule(module);
 	RequireVulkanSuccess(result, "create index-clamp pipeline");
 	m_ring = std::make_unique<StreamBuffer>(graphics, m_context.GetCommandScheduler(),
-	                                        MemoryUsage::Download, RingSize, false);
+	                                        MemoryUsage::Download, RingSize, false,
+	                                        vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	SetVulkanObjectNameF(graphics.device, m_ring->Handle(), "Kyty.IndexClampRing");
 }
 
@@ -198,74 +193,93 @@ Converter::Slot Converter::Reserve(uint32_t max_count) {
 	Slot slot;
 	slot.buffer     = m_ring->Handle();
 	slot.offset     = offset;
+	slot.address    = m_ring->BufferDeviceAddress() + offset;
 	slot.max_count  = max_count;
 	slot.generation = ++m_generation;
 	return slot;
 }
 
-void Converter::Record(CommandBuffer& buffer, const Slot& slot, const Inputs& inputs,
-                       vk::Buffer args, uint64_t args_offset, vk::Buffer count,
-                       uint64_t count_offset, uint64_t args_addr) {
-	KYTY_GPU_OP_SITE("draw.index_clamp");
-	EXIT_IF(inputs.max_count != slot.max_count || inputs.index_buffer_size == 0 ||
-	        inputs.stride_dwords < RecordDwords);
-	Initialize();
-	auto& graphics  = m_context.GetGraphics();
-	auto& scheduler = m_context.GetCommandScheduler();
-	// A dispatch cannot be recorded inside dynamic rendering.
-	scheduler.EndRendering();
-	// Every earlier write (the records' and the count's producer: a shader, a transfer, an
-	// upload) before the clamp reads them. Recorded by Sink() below.
-	buffer.RequestMemoryBarrier(
-	    vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite,
-	    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderStorageRead,
-	    BarrierOrigin::IndirectArgs);
-	const auto storage_alignment = graphics.StorageMinAlignment();
-	const auto args_size =
-	    uint64_t {inputs.max_count - 1u} * inputs.stride_dwords * 4u + RecordBytes;
-	const auto args_aligned = Common::AlignDown(args_offset, storage_alignment);
-	EXIT_IF(((args_offset - args_aligned) & 3u) != 0);
-	// Without a count buffer binding 1 repeats the records (the shader does not read it).
-	const auto count_buffer  = inputs.has_count ? count : args;
-	const auto count_at      = inputs.has_count ? count_offset : args_offset;
-	const auto count_aligned = Common::AlignDown(count_at, storage_alignment);
-	EXIT_IF(((count_at - count_aligned) & 3u) != 0);
-	const std::array<vk::DescriptorBufferInfo, 3> infos {{
-	    {args, args_aligned, args_offset - args_aligned + args_size},
-	    {count_buffer, count_aligned, count_at - count_aligned + 4u},
-	    {slot.buffer, slot.offset, SlotBytes(slot.max_count)},
-	}};
-	std::array<vk::WriteDescriptorSet, 3>         writes {};
-	for (uint32_t i = 0; i < writes.size(); i++) {
-		writes[i].dstBinding      = i;
-		writes[i].descriptorCount = 1;
-		writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
-		writes[i].pBufferInfo     = &infos[i];
+Converter::Table Converter::TakeTable() {
+	{
+		const std::scoped_lock lock(m_free_mutex);
+		if (!m_free_tables.empty()) {
+			const auto table = m_free_tables.back();
+			m_free_tables.pop_back();
+			return table;
+		}
 	}
-	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
-	(void)buffer.PushDescriptors(vk::PipelineBindPoint::eCompute, m_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
-	PushData push;
-	push.args_word         = static_cast<uint32_t>((args_offset - args_aligned) / 4u);
-	push.stride_dwords     = inputs.stride_dwords;
-	push.max_count         = inputs.max_count;
-	push.has_count         = inputs.has_count ? 1u : 0u;
-	push.count_word        = static_cast<uint32_t>((count_at - count_aligned) / 4u);
-	push.index_buffer_size = inputs.index_buffer_size;
-	push.generation        = slot.generation;
-	// Sink() records the pending batch (the barrier above) first and resets the push-constant
-	// shadow, without draining the CP recorder (as MeshIndirect::Converter::Record).
-	auto sink = buffer.Sink();
-	sink.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-	sink.dispatch(1, 1, 1);
-	// The clamp's writes before the draw's indirect command reads and the completion check's host
-	// read. Recorded by the draw's BeginRendering (the instance was ended above, so the barrier
-	// cannot be sunk past it).
-	buffer.RequestMemoryBarrier(
-	    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderStorageWrite,
-	    vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eHost,
-	    vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eHostRead,
-	    BarrierOrigin::IndirectArgs);
+	m_table_buffers.push_back(std::make_unique<Buffer>(
+	    m_context.GetGraphics(), m_context.GetCommandScheduler(), MemoryUsage::Upload, 0,
+	    vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+	        vk::BufferUsageFlagBits::eShaderDeviceAddress,
+	    TablesPerBuffer * TableBytes));
+	auto* const buffer = m_table_buffers.back().get();
+	EXIT_IF(buffer->Mapped().empty());
+	const std::scoped_lock lock(m_free_mutex);
+	for (uint32_t i = 1; i < TablesPerBuffer; i++) {
+		m_free_tables.push_back({buffer, i * TableBytes});
+	}
+	return {buffer, 0};
+}
+
+bool Converter::Joins(uint64_t instance) const {
+	return instance != 0 && instance == m_instance && m_jobs < JobsPerTable &&
+	       m_tick == m_context.GetCommandScheduler().CurrentTick();
+}
+
+void Converter::Record(CommandBuffer& buffer, const Slot& slot, const Inputs& inputs,
+                       const Source& source, uint64_t args_addr, bool join) {
+	EXIT_IF(inputs.max_count != slot.max_count || inputs.index_buffer_size == 0 ||
+	        inputs.stride_dwords < RecordDwords || inputs.has_count != (source.count != 0) ||
+	        ((source.args | source.count) & 3u) != 0);
+	auto& scheduler = m_context.GetCommandScheduler();
+	if (!join) {
+		KYTY_GPU_OP_SITE("draw.index_clamp");
+		m_table = TakeTable();
+		m_jobs  = 0;
+		m_tick  = scheduler.CurrentTick();
+		// A dispatch cannot be recorded inside dynamic rendering.
+		scheduler.EndRendering();
+		// Every earlier write (the records' and the count's producer: a shader, a transfer, an
+		// upload) before the clamp reads them. Recorded by Sink() below.
+		buffer.RequestMemoryBarrier(
+		    vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite,
+		    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderStorageRead,
+		    BarrierOrigin::IndirectArgs);
+		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+		const vk::DeviceAddress jobs =
+		    m_table.buffer->BufferDeviceAddress() + m_table.offset + TableHeaderBytes;
+		// Sink() records the pending batch (the barrier above) first and resets the push-constant
+		// shadow, without draining the CP recorder (as MeshIndirect::Converter::Record).
+		auto sink = buffer.Sink();
+		sink.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(jobs), &jobs);
+		sink.dispatchIndirect(m_table.buffer->Handle(), m_table.offset);
+		// The clamp's writes before the draws' indirect command reads and the completion checks' host
+		// reads. Recorded by the draw's BeginRendering (the instance was ended above, so the barrier
+		// cannot be sunk past it).
+		buffer.RequestMemoryBarrier(
+		    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderStorageWrite,
+		    vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eHost,
+		    vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eHostRead,
+		    BarrierOrigin::IndirectArgs);
+		scheduler.DeferPriorityOperation([this, table = m_table] {
+			const std::scoped_lock lock(m_free_mutex);
+			m_free_tables.push_back(table);
+		});
+		GetTotals().dispatches.fetch_add(1, std::memory_order_relaxed);
+		g_window.dispatches.fetch_add(1, std::memory_order_relaxed);
+	}
+	// The recording is not submitted yet, so the dispatch finds the job and the new group count.
+	const Job  job {source.args,          source.count,     slot.address,
+	                inputs.stride_dwords, inputs.max_count, inputs.index_buffer_size,
+	                slot.generation};
+	const auto job_offset = m_table.offset + TableHeaderBytes + uint64_t {m_jobs} * sizeof(Job);
+	m_jobs++;
+	const vk::DispatchIndirectCommand groups {m_jobs, 1, 1};
+	std::memcpy(m_table.buffer->Mapped().data() + job_offset, &job, sizeof(job));
+	std::memcpy(m_table.buffer->Mapped().data() + m_table.offset, &groups, sizeof(groups));
+	m_table.buffer->Flush(job_offset, sizeof(job));
+	m_table.buffer->Flush(m_table.offset, sizeof(groups));
 	scheduler.DeferPriorityOperation(
 	    [this, slot, inputs, args_addr] { Check(slot, inputs, args_addr); });
 	GetTotals().draws.fetch_add(1, std::memory_order_relaxed);

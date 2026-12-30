@@ -1312,6 +1312,7 @@ struct PreparedIndirectBuffers {
 	vk::DeviceSize args_offset  = 0;
 	vk::Buffer     count        = nullptr;
 	vk::DeviceSize count_offset = 0;
+	NativeIndexClamp::Converter::Source addresses; // for the index clamp
 };
 
 // Pure superset of the ConsumeMetadataColorOperation, DepthStencilCopy and ResolveColorTargets
@@ -1372,12 +1373,14 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
 	EXIT_IF(args == nullptr || (args_offset & 3u) != 0);
 	prepared.args        = args->Handle();
 	prepared.args_offset = args_offset;
+	prepared.addresses.args = args->BufferDeviceAddress() + args_offset;
 	if (source.count_addr != 0) {
 		const auto [count, count_offset] =
 		    cache.ObtainBuffer(RecordTarget {buffer}, source.count_addr, sizeof(uint32_t), false);
 		EXIT_IF(count == nullptr || (count_offset & 3u) != 0);
 		prepared.count        = count->Handle();
 		prepared.count_offset = count_offset;
+		prepared.addresses.count = count->BufferDeviceAddress() + count_offset;
 	}
 	return prepared;
 }
@@ -4395,17 +4398,20 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                        indirect_buffers.args_offset);
 	}
 	if (index_clamp) {
-		// The clamp of the records into the slot the draw reads: outside rendering (it ends the
-		// active instance, before the targets are acquired for the new one), after every earlier
-		// write, before the draw (NativeIndexClamp::Converter::Record).
+		// The clamp of the records into the slot the draw reads. It joins the dispatch of an earlier
+		// draw while no buffer was written since (the proof the argument barrier below uses, and no
+		// upload that waits for the next instance); otherwise its own is recorded outside rendering,
+		// before the targets are acquired.
+		const auto active    = buffer.ActiveRenderingSerial();
+		const bool unwritten = active == m_indirect_barrier_rendering && !buffer.HasPendingUploads();
+		const bool join      = m_index_clamp->Joins(unwritten ? active : 0);
 		NativeIndexClamp::Inputs clamp_inputs;
 		clamp_inputs.stride_dwords     = indirect->stride / 4u;
 		clamp_inputs.max_count         = indirect->max_count;
 		clamp_inputs.has_count         = indirect->count_addr != 0;
 		clamp_inputs.index_buffer_size = indirect->index_buffer_size;
-		m_index_clamp->Record(buffer, clamp_slot, clamp_inputs, indirect_buffers.args,
-		                      indirect_buffers.args_offset, indirect_buffers.count,
-		                      indirect_buffers.count_offset, indirect->args_addr);
+		m_index_clamp->Record(buffer, clamp_slot, clamp_inputs, indirect_buffers.addresses,
+		                      indirect->args_addr, join);
 	}
 	vk::ImageAspectFlags feedback_aspects;
 	// KYTY_DRAW_PREP_BINDINGS statics: the plan's program flags and scissor union.
@@ -4651,6 +4657,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (indirect != nullptr) {
 		// A state change above only switched instances; no buffer write came in between.
 		m_indirect_barrier_rendering = buffer.ActiveRenderingSerial();
+		if (index_clamp) {
+			m_index_clamp->DrawnIn(m_indirect_barrier_rendering);
+		}
 	}
 	CommitStats::StepMark(CommitStats::Step::Begin);
 	{
