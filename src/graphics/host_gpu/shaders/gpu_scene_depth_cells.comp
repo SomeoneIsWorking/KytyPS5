@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// The least and the greatest depth of each 8x8 pixels (renderer/sceneDepthCells.h), row by row from
+// the top. Cells at the right and bottom edges may hold fewer pixels.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depth;
+layout(set = 0, binding = 1, std430) writeonly buffer Out { vec2 cells[]; } slot;
+layout(push_constant) uniform Push {
+	uvec2 size; // pixels
+	uint  columns;
+};
+
+void main() {
+	const uvec2 first = gl_GlobalInvocationID.xy * 8u;
+	if (any(greaterThanEqual(first, size))) {
+		return;
+	}
+	const uvec2 end   = min(first + 8u, size);
+	vec2        reach = vec2(texelFetch(depth, ivec2(first), 0).x);
+	for (uint y = first.y; y < end.y; y++) {
+		for (uint x = first.x; x < end.x; x++) {
+			const float value = texelFetch(depth, ivec2(x, y), 0).x;
+			reach             = vec2(min(reach.x, value), max(reach.y, value));
+		}
+	}
+	slot.cells[gl_GlobalInvocationID.y * columns + gl_GlobalInvocationID.x] = reach;
+}

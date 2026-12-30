@@ -7,13 +7,17 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sceneDepthCells.h"
+#include "graphics/host_gpu/renderer/viewConstants.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -30,9 +34,7 @@ const std::string& Path() {
 	return path;
 }
 
-constexpr uint32_t SolidTargets = 3;
-bool    g_solids = false; // render thread: whether the draw before was a solid object's
-ImageId g_depth;          // and the depth it drew with
+constexpr uint32_t SolidTargets = 3; // colour targets of the solid objects' draws, at least
 
 struct Readback {
 	VmaAllocator      allocator  = nullptr;
@@ -77,11 +79,9 @@ bool SceneDepth::Requested() {
 	return !Path().empty();
 }
 
-bool SceneDepth::Due(uint32_t color_targets) {
-	const bool solids = color_targets >= SolidTargets;
-	const bool ended  = std::exchange(g_solids, solids) && !solids;
+bool SceneDepth::TakeRequest() {
 	std::error_code error;
-	return ended && std::filesystem::remove(Path() + ".request", error);
+	return Requested() && std::filesystem::remove(Path() + ".request", error);
 }
 
 void SceneDepth::Record(CommandBuffer& buffer, CommandScheduler& scheduler, GraphicContext& graphics,
@@ -129,15 +129,40 @@ void SceneDepth::Record(CommandBuffer& buffer, CommandScheduler& scheduler, Grap
 	scheduler.DeferOperation([readback] { readback->Write(); });
 }
 
-void RenderExecutor::TakeSceneDepth(CommandBuffer& buffer, uint32_t color_targets, ImageId depth) {
-	const auto solid_depth = std::exchange(g_depth, depth);
-	if (!SceneDepth::Due(color_targets) || !solid_depth ||
-	    m_context.GetTextureCache().m_slot_images.try_get(solid_depth) == nullptr) {
+bool RenderExecutor::SceneDepthWanted() {
+	return SceneDepth::Requested() || SceneDepthCells::Wanted();
+}
+
+void RenderExecutor::TakeSceneDepth(CommandBuffer& buffer, uint32_t color_targets, ImageId depth,
+                                    std::span<PreparedBindings* const> stages) {
+	if (color_targets >= SolidTargets) {
+		m_solids.drawing = true;
+		m_solids.depth   = depth;
+		for (const auto* stage: stages) {
+			if (const auto* constants = FindViewConstants(*stage); constants != nullptr) {
+				std::copy_n(constants, m_solids.camera.emplace().size(), m_solids.camera->begin());
+				break;
+			}
+		}
 		return;
 	}
-	buffer.EndRendering();
-	SceneDepth::Record(buffer, m_context.GetCommandScheduler(), m_context.GetGraphics(),
-	                   m_context.GetTextureCache().GetImage(solid_depth));
+	const auto solids = std::exchange(m_solids, {});
+	auto&      cache  = m_context.GetTextureCache();
+	if (!solids.drawing || !solids.depth || cache.m_slot_images.try_get(solids.depth) == nullptr) {
+		return;
+	}
+	auto& image = cache.GetImage(solids.depth);
+	if (SceneDepthCells::Wanted() && solids.camera.has_value() && image.info.samples == 1) {
+		buffer.EndRendering();
+		if (m_scene_depth_cells == nullptr) {
+			m_scene_depth_cells = std::make_unique<SceneDepthCells>(m_context);
+		}
+		m_scene_depth_cells->Record(buffer, image, *solids.camera);
+	}
+	if (SceneDepth::TakeRequest()) {
+		buffer.EndRendering();
+		SceneDepth::Record(buffer, m_context.GetCommandScheduler(), m_context.GetGraphics(), image);
+	}
 }
 
 } // namespace Libs::Graphics

@@ -60,6 +60,7 @@ class Converter;
 namespace NativeIndexClamp {
 class Converter;
 } // namespace NativeIndexClamp
+class SceneDepthCells;
 
 enum class CommandBufferDebugOp : uint32_t {
 	DispatchDirect,
@@ -1201,8 +1202,11 @@ private:
 	[[nodiscard]] bool TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output);
 	// The depth attachment last drawn together with `color` (NoteDlssTargets), or none.
 	[[nodiscard]] ImageId UpscalerDepthFor(ImageId color) const;
-	// sceneDepth.h: copies the depth of the draw before when the solid objects' drawing stops with this draw.
-	void TakeSceneDepth(CommandBuffer& buffer, uint32_t color_targets, ImageId depth);
+	// The solid objects' depth, taken when a draw after them comes (sceneDepth.h, sceneDepthCells.h):
+	// each draw's colour targets, depth attachment and bindings, while it is wanted.
+	[[nodiscard]] static bool SceneDepthWanted();
+	void TakeSceneDepth(CommandBuffer& buffer, uint32_t color_targets, ImageId depth,
+	                    std::span<PreparedBindings* const> stages);
 	// ASTROHYBRID_XESS (xess.h): the same pass replaced by XeSS Super Resolution.
 	[[nodiscard]] bool TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
 	                                  ImageId output);
@@ -1387,6 +1391,14 @@ private:
 	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
 	// KYTY_NATIVE_INDEX_CLAMP (indexClamp.h): created by the first native indirect indexed draw.
 	std::unique_ptr<NativeIndexClamp::Converter> m_index_clamp;
+	// TakeSceneDepth: the solid objects drawn last, and their depth's reduction, made when first wanted.
+	struct SolidObjects {
+		bool                                 drawing = false;
+		ImageId                              depth;
+		std::optional<std::array<float, 32>> camera; // viewConstants.h
+	};
+	SolidObjects                     m_solids;
+	std::unique_ptr<SceneDepthCells> m_scene_depth_cells;
 
 	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
 	// draw's part in it (GPU thread; draws hold the render mutex).

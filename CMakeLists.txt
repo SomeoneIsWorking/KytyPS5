@@ -541,6 +541,22 @@ add_custom_command(
 )
 list(APPEND kyty_emulator_src "${gpu_index_clamp_header}")
 
+# The solid objects' depth for the game's native code (renderer/sceneDepthCells.h).
+set(gpu_scene_depth_cells_source "${gpu_tiler_shader_dir}/gpu_scene_depth_cells.comp")
+set(gpu_scene_depth_cells_spv "${gpu_mesh_generated_dir}/gpu_scene_depth_cells.spv")
+set(gpu_scene_depth_cells_header "${gpu_mesh_generated_dir}/gpu_scene_depth_cells_spv.h")
+add_custom_command(
+	OUTPUT "${gpu_scene_depth_cells_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_mesh_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${gpu_scene_depth_cells_spv}" "${gpu_scene_depth_cells_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${gpu_scene_depth_cells_spv} -DOUTPUT=${gpu_scene_depth_cells_header}
+	        -DSYMBOL=GPU_SCENE_DEPTH_CELLS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${gpu_scene_depth_cells_source}"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${gpu_scene_depth_cells_header}")
+
 # Persistent program cache (KYTY_PROGRAM_CACHE, pipeline/programDiskCache.h): the codegen version
 # (recompiler/CodegenFingerprint.h) hashes these files, the code that determines what translating
 # a program produces. src/codegen_version.cmake fails the build when one of them includes a

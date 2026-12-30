@@ -19,9 +19,8 @@ public:
 	SceneDepth() = delete;
 
 	[[nodiscard]] static bool Requested();
-	// Render thread, each draw's colour targets: true when the solid objects' drawing just stopped and
-	// Record is due.
-	[[nodiscard]] static bool Due(uint32_t color_targets);
+	// Whether the request file existed; it is removed.
+	[[nodiscard]] static bool TakeRequest();
 	// Outside a rendering; `depth` keeps its layout.
 	static void Record(CommandBuffer& buffer, CommandScheduler& scheduler, GraphicContext& graphics,
 	                   Image& depth);
