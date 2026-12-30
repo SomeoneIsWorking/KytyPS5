@@ -705,7 +705,21 @@ std::vector<uint32_t> EmitJoinedProgram(const IR::Program& program, ShaderStageI
 	if (!IR::CanJoinDraws(program)) {
 		Fail(program, "the program has no variant for joined draws");
 	}
-	return Emit(program, input_info, true, true);
+	if (program.stage == ShaderType::Pixel) {
+		std::vector<uint32_t> inputs;
+		for (const auto& input: program.info.inputs) {
+			if (input.kind == IR::StageInputKind::Parameter) {
+				inputs.push_back(input.location);
+			}
+		}
+		if (std::ranges::any_of(inputs, [&](uint32_t input) {
+			    return ShaderPixelParameterLocation(*input_info.pixel, inputs, input) ==
+			           IR::JoinedDrawLine::NumberLocation;
+		    })) {
+			return {};
+		}
+	}
+	return Emit(program, input_info, false, true);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

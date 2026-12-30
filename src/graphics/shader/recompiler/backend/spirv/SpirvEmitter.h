@@ -118,7 +118,8 @@ HostWaveClusters GetHostWaveClusters();
 std::vector<uint32_t> EmitProgram(const IR::Program& program,
                                   ShaderStageInputInfo input_info, bool mip_stats_records = true);
 // The joined variant of a program IR::CanJoinDraws accepts: the same bindings and code, with each
-// draw's data read from its line of the table (IR::JoinedDrawLine).
+// draw's data read from its line of the table (IR::JoinedDrawLine), and without GET_LOD_STATS
+// feedback. Empty for a pixel shader with an input where the draw's number goes.
 std::vector<uint32_t> EmitJoinedProgram(const IR::Program& program, ShaderStageInputInfo input_info);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

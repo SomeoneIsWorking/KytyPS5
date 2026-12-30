@@ -19,7 +19,7 @@
 // journal class may rewrite a file it finds damaged. Prints how many permutations name
 // instructions specialization made dead before the clean-up, a digest of the SPIR-V (to compare
 // builds), and whether parallel compiles agree with the single-threaded ones. With KYTY_JOIN_DRAWS
-// the vertex shaders' joined variants are compiled and validated too.
+// the joined variants of the vertex and pixel shaders are compiled and validated too.
 
 namespace ParallelCompileTests {
 
@@ -43,6 +43,8 @@ struct Job {
   // Single-threaded reference.
   std::vector<u32> spirv;
   std::vector<u32> spirv_second;
+  // The variant for joined draws; a vertex shader's is its second module.
+  std::vector<u32> spirv_joined;
 };
 
 bool CopyTranslation(const ShaderRecompiler::TranslateResult &from,
@@ -165,6 +167,13 @@ bool Finish(Job &job, bool strict, size_t *dead_programs = nullptr) {
   }
   job.spirv = std::move(result.spirv);
   job.spirv_second = std::move(result.spirv_second);
+  if (job.options.stage == ShaderType::Vertex) {
+    job.spirv_joined = job.spirv_second;
+  } else if (job.options.stage == ShaderType::Pixel && JoinedDraws::Requested() &&
+             ShaderRecompiler::IR::CanJoinDraws(result.program)) {
+    job.spirv_joined =
+        ShaderRecompiler::Spirv::EmitJoinedProgram(result.program, job.options.input_info);
+  }
   return true;
 }
 
@@ -379,23 +388,24 @@ int JournalCompile(const char *path, uint32_t threads) {
     }
     jobs.push_back(std::move(job));
   }
-  size_t vertex = 0;
-  size_t joined = 0;
+  std::array<size_t, 2> graphics{}; // vertex and pixel programs
+  std::array<size_t, 2> joined{};
   std::vector<std::string> invalid;
   for (const auto &job : jobs) {
-    if (job->options.stage != ShaderType::Vertex) {
+    if (job->options.stage != ShaderType::Vertex && job->options.stage != ShaderType::Pixel) {
       continue;
     }
-    vertex++;
-    if (job->spirv_second.empty()) {
+    const size_t stage = job->options.stage == ShaderType::Vertex ? 0 : 1;
+    graphics[stage]++;
+    if (job->spirv_joined.empty()) {
       continue;
     }
-    joined++;
+    joined[stage]++;
     std::string message;
     spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
     tools.SetMessageConsumer([&message](spv_message_level_t, const char *, const spv_position_t &,
                                         const char *text) { message += text; });
-    if (!tools.Validate(job->spirv_second)) {
+    if (!tools.Validate(job->spirv_joined)) {
       invalid.push_back(job->name + ": the joined variant is invalid: " + message);
     }
   }
@@ -419,11 +429,11 @@ int JournalCompile(const char *path, uint32_t threads) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   std::printf("%s: %zu permutations compiled, %zu skipped; %zu with dead plan references after "
-              "specialization, %zu still with them when compiled; %zu of %zu vertex programs have a "
-              "joined variant; SPIR-V digest %016" PRIx64
+              "specialization, %zu still with them when compiled; %zu of %zu vertex and %zu of %zu "
+              "pixel programs have a joined variant; SPIR-V digest %016" PRIx64
               "; reference %.0f ms; %u threads x 2 rounds %.0f ms; %zu failures\n",
-              path, jobs.size(), skipped, dead, dead_compiled, joined, vertex, digest, ms(begin, reference_end),
-              threads, ms(run_begin, end), failures.size());
+              path, jobs.size(), skipped, dead, dead_compiled, joined[0], graphics[0], joined[1], graphics[1],
+              digest, ms(begin, reference_end), threads, ms(run_begin, end), failures.size());
   for (const auto &failure : failures) {
     std::printf("  %s\n", failure.c_str());
   }

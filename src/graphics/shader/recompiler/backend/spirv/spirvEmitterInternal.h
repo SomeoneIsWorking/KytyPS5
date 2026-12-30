@@ -173,6 +173,7 @@ struct EmitterState {
 	// lines, joined_line the first dword of this draw's.
 	bool                                             joined_draws            = false;
 	uint32_t                                         draw_index_variable     = 0;
+	uint32_t                                         draw_number_output      = 0; // for the pixel shader
 	uint32_t                                         joined_line             = 0;
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;
 	// StorageBuffer LDS (KYTY_LDS_DEVICE_BUFFER), set at function entry: the workgroup's first dword

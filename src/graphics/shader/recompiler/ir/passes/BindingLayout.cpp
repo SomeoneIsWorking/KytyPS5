@@ -145,8 +145,15 @@ JoinedDrawLine JoinedDrawLineOf(const BindingLayout& layout, uint32_t flattened)
 
 bool CanJoinDraws(const Program& program) {
 	const auto& info = program.info;
-	if (program.stage != ShaderType::Vertex || program.srt_reads.empty() || info.buffers.empty() ||
-	    info.uses_dma || info.uses_bvh) {
+	if ((program.stage != ShaderType::Vertex && program.stage != ShaderType::Pixel) ||
+	    program.srt_reads.empty() || info.buffers.empty() || info.uses_dma || info.uses_bvh) {
+		return false;
+	}
+	if (program.stage == ShaderType::Vertex &&
+	    std::ranges::any_of(info.outputs, [](const StageOutput& output) {
+		    return output.kind == StageOutputKind::Parameter &&
+		           output.location == JoinedDrawLine::NumberLocation;
+	    })) {
 		return false;
 	}
 	for (const auto& binding: program.bindings.descriptors) {

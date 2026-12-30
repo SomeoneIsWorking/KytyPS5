@@ -259,6 +259,18 @@ preparation window, one of indirect draws a fence; one of another version is ski
 
 ## Joined draws
 
+Parked on the branch `join-draws` (2026-12-30), for two reasons:
+
+- Nothing joins with `KYTY_UNIFORM_BUFFERS=1`, which the recorded game sets: `IR::CanJoinDraws` refuses a program with uniform
+  buffers, and every vertex shader of the aerial-4 replay was refused. The test `draw_run_joined` sets the switch and is expected
+  to fail (not run). The fix would be in `IR::UniformBufferResources`: a vertex program that can join keeps its constants in
+  storage buffers.
+- The gain is small. Of the 28,200 instructions of a continued draw in that replay a joined one would save about 6,000 (summed from
+  the steps it skips, never measured): finding and uploading what the draw reads stays.
+
+The joined variant of a pixel shader (`EmitJoinedProgram`, the draw's number at `JoinedDrawLine::NumberLocation`) compiles as C++;
+its SPIR-V was never validated or drawn with, and nothing uses it.
+
 `KYTY_JOIN_DRAWS` (live, default 0; set at start-up it also compiles the shader variants, without which nothing joins) records
 indexed draws of one packet as one multi-draw (`drawPrep/joinedDraws.h`). The game's own draw in front of a packet counts
 as one of them.
@@ -283,7 +295,8 @@ as one of them.
 - `KYTY_JOIN_DRAWS=any` lets every indexed draw lead a group. It is for replays of recordings made before the packets.
 - A mesh of up to 16 KB on a CPU-dirty page is copied into the stream ring for each draw, so its vertices are rarely whole
   ones apart and it does not join. A guest write fault dirties the pages around it too.
-- The 10 s `DrawRun` line counts the groups, the draws added to them and why others were not; a replay prints the sums at its end.
+- The 10 s `DrawRun` line counts the groups, the draws added to them and why others were not; a replay prints the sums at its end, with
+  the first reason each other draw led no group.
   `KYTY_CP_COMMIT_STATS=steps-instr` (a diagnostics build) tells the instructions of `joined` and `leads` draws from `cont` ones.
 - Test: `KYTY_JOIN_DRAWS=1 shader_recompiler_compute_tests --draw-run-vertex-input-only` (`draw_run_joined`) compares the picture
   with the draws' own sums and the number of joined draws with the wanted one.

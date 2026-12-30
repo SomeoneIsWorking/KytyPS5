@@ -596,10 +596,21 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 	}
 	if (state.joined_draws) {
-		state.draw_index_variable =
-		    DefineInterfaceVariable(state, TypeI32(state), spv::StorageClassInput, "gl_DrawID");
-		state.builder.AddAnnotation(spv::OpDecorate, state.draw_index_variable, spv::DecorationBuiltIn,
-		                            spv::BuiltInDrawIndex);
+		const bool pixel          = state.program.stage == ShaderType::Pixel;
+		state.draw_index_variable = DefineInterfaceVariable(
+		    state, TypeI32(state), spv::StorageClassInput, pixel ? "draw_number" : "gl_DrawID");
+		if (pixel) {
+			state.builder.AddAnnotation(spv::OpDecorate, state.draw_index_variable, spv::DecorationFlat);
+			state.builder.AddAnnotation(spv::OpDecorate, state.draw_index_variable,
+			                            spv::DecorationLocation, IR::JoinedDrawLine::NumberLocation);
+		} else {
+			state.builder.AddAnnotation(spv::OpDecorate, state.draw_index_variable,
+			                            spv::DecorationBuiltIn, spv::BuiltInDrawIndex);
+			state.draw_number_output = DefineInterfaceVariable(
+			    state, TypeI32(state), spv::StorageClassOutput, "out_draw_number");
+			state.builder.AddAnnotation(spv::OpDecorate, state.draw_number_output,
+			                            spv::DecorationLocation, IR::JoinedDrawLine::NumberLocation);
+		}
 	}
 	for (auto& input: state.inputs) {
 		if (state.program.stage == ShaderType::Pixel &&
@@ -916,7 +927,8 @@ void DefineModule(EmitterState& state) {
 	if (InputVariableForKind(state, IR::StageInputKind::SampleId) != 0) {
 		state.builder.RequireCapability(spv::CapabilitySampleRateShading);
 	}
-	if (InputVariableForKind(state, IR::StageInputKind::BaseInstance) != 0 || state.joined_draws) {
+	if (InputVariableForKind(state, IR::StageInputKind::BaseInstance) != 0 ||
+	    state.draw_number_output != 0) {
 		state.builder.RequireCapability(spv::CapabilityDrawParameters);
 	}
 	if (state.requirements.image_gather_extended) {

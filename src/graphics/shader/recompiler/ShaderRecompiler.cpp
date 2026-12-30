@@ -1110,7 +1110,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	if (options.second_module) {
 		if (IR::UsesMipStats(ir)) {
 			result.spirv_second = Spirv::EmitProgram(ir, options.input_info, false);
-		} else if (IR::CanJoinDraws(ir)) {
+		} else if (ir.stage == ShaderType::Vertex && IR::CanJoinDraws(ir)) {
 			result.spirv_second = Spirv::EmitJoinedProgram(ir, options.input_info);
 		}
 	}

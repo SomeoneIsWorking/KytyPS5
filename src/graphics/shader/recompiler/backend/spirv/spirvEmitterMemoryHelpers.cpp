@@ -12,6 +12,9 @@ void EmitJoinedLine(EmitterState& state) {
 	const auto draw  = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeI32(state), index, state.draw_index_variable);
 	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), draw, index);
+	if (state.draw_number_output != 0) {
+		state.builder.AddFunction(spv::OpStore, state.draw_number_output, index);
+	}
 	state.joined_line = EmitBinaryU32(state, spv::OpIMul, draw,
 	                                  ConstantU32(state, JoinedLineLayout(state).Dwords()));
 }

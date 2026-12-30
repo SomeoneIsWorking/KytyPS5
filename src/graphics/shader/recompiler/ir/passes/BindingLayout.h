@@ -27,7 +27,7 @@ SharedMemoryResources CollectSharedMemory(const Program& program);
 
 const DescriptorBinding* FindBinding(const BindingLayout& layout, DescriptorBindingKind kind);
 
-// Draws joined into one multi-draw (KYTY_JOIN_DRAWS): the joined variant of a vertex shader reads what
+// Draws joined into one multi-draw (KYTY_JOIN_DRAWS): the joined variant of a vertex or pixel shader reads what
 // differs between them from a table of 32-bit words, one line a draw, bound in place of the flattened
 // SRT. Every buffer of a line is a byte offset into the cache buffer its descriptor covers whole.
 struct JoinedDrawLine {
@@ -35,6 +35,8 @@ struct JoinedDrawLine {
 	static constexpr uint32_t FirstVertexDword = 0;
 	static constexpr uint32_t UserDataDword    = 1;
 	static constexpr uint32_t BufferDwords     = 2; // first byte, end of the range
+	// The vertex shader's output that tells the pixel shader the number of its draw.
+	static constexpr uint32_t NumberLocation   = 31;
 
 	uint32_t user_data = 0;
 	uint32_t buffers   = 0;
@@ -49,8 +51,8 @@ struct JoinedDrawLine {
 
 [[nodiscard]] JoinedDrawLine JoinedDrawLineOf(const BindingLayout& layout, uint32_t flattened);
 
-// Whether the program has a joined variant: a vertex shader with a flattened SRT that only reads
-// buffers its descriptors name.
+// Whether the program can have a joined variant: a vertex or pixel shader with a flattened SRT that
+// only reads buffers its descriptors name.
 [[nodiscard]] bool CanJoinDraws(const Program& program);
 
 // Pixel shaders that sample images record, per GET_LOD_STATS counter, the finest mip level
