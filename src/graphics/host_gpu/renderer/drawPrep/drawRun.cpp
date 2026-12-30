@@ -469,6 +469,10 @@ void CountMiss(JoinMiss miss) noexcept {
 	OwnedCounters::Add(g_totals.join_misses[static_cast<uint32_t>(miss)], 1);
 }
 
+void CountMiss(LeadMiss miss) noexcept {
+	OwnedCounters::Add(g_totals.lead_misses[static_cast<uint32_t>(miss)], 1);
+}
+
 const char* Name(JoinMiss miss) {
 	switch (miss) {
 		case JoinMiss::Run: return "run";
@@ -486,20 +490,36 @@ const char* Name(JoinMiss miss) {
 	return "";
 }
 
+const char* Name(LeadMiss miss) {
+	switch (miss) {
+		case LeadMiss::Kind: return "other kind of draw";
+		case LeadMiss::Device: return "device";
+		case LeadMiss::PixelWrites: return "pixel shader writes";
+		case LeadMiss::Alone: return "none follows";
+		case LeadMiss::Variant: return "no shader variant";
+		case LeadMiss::Pipeline: return "pipeline not built";
+		case LeadMiss::Room: return "no room";
+		case LeadMiss::Count: break;
+	}
+	return "";
+}
+
 void ReportJoined() {
-	const auto groups = g_totals.join_groups.load(std::memory_order_relaxed);
-	if (groups == 0) {
-		return;
-	}
-	std::string misses;
-	for (size_t i = 0; i < std::size(g_totals.join_misses); i++) {
-		misses += fmt::format(", {} {}", Name(static_cast<JoinMiss>(i)),
-		                      g_totals.join_misses[i].load(std::memory_order_relaxed));
-	}
+	const auto list = [](const auto& misses, auto first) {
+		std::string text;
+		for (size_t i = 0; i < std::size(misses); i++) {
+			text += fmt::format("{}{} {}", i == 0 ? "" : ", ", Name(static_cast<decltype(first)>(i)),
+			                    misses[i].load(std::memory_order_relaxed));
+		}
+		return text;
+	};
 	std::printf("DrawRun in all: %" PRIu64 " of %" PRIu64 " draws joined to %" PRIu64
-	            " groups; groups ended by%s\n",
+	            " groups; leading none: %s; groups ended by: %s\n",
 	            g_totals.joined.load(std::memory_order_relaxed),
-	            g_totals.draws.load(std::memory_order_relaxed), groups, misses.c_str() + 1);
+	            g_totals.draws.load(std::memory_order_relaxed),
+	            g_totals.join_groups.load(std::memory_order_relaxed),
+	            list(g_totals.lead_misses, LeadMiss::Kind).c_str(),
+	            list(g_totals.join_misses, JoinMiss::Run).c_str());
 	std::fflush(stdout);
 }
 

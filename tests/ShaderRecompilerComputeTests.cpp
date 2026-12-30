@@ -20361,7 +20361,8 @@ public:
     constexpr float junk = 1000.0f;
 
     // Attribute 0 (position xy) from buffer-table V# 0, attribute 1 (a colour value) from V# 1, plus
-    // a bias from the storage buffer whose V# is behind the attribute table;
+    // a bias from the storage buffer whose V# is behind the attribute table and a constant from the
+    // one behind that (with KYTY_UNIFORM_BUFFERS a uniform buffer);
     // the fetch index selects the vertex (v5) or instance (v8) index, as fetch code does.
     std::vector<u32> vertex_code;
     vertex_code.push_back(EncodeSMovB32(0, InlineU32(0)));
@@ -20382,6 +20383,13 @@ public:
     vertex_code.push_back(EncodeMubuf1(15, 7, 0));
     vertex_code.push_back(EncodeSopp(0x0c, 0));
     vertex_code.push_back(EncodeVop2(0x03u, 12, Vgpr(12), 15)); // v_add_f32
+    vertex_code.push_back(EncodeSmem0(0x02u, 28, 5)); // s_load_dwordx4 s[28:31], s[10:11], 48
+    vertex_code.push_back(EncodeSmem1(48));
+    vertex_code.push_back(EncodeSopp(0x0c, 0));
+    vertex_code.push_back(EncodeSmem0(0x08u, 32, 14)); // s_buffer_load_dword s32, s[28:31], 0
+    vertex_code.push_back(EncodeSmem1(0));
+    vertex_code.push_back(EncodeSopp(0x0c, 0));
+    vertex_code.push_back(EncodeVop2(0x03u, 12, 32, 12)); // v_add_f32 v12, s32, v12
     AppendVMovU32(&vertex_code, 13, 0);
     AppendVMovLiteral(&vertex_code, 14, 0x3f800000u);
     vertex_code.push_back(EncodeExp0(0x0c, 0xf));
@@ -20523,16 +20531,19 @@ public:
         words[a] = a | (attributes[a].word_offset << 14u) |
                    (attributes[a].instance ? 1u << 26u : 0u);
       }
-      const auto bias_address = data + 0x204u; // no descriptor alignment
-      const float own_bias = bias(k);
-      std::memcpy(memory + (bias_address - base), &own_bias, sizeof(own_bias));
-      ShaderBufferResource bias_sharp{};
-      bias_sharp.UpdateAddress48(bias_address);
-      bias_sharp.fields[2] = 4;
-      bias_sharp.fields[3] = DstSel(4, 5, 6, 7) |
-                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) |
-                             (3u << 28u); // bounds in bytes
-      std::memcpy(words + 8, bias_sharp.fields, sizeof(bias_sharp.fields));
+      // The bias in two parts, where no descriptor may begin.
+      for (u32 part = 0; part < 2; part++) {
+        const auto address = data + 0x204u + part * 0x100u;
+        const float own = bias(k) * (part == 0 ? 0.25f : 0.75f);
+        std::memcpy(memory + (address - base), &own, sizeof(own));
+        ShaderBufferResource sharp{};
+        sharp.UpdateAddress48(address);
+        sharp.fields[2] = 4;
+        sharp.fields[3] = DstSel(4, 5, 6, 7) |
+                          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) |
+                          (3u << 28u); // bounds in bytes
+        std::memcpy(words + 8 + part * 4u, sharp.fields, sizeof(sharp.fields));
+      }
       user_sgprs[k] = {static_cast<u32>(buffer_table), static_cast<u32>(buffer_table >> 32u),
                        static_cast<u32>(attribute_table),
                        static_cast<u32>(attribute_table >> 32u)};
@@ -34204,6 +34215,7 @@ private:
     auto device_features12 = WindowContext::RequiredVulkan12Features();
     // Optional, as in the emulator: S# FILTER_MODE min/max reduction.
     device_features12.samplerFilterMinmax = available_features12.samplerFilterMinmax;
+    device_features12.uniformBufferStandardLayout = available_features12.uniformBufferStandardLayout;
     m_sampler_filter_minmax = available_features12.samplerFilterMinmax == VK_TRUE;
     // Native 64-bit LDS atomics through typed views of shared memory (as the emulator).
     device_features12.shaderSharedInt64Atomics = true;
@@ -34408,7 +34420,11 @@ private:
               : 0u;
       ShaderRecompiler::Spirv::SetHostBufferRobustness(
           {.storage_dword_loads_return_zero = m_robust_storage_alignment == 1u,
-           .storage_loads_never_fault = robustness2_supported});
+           .storage_loads_never_fault = robustness2_supported,
+           .uniform_dword_loads_return_zero =
+               robustness2_supported &&
+               robustness2_properties.robustUniformBufferAccessSizeAlignment <= 16u &&
+               available_features12.uniformBufferStandardLayout == VK_TRUE});
       ShaderRecompiler::Spirv::SetHostImageFeatures(
           {.min_lod = available_features.shaderResourceMinLod == VK_TRUE});
       namespace Spirv = ShaderRecompiler::Spirv;

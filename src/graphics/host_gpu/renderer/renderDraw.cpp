@@ -4379,15 +4379,26 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// KYTY_JOIN_DRAWS: the draw is added to the group of the draws before it, or recorded so that the
 	// draws that follow it in its packet can be.
 	const auto& graphics = m_context.GetGraphics();
-	const bool  joinable = JoinedDraws::Enabled() && draw.IsIndexed() &&
-	                      (indirect == nullptr || (index_clamp && indirect->max_count == 1 &&
-	                                               indirect->count_addr == 0)) &&
-	                      !mesh_active && vertex_stages.size() == 1 &&
-	                      state.vertex_info[0].user_clip_planes == 0 &&
-	                      ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy &&
-	                      graphics.draw_indirect_count_enabled && graphics.multi_draw_indirect_enabled &&
-	                      graphics.draw_indirect_first_instance_enabled &&
-	                      !(state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage));
+	const bool  joining  = JoinedDraws::Enabled();
+	const auto  unjoined = [&]() -> std::optional<DrawRun::LeadMiss> {
+		if (!draw.IsIndexed() ||
+		    (indirect != nullptr &&
+		     (!index_clamp || indirect->max_count != 1 || indirect->count_addr != 0)) ||
+		    mesh_active || vertex_stages.size() != 1 || state.vertex_info[0].user_clip_planes != 0 ||
+		    ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy) {
+			return DrawRun::LeadMiss::Kind;
+		}
+		if (!graphics.draw_indirect_count_enabled || !graphics.multi_draw_indirect_enabled ||
+		    !graphics.draw_indirect_first_instance_enabled) {
+			return DrawRun::LeadMiss::Device;
+		}
+		if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
+			return DrawRun::LeadMiss::PixelWrites;
+		}
+		return {};
+	};
+	auto       lead_miss = joining ? unjoined() : std::nullopt;
+	const bool joinable  = joining && !lead_miss;
 	const JoinedDraws::Draw joinable_draw {
 	    .vertex         = &bindings.vertex[0],
 	    .pixel          = state.ps_active ? &*bindings.pixel : nullptr,
@@ -4408,22 +4419,30 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		joins = m_joined->Fits(joinable_draw, m_run_active && !m_run_recall && !m_run_pipeswap);
 		const auto following = JoinedDraws::Following(emit.following);
-		const auto variant = !joins && following != 0 && DrawRun::GetMode() == DrawRun::Mode::On
-		                         ? PipelineCache::SecondProgram(state.stage_preps.vertex[0])
-		                         : ShaderProgram {};
+		const bool may_lead  = !joins && following != 0 && DrawRun::GetMode() == DrawRun::Mode::On;
+		const auto variant   = may_lead ? PipelineCache::SecondProgram(state.stage_preps.vertex[0])
+		                                : ShaderProgram {};
+		if (!variant && !joins) {
+			lead_miss = may_lead ? DrawRun::LeadMiss::Variant : DrawRun::LeadMiss::Alone;
+		}
 		if (variant) {
 			auto lead_programs      = *programs;
 			lead_programs.vertex[0] = variant;
 			lead_pipeline           = pipeline_cache.OptionalGraphicsPipeline(
 			    colors_span, state.depth_info, vertex_stages, buffer, ps_input, topology,
 			    primitive_restart_enable, lead_programs);
-			if (lead_pipeline != nullptr &&
-			    !m_joined->Reserve(m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream),
+			if (lead_pipeline == nullptr) {
+				lead_miss = DrawRun::LeadMiss::Pipeline;
+			} else if (!m_joined->Reserve(m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream),
 			                       m_context.GetCommandScheduler().CurrentTick(), joinable_draw,
 			                       following + 1u)) {
+				lead_miss     = DrawRun::LeadMiss::Room;
 				lead_pipeline = nullptr;
 			}
 		}
+	}
+	if (lead_miss) {
+		DrawRun::CountMiss(*lead_miss);
 	}
 	if (m_joined != nullptr && !joins) {
 		m_joined->Close();

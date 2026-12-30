@@ -300,6 +300,18 @@ enum class JoinMiss : uint8_t {
 	Count
 };
 
+// Why a draw that joined no group does not lead one, the first that holds.
+enum class LeadMiss : uint8_t {
+	Kind,        // not indexed, mesh, tessellated, clip planes, or arguments the CPU reads
+	Device,      // no indirect draws with a count
+	PixelWrites,
+	Alone,       // no draw of its packet follows, or the draw runs are off
+	Variant,     // its vertex shader has no joined variant
+	Pipeline,    // the variant's pipeline is not built yet
+	Room,        // JoinedDraws::Reserve
+	Count
+};
+
 struct Totals {
 	std::atomic<uint64_t> draws {0};           // committed draws that reached PrepareDrawRenderState
 	std::atomic<uint64_t> eligible {0};        // recorded draws that can seed a continuation
@@ -332,10 +344,13 @@ struct Totals {
 	std::atomic<uint64_t> verify_mismatches {0};
 	std::atomic<uint64_t> misses[static_cast<uint32_t>(Miss::Count)] {};
 	std::atomic<uint64_t> join_misses[static_cast<uint32_t>(JoinMiss::Count)] {};
+	std::atomic<uint64_t> lead_misses[static_cast<uint32_t>(LeadMiss::Count)] {};
 };
 [[nodiscard]] Totals& GetTotals();
 void CountMiss(JoinMiss miss) noexcept;
+void CountMiss(LeadMiss miss) noexcept;
 [[nodiscard]] const char* Name(JoinMiss miss);
+[[nodiscard]] const char* Name(LeadMiss miss);
 
 // KYTY_DRAW_RUN_KEY_DIAG (live, default 0; diagnostic only, with KYTY_DRAW_RUN on): why committed
 // draws do not continue the run, per 10 s ("DrawRunKeyDiag 10s: ..." line):
@@ -420,7 +435,8 @@ void CountVerifyCheck() noexcept;
 void ReportMismatch(const char* what, uint64_t detail = 0);
 // GPU thread: the 10-second console line.
 void PrintSummary();
-// The joined draws since the start, and why others were not added (a replay prints it at its end).
+// The joined draws since the start, why others led no group and why groups ended (a replay prints it
+// at its end).
 void ReportJoined();
 
 } // namespace DrawRun

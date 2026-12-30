@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+#include "graphics/host_gpu/renderer/drawPrep/joinedDraws.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 #include "kernel/memory.h"
@@ -217,7 +218,9 @@ public:
 		DrawPrep::ResolveDigest::Report();
 		DrawPrep::ReportResolveTotals();
 		CommitStats::Report();
-		DrawRun::ReportJoined();
+		if (JoinedDraws::Enabled()) {
+			DrawRun::ReportJoined();
+		}
 		CpSeq::ReportVerifyTotals();
 		CpSeq::UnitCensus::Report();
 		if (meter != nullptr) {

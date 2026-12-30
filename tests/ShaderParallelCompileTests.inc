@@ -318,6 +318,7 @@ bool LoadInputInfo(const ShaderJournal::Source &source, InputInfo &info) {
 }
 
 int JournalCompile(const char *path, uint32_t threads) {
+  ShaderRecompiler::SetHostUniformBufferRobust(true); // as on the player's devices
   std::vector<uint8_t> identity;
   if (!ShaderJournal::ReadIdentity(path, identity)) {
     std::printf("%s: not a shader journal\n", path);

@@ -1862,7 +1862,7 @@ if(BUILD_TESTING)
 	add_test(NAME draw_run_joined
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-run-vertex-input-only)
 	set_tests_properties(draw_run_joined PROPERTIES
-		ENVIRONMENT "KYTY_JOIN_DRAWS=1;KYTY_CP_SEQ=1;KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_RUN=1")
+		ENVIRONMENT "KYTY_JOIN_DRAWS=1;KYTY_UNIFORM_BUFFERS=1;KYTY_CP_SEQ=1;KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_RUN=1")
 	add_test(NAME draw_prep_engine_parallel_run
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
 	set_tests_properties(draw_prep_engine_parallel_run PROPERTIES
