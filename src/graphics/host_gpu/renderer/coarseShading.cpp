@@ -18,15 +18,19 @@ bool Requested() {
 	return value != nullptr && value[0] != '\0';
 }
 
-bool PipelineTakesRate(const GraphicContext& graphics, bool blends, uint32_t color_count,
-                       bool with_depth) {
-	return graphics.fragment_shading_rate_enabled && blends && color_count != 0 &&
+bool IsCostlySurface(uint64_t pixel_shader_hash) {
+	return pixel_shader_hash == 0x7ff67fdbf6604603u;
+}
+
+bool PipelineTakesRate(const GraphicContext& graphics, bool blends, bool costly_surface,
+                       uint32_t color_count, bool with_depth) {
+	return graphics.fragment_shading_rate_enabled && (blends || costly_surface) && color_count != 0 &&
 	       color_count <= MaxTargets && with_depth;
 }
 
-vk::Extent2D DrawRate(const RenderDepthInfo& depth) {
-	return g_transparents.On() && !depth.depth_write_enable ? vk::Extent2D {2, 2}
-	                                                        : vk::Extent2D {1, 1};
+vk::Extent2D DrawRate(const RenderDepthInfo& depth, bool costly_surface) {
+	const bool coarse = costly_surface || !depth.depth_write_enable;
+	return g_transparents.On() && coarse ? vk::Extent2D {2, 2} : vk::Extent2D {1, 1};
 }
 
 } // namespace Libs::Graphics::CoarseShading

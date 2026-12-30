@@ -142,6 +142,7 @@ public:
 		bool                    prewarmed             = false;
 		// The draw sets its shading rate (coarseShading.h).
 		bool                    takes_shading_rate    = false;
+		bool                    costly_surface        = false;
 	};
 
 	struct GraphicsPrograms {

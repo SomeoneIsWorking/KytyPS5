@@ -539,8 +539,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const bool blends = std::any_of(static_params.blend_enable,
 	                                static_params.blend_enable + rendering.color_count,
 	                                [](const auto enabled) { return static_cast<bool>(enabled); });
+	pipeline.costly_surface =
+	    ps_active && CoarseShading::IsCostlySurface(ps_input_info->stage.program->shader_hash);
 	pipeline.takes_shading_rate =
-	    ps_active && CoarseShading::PipelineTakesRate(graphics, blends, rendering.color_count, with_depth);
+	    ps_active && CoarseShading::PipelineTakesRate(graphics, blends, pipeline.costly_surface,
+	                                                  rendering.color_count, with_depth);
 	if (pipeline.takes_shading_rate) {
 		dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
 	}
