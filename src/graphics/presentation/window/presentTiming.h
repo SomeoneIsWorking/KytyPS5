@@ -19,7 +19,7 @@
 //  - when each present reached the screen: every present carries a present ID (VK_KHR_present_id)
 //    and a thread waits for it (VK_KHR_present_wait); the intervals between them, in vblanks of the
 //    display's refresh period, are what the player sees.
-// Both extensions are enabled only when frame generation is requested and the device has them.
+// Both extensions are enabled only when frame generation is requested at start and the device has them.
 namespace Libs::Graphics {
 
 class CommandScheduler;
@@ -42,6 +42,8 @@ public:
 	// Present thread. The present ID for the next present on `swapchain` (0: none), and its outcome.
 	[[nodiscard]] uint64_t NextId();
 	void     Presented(vk::SwapchainKHR swapchain, uint64_t id, bool generated);
+	// Present thread. Every present so far is on the screen (or given up); at once without VK_KHR_present_wait.
+	void     WaitShown();
 	// Before `swapchain` is destroyed: no wait on it is in progress or queued afterwards.
 	void     Forget(vk::SwapchainKHR swapchain);
 	// Present thread, once per rendered frame: collects finished spans and prints the line.

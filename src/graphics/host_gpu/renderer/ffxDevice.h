@@ -22,8 +22,8 @@ class Device {
 public:
 	Device() = delete;
 
-	// Whether an FSR effect is asked for (Config::GetFsrOptions).
-	[[nodiscard]] static bool Requested();
+	// Whether an FSR effect is on: upscaling (Config::GetFsrOptions) or frame generation (FrameGenSwitch).
+	[[nodiscard]] static bool InUse();
 
 	// Right after vkCreateDevice, then once the device is ready.
 	static void OnDeviceCreated(VkPhysicalDevice physical_device, const VkDeviceCreateInfo& info);

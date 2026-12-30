@@ -40,9 +40,6 @@ bool PresentTiming::WantExtensions(bool has_present_id, bool has_present_wait) {
 
 PresentTiming::PresentTiming(vk::PhysicalDevice physical_device, vk::Device device, bool present_wait_enabled)
     : device(device) {
-	if (!Fsr::FrameGenRequested()) {
-		return;
-	}
 	period_ns = physical_device.getProperties().limits.timestampPeriod;
 	vk::QueryPoolCreateInfo info {};
 	info.queryType  = vk::QueryType::eTimestamp;
@@ -77,7 +74,7 @@ PresentTiming::~PresentTiming() {
 }
 
 void PresentTiming::Begin(vk::CommandBuffer command, Span span) {
-	if (!pool || open_span != Span::Count) {
+	if (!Fsr::FrameGenActive() || !pool || open_span != Span::Count) {
 		return;
 	}
 	// A slot is reused only after its span was collected; skip timing while all are in flight.
@@ -109,7 +106,7 @@ void PresentTiming::Submitted(uint64_t tick) {
 }
 
 uint64_t PresentTiming::NextId() {
-	return wait_for_present != nullptr ? ++next_id : 0;
+	return Fsr::FrameGenActive() && wait_for_present != nullptr ? ++next_id : 0;
 }
 
 void PresentTiming::Presented(vk::SwapchainKHR swapchain, uint64_t id, bool generated) {
@@ -121,6 +118,11 @@ void PresentTiming::Presented(vk::SwapchainKHR swapchain, uint64_t id, bool gene
 		queue.push_back({swapchain, id, generated});
 	}
 	changed.notify_all();
+}
+
+void PresentTiming::WaitShown() {
+	std::unique_lock lock(mutex);
+	changed.wait(lock, [&] { return queue.empty() && waiting_on == nullptr; });
 }
 
 void PresentTiming::Forget(vk::SwapchainKHR swapchain) {
@@ -211,14 +213,21 @@ void PresentTiming::Collect(CommandScheduler& scheduler, double refresh_hz) {
 	};
 	const auto& generate = gpu_ms[static_cast<size_t>(Span::Generate)];
 	const auto& present  = gpu_ms[static_cast<size_t>(Span::Present)];
+	// The device got VK_KHR_present_wait only if frame generation was on at start.
+	const auto shown_text =
+	    wait_for_present == nullptr
+	        ? std::string("display times missing (frame generation was off at start, or no VK_KHR_present_wait)")
+	        : fmt::sprintf("shown %zu (%.1f/s), shown interval mean %.2f ms, sd %.2f, p50 %.2f, p99 %.2f | on screen for "
+	                       "1/2/3+ vblanks: generated %s, real %s",
+	                       times.size(), static_cast<double>(times.size()) / seconds, mean, sd, Percentile(intervals, 0.5),
+	                       Percentile(intervals, 0.99), vblank_text(generated_vblanks).c_str(),
+	                       vblank_text(real_vblanks).c_str());
 	Log::WriteToConsoleAndLog(fmt::sprintf(
-	    "Present 10s: %.1f rendered/s, shown %zu (%.1f/s), shown interval mean %.2f ms, sd %.2f, p50 %.2f, p99 "
-	    "%.2f | on screen for 1/2/3+ vblanks: generated %s, real %s | presenter GPU ms: generate p50 %.2f p99 %.2f (%zu), "
-	    "present p50 %.2f p99 %.2f (%zu)\n",
-	    static_cast<double>(rendered) / seconds, times.size(), static_cast<double>(times.size()) / seconds, mean, sd,
-	    Percentile(intervals, 0.5), Percentile(intervals, 0.99), vblank_text(generated_vblanks).c_str(),
-	    vblank_text(real_vblanks).c_str(), Percentile(generate, 0.5), Percentile(generate, 0.99), generate.size(),
-	    Percentile(present, 0.5), Percentile(present, 0.99), present.size()));
+	    "Present 10s: %.1f rendered/s, %s | presenter GPU ms: generate p50 %.2f p99 %.2f (%zu), present p50 %.2f p99 %.2f "
+	    "(%zu)\n",
+	    static_cast<double>(rendered) / seconds, shown_text.c_str(), Percentile(generate, 0.5),
+	    Percentile(generate, 0.99), generate.size(), Percentile(present, 0.5), Percentile(present, 0.99),
+	    present.size()));
 	rendered = 0;
 	for (auto& values: gpu_ms) {
 		values.clear();

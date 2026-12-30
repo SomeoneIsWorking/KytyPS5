@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSR_H_
 
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/frameGenSwitch.h"
 
 #include <cstdint>
 #include <vulkan/vulkan_core.h>
@@ -10,8 +11,9 @@
 // renderer (3rdparty/FidelityFX-SDK, our fork; KYTY_FFX) and called directly: no runtime library is
 // loaded and AMD's frame-interpolation swapchain is not used.
 //
-// Config::FsrOptions::frame_generation (ASTROHYBRID_FSRFG=1; off with ASTROHYBRID_DLSSG=1): one
-// generated frame per rendered frame, on Kyty's own swapchain.
+// FrameGenSwitch (ASTROHYBRID_FSRFG=1 at start, off with ASTROHYBRID_DLSSG=1; the game's options menu
+// later): one generated frame per rendered frame, on Kyty's own swapchain. Off, it holds only its
+// small copies of the inputs, and the device is the same either way.
 //  - The frame hooks are DLSS-G's (frameGen.h forwards them here): the camera from the game's
 //    per-view constants (ffxCamera.h), and at the game's temporal upscale pass the depth and motion
 //    vectors, copied into a small ring of images (fsrInputs.h).
@@ -21,7 +23,7 @@
 //    image of the size the picture is presented at (a game frame of another size is first scaled to
 //    it, as its present would; one already at that size is used as it is) in the frame's format
 //    with storage usage. The presenter queues that image and then the game frame on a FIFO
-//    swapchain (FIFO whenever frame generation is asked for): each is shown for one vblank and the
+//    swapchain (FIFO while frame generation is on): each is shown for one vblank and the
 //    full queue holds the next flip, so 30 rendered frames fill 60 Hz evenly.
 //  - The whole composited frame is interpolated, HUD included: no HUD-less input, so world-anchored
 //    UI moves with the world in generated frames instead of being held from the real frame.
@@ -35,8 +37,8 @@ namespace Libs::Graphics::Fsr {
 
 [[nodiscard]] bool FrameGenRequested();
 
-// After Ffx::Device::OnDeviceReady.
-void OnDeviceReady();
+// Present thread: what FrameGenSwitch::Follow does. Off: the commands that generated are complete.
+bool ChangeFrameGen(bool on);
 
 // Frame generation (frameGen.h forwards these when FrameGenRequested()).
 [[nodiscard]] bool     FrameGenActive();

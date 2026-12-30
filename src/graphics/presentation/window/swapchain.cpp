@@ -285,6 +285,8 @@ public:
 	void                 Recreate(bool surface_lost = false);
 	/// Returns true when the swapchain must be recreated before the next present.
 	[[nodiscard]] bool   NeedsResize() const;
+	/// The present mode asked for is another than at the last Create.
+	[[nodiscard]] bool   NeedsPresentMode() const { return m_handle != nullptr && m_mode != WantedMode(); }
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
@@ -309,6 +311,10 @@ public:
 
 private:
 	vk::SurfaceFormatKHR SelectFormat();
+	// Frame generation shows two images per rendered frame, one vblank each: only FIFO keeps both.
+	static Config::PresentMode WantedMode() {
+		return Fsr::FrameGenRequested() ? Config::PresentMode::Fifo : Config::GetPresentMode();
+	}
 	/// Destroys the swapchain Vulkan objects and resets all members.
 	void Destroy();
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
@@ -317,6 +323,7 @@ private:
 	PresentTiming&   m_timing;
 	vk::SwapchainKHR m_handle = nullptr;
 	vk::Format       m_format = vk::Format::eUndefined;
+	Config::PresentMode m_mode = Config::PresentMode::Fifo; // asked for at Create
 	std::atomic_bool m_hdr_supported {false};
 	bool             m_hdr_requested = false;
 	bool             m_hdr_active    = false;
@@ -395,14 +402,7 @@ struct Presenter::Impl {
 	}
 	~Impl() {
 		present_scheduler.Wait(present_scheduler.CurrentTick() - 1);
-		for (auto* set: {&generated, &scaled}) {
-			for (auto& frame: *set) {
-				window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
-				if (frame.image.image != nullptr) {
-					window.graphic_ctx.DeleteImage(frame.image);
-				}
-			}
-		}
+		FreeGenerated();
 		scale_filter.Release(window.graphic_ctx.device);
 	}
 	KYTY_CLASS_NO_COPY(Impl);
@@ -419,6 +419,21 @@ struct Presenter::Impl {
 		Frame* real      = nullptr;
 	};
 	Generated GenerateFrame();
+	// Between two game frames: frame generation goes on or off as asked.
+	void FollowFrameGenSwitch();
+	// Nothing on the graphics chip uses them any more.
+	void FreeGenerated() {
+		for (auto* set: {&generated, &scaled}) {
+			for (auto& frame: *set) {
+				window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
+				if (frame.image.image != nullptr) {
+					window.graphic_ctx.DeleteImage(frame.image);
+				}
+				frame.view         = nullptr;
+				frame.present_tick = 0;
+			}
+		}
+	}
 	// `source` over all of `target`, filtered as the present would draw it (drawn when `target` is
 	// drawable, else blitted).
 	void ScaleFrame(vk::CommandBuffer command, Frame& source, Frame& target);
@@ -584,9 +599,8 @@ void Swapchain::Create() {
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
-	// Frame generation shows two images per rendered frame, one vblank each: only FIFO keeps both.
-	const auto mode = Fsr::FrameGenRequested() ? Config::PresentMode::Fifo : Config::GetPresentMode();
-	switch (mode) {
+	m_mode = WantedMode();
+	switch (m_mode) {
 		case Config::PresentMode::Mailbox:
 			create_info.presentMode = vk::PresentModeKHR::eMailbox;
 			break;
@@ -1497,6 +1511,7 @@ void Presenter::Impl::PresentHidden() {
 
 void Presenter::Impl::Present() {
 	KYTY_PROFILER_FUNCTION();
+	FollowFrameGenSwitch();
 	if (window.hidden_for_tools) {
 		PresentHidden();
 		return;
@@ -1508,6 +1523,16 @@ void Presenter::Impl::Present() {
 		return;
 	}
 	(void)PresentSource(layers[0].frame);
+}
+
+void Presenter::Impl::FollowFrameGenSwitch() {
+	(void)Fsr::FrameGenSwitch::Follow([this](bool on) {
+		if (!on) {
+			present_scheduler.Wait(present_scheduler.CurrentTick() - 1);
+			FreeGenerated();
+		}
+		return Fsr::ChangeFrameGen(on);
+	});
 }
 
 const Presenter::Impl::GenerateSupport& Presenter::Impl::SupportFor(vk::Format format) {
@@ -1642,6 +1667,9 @@ bool Presenter::Impl::PresentSource(Frame* source) {
 	const bool hdr_changed = source != nullptr && !source->blank && swapchain.SetHdr(source->hdr);
 	// Some window systems keep presenting an old swapchain after a resize.
 	if (hdr_changed || swapchain.NeedsResize()) {
+		RecoverSwapchain(Swapchain::Status::Recreate);
+	} else if (swapchain.NeedsPresentMode()) {
+		timing.WaitShown(); // the queue of generated and game frames
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
 	if (swapchain.IsMinimized()) {

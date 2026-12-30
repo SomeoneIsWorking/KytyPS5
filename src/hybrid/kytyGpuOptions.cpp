@@ -1,5 +1,6 @@
 #include "hybrid/kytyGpuOptions.h"
 
+#include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/presentation/window/fullscreen.h"
 #include "hybrid/padMotionRelay.h"
 
@@ -31,6 +32,7 @@ extern "C" int KytyGpuSetOption(uint32_t option, uint32_t value) {
 	switch (option) {
 		case KYTY_GPU_OPTION_MOTION_CONTROLS: Hybrid::PadMotionRelay::Enable(value != 0); return 1;
 		case KYTY_GPU_OPTION_FULLSCREEN: Libs::Graphics::Fullscreen::Request(value != 0); return 1;
+		case KYTY_GPU_OPTION_FRAME_GENERATION: return Libs::Graphics::Fsr::FrameGenSwitch::Request(value != 0) ? 1 : 0;
 		default: return 0;
 	}
 }

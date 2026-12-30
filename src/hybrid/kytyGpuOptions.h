@@ -10,10 +10,11 @@
 extern "C" {
 #endif
 
-#define KYTY_GPU_OPTION_MOTION_CONTROLS 1u /* 0 or 1 */
-#define KYTY_GPU_OPTION_FULLSCREEN      2u /* 0 or 1 */
+#define KYTY_GPU_OPTION_MOTION_CONTROLS  1u /* 0 or 1 */
+#define KYTY_GPU_OPTION_FULLSCREEN       2u /* 0 or 1 */
+#define KYTY_GPU_OPTION_FRAME_GENERATION 3u /* 0 or 1; not with DLSS-G or the low latency mode */
 
-/* Any thread. 0 for an option this renderer does not have, else 1. */
+/* Any thread. 0 for an option this renderer does not have or cannot change now, else 1. */
 __attribute__((visibility("default"))) int KytyGpuSetOption(uint32_t option, uint32_t value);
 
 /* Called on the window's thread when the player changes an option past KytyGpuSetOption (F11, Alt+Enter,

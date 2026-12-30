@@ -26,7 +26,7 @@ public:
 } // namespace
 
 bool Camera::Wanted() {
-	return Device::Requested() && CameraRecord::wanted.load(std::memory_order_acquire);
+	return Device::InUse() && CameraRecord::wanted.load(std::memory_order_acquire);
 }
 
 void Camera::Set(const float* constants) {

@@ -20,13 +20,14 @@
 namespace Libs::Graphics::Fsr {
 
 bool FrameGenRequested() {
-	return Config::GetFsrOptions().frame_generation;
+	return FrameGenSwitch::Requested();
 }
 
 #if !KYTY_FFX
 
-void OnDeviceReady() {
-	Log::WriteToConsoleAndLog(fmt::sprintf("FSR FG: %s\n", FrameGenRequested() ? "not built in (KYTY_FFX)" : "off"));
+bool ChangeFrameGen(bool) {
+	Log::WriteToConsoleAndLog("FSR FG: not built in (KYTY_FFX)\n");
+	return false;
 }
 bool FrameGenActive() {
 	return false;
@@ -73,7 +74,6 @@ inline constexpr uint32_t RETIRE_GENERATIONS = 2; // the presenter's output pair
 
 class FrameGeneration {
 public:
-	inline static std::atomic<bool>     active {false};
 	inline static std::atomic<uint64_t> cp_frame {0};
 	inline static std::atomic<double>   shown_ratio {1.0};
 	// Present thread (mutex).
@@ -171,11 +171,23 @@ public:
 		if (current.context == nullptr || failures == descriptor_failures) {
 			return false;
 		}
-		active.store(false, std::memory_order_release);
+		FrameGenSwitch::Fail();
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "FSR FG: %u descriptor set allocation(s) failed while running; frame generation off\n",
 		    failures - descriptor_failures));
 		return true;
+	}
+
+	static void Free() {
+		for (auto& old: retired) {
+			(void)ffxDestroyContext(&old.context, nullptr);
+		}
+		retired.clear();
+		if (current.context != nullptr) {
+			(void)ffxDestroyContext(&current.context, nullptr);
+		}
+		current = {};
+		failed  = false;
 	}
 
 	static void NoteShown(double shown) {
@@ -186,10 +198,16 @@ public:
 
 } // namespace
 
-void OnDeviceReady() {
-	if (!FrameGenRequested()) {
-		return;
+bool ChangeFrameGen(bool on) {
+	std::scoped_lock lock(FrameGeneration::mutex);
+	if (!on) {
+		PresentStats::Finish();
+		FrameGeneration::Free();
+		Log::WriteToConsoleAndLog("FSR FG: frame generation off\n");
+		return true;
 	}
+	// The copies of before it was last off are of an old picture.
+	FrameInputs::Forget();
 	const auto&                 options = Config::GetFsrOptions();
 	ffxConfigureDescGlobalDebug debug {};
 	debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
@@ -198,16 +216,16 @@ void OnDeviceReady() {
 	debug.debugLevel  = options.frame_generation_debug ? FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE
 	                                                   : FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
 	(void)ffxConfigure(nullptr, &debug.header);
-	FrameGeneration::active.store(true, std::memory_order_release);
 	Log::WriteToConsoleAndLog(fmt::sprintf(
 	    "FSR FG: frame generation on (FSR frame generation API %u.%u.%u built in, depth inverted %d, jitter sign %+.0f, "
 	    "%zu device extensions)\n",
 	    FFX_FRAMEGENERATION_VERSION_MAJOR, FFX_FRAMEGENERATION_VERSION_MINOR, FFX_FRAMEGENERATION_VERSION_PATCH,
 	    options.depth_inverted ? 1 : 0, options.jitter_sign, Ffx::Device::EnabledExtensionCount()));
+	return true;
 }
 
 bool FrameGenActive() {
-	return FrameGeneration::active.load(std::memory_order_acquire);
+	return FrameGenSwitch::Active();
 }
 
 void RenderSubmitted(uint64_t frame) {

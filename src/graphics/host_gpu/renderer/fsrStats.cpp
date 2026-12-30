@@ -50,13 +50,6 @@ double Percentile(std::vector<double>& values, double fraction) {
 // Under StatsRecord::mutex.
 void Summary(int64_t now) {
 	using S = StatsRecord;
-	if (S::print_ns == 0) {
-		S::print_ns = now;
-		return;
-	}
-	if (now - S::print_ns < SUMMARY_NS) {
-		return;
-	}
 	const double seconds = static_cast<double>(now - S::print_ns) / 1e9;
 	S::print_ns          = now;
 	std::string skipped;
@@ -82,11 +75,11 @@ void Summary(int64_t now) {
 	uint64_t     used = 0, budget = 0;
 	Ffx::Device::VideoMemory(used, budget);
 	Log::WriteToConsoleAndLog(fmt::sprintf(
-	    "FSR FG 10s: %llu presents (%.1f/s), %llu rendered (%.1f/s), %llu generated | not generated:%s | present "
+	    "FSR FG %.0fs: %llu presents (%.1f/s), %llu rendered (%.1f/s), %llu generated | not generated:%s | present "
 	    "interval mean %.2f ms, sd %.2f, p50 %.2f, p99 %.2f, min %.2f, max %.2f | inputs %llu, %ux%u, jitter %.3f %.3f "
 	    "px, frame %.1f ms, camera near %.3f far %.1f vfov %.1f deg | FSR descriptor sets %u | video memory %llu of "
 	    "%llu MiB\n",
-	    static_cast<unsigned long long>(S::presents), static_cast<double>(S::presents) / seconds,
+	    seconds, static_cast<unsigned long long>(S::presents), static_cast<double>(S::presents) / seconds,
 	    static_cast<unsigned long long>(S::real), static_cast<double>(S::real) / seconds,
 	    static_cast<unsigned long long>(S::generated), skipped.empty() ? std::string(" none") : skipped, mean / 1e6,
 	    std::sqrt(variance) / 1e6, p50 / 1e6, p99 / 1e6, minimum / 1e6, maximum / 1e6,
@@ -109,7 +102,19 @@ void PresentStats::PresentEnd() {
 	}
 	StatsRecord::present_ns = now;
 	StatsRecord::presents++;
-	Summary(now);
+	if (StatsRecord::print_ns == 0) {
+		StatsRecord::print_ns = now;
+	} else if (now - StatsRecord::print_ns >= SUMMARY_NS) {
+		Summary(now);
+	}
+}
+
+void PresentStats::Finish() {
+	std::scoped_lock lock(StatsRecord::mutex);
+	if (StatsRecord::print_ns != 0) {
+		Summary(NowNs());
+	}
+	StatsRecord::print_ns = StatsRecord::present_ns = 0;
 }
 
 void PresentStats::Rendered() {

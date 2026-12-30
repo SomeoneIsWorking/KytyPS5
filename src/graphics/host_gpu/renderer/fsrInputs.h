@@ -37,6 +37,8 @@ public:
 	                const FrameGen::ImageInput& motion, const float jitter_uv[2], uint32_t width, uint32_t height);
 	// The inputs of `frame`, if its slot still holds them.
 	[[nodiscard]] static std::optional<FrameInput> Find(uint64_t frame);
+	// No frame of before is found any more.
+	static void Forget();
 	// Frames tagged since the previous call.
 	[[nodiscard]] static uint64_t TakeTagCount();
 };

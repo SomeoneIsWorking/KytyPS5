@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/renderer/ffxCamera.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
@@ -216,6 +217,7 @@ bool WantExtensions(bool has_low_latency2, bool has_present_id) {
 		            has_low_latency2 ? 1 : 0, has_present_id ? 1 : 0);
 		return false;
 	}
+	Fsr::FrameGenSwitch::TakenOver();
 	return true;
 }
 

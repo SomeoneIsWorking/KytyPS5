@@ -1,6 +1,7 @@
 // Options changed while the game runs (hybrid/kytyGpuOptions.h): the motion sensors switched while the
 // relay reads the pad, and the window's fullscreen state between the options menu, F11 and the desktop.
 
+#include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/presentation/window/fullscreen.h"
 #include "hybrid/kytyGpuOptions.h"
 #include "hybrid/padMotionRelay.h"
@@ -130,12 +131,47 @@ void FullscreenState() {
 	Check(Window::asked.empty(), "a window that is gone is left alone");
 }
 
+// The present thread's side of the switch, a frame at a time while the menu's row changes.
+void FrameGeneration() {
+	using Switch       = Libs::Graphics::Fsr::FrameGenSwitch;
+	const auto request = [](uint32_t value) { return KytyGpuSetOption(KYTY_GPU_OPTION_FRAME_GENERATION, value) == 1; };
+	std::vector<bool> changes;
+	bool              can_generate = true;
+	const auto        frame        = [&] {
+		(void)Switch::Follow([&](bool on) {
+			Check(!Switch::Active(), "no frame is made while it changes over");
+			changes.push_back(on);
+			return !on || can_generate;
+		});
+		return Switch::Active();
+	};
+	Check(!frame() && changes.empty(), "off at start");
+	Check(request(1) && !Switch::Active(), "a frame being shown is left alone");
+	Check(frame() && frame() && changes == std::vector<bool> {true}, "on from the next, set up once");
+	(void)request(0);
+	Check(!frame() && !frame() && changes == std::vector<bool>({true, false}), "and off");
+	(void)request(1);
+	(void)request(0);
+	Check(!frame() && changes.size() == 2, "there and back between two frames is nothing");
+
+	(void)request(1);
+	(void)frame();
+	Switch::Fail();
+	Check(!frame() && !Switch::Requested(), "failed, it stays off");
+	can_generate = false;
+	(void)request(1);
+	Check(!frame() && !Switch::Requested(), "so does one that cannot be set up");
+	Switch::TakenOver();
+	Check(!request(1) && !Switch::Requested(), "DLSS-G keeps its presents");
+}
+
 } // namespace
 
 int main() {
 	MotionSensors(true);
 	MotionSensors(false);
 	FullscreenState();
+	FrameGeneration();
 	Check(KytyGpuSetOption(999, 1) == 0, "an option the renderer does not have");
 	std::printf("LiveOptionTests: passed\n");
 	return 0;

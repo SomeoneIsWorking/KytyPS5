@@ -145,6 +145,14 @@ std::optional<FrameInput> FrameInputs::Find(uint64_t frame) {
 	return slot.input;
 }
 
+void FrameInputs::Forget() {
+	std::scoped_lock lock(InputRecord::mutex);
+	for (auto& slot: InputRecord::slots) {
+		slot.valid = false;
+	}
+	InputRecord::tag_ns = 0;
+}
+
 uint64_t FrameInputs::TakeTagCount() {
 	return InputRecord::tags.exchange(0, std::memory_order_relaxed);
 }

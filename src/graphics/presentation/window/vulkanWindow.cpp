@@ -2439,7 +2439,6 @@ void WindowContext::CreateVulkan() {
 	// FSR (renderer/ffxDevice.h, fsr.h).
 	Ffx::Device::OnDeviceReady(static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
 	                           static_cast<VkDevice>(graphic_ctx.device));
-	Fsr::OnDeviceReady();
 	if (graphic_ctx.gpu_breadcrumbs_requested) {
 		GpuBreadcrumbs::Initialize(graphic_ctx, graphic_ctx.device_coherent_memory_enabled);
 	}

@@ -3,6 +3,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/ffxDeviceFunctions.h"
+#include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstring>
@@ -99,15 +100,11 @@ bool PrepareStaging(VkDeviceSize size) {
 
 } // namespace
 
-bool Device::Requested() {
-	const auto& options = Config::GetFsrOptions();
-	return options.frame_generation || options.upscale;
+bool Device::InUse() {
+	return Fsr::FrameGenSwitch::Requested() || Config::GetFsrOptions().upscale;
 }
 
 void Device::OnDeviceCreated(VkPhysicalDevice, const VkDeviceCreateInfo& info) {
-	if (!Requested()) {
-		return;
-	}
 	auto& e = DeviceRecord::enabled;
 	for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
 		e.extension_names.emplace_back(info.ppEnabledExtensionNames[i]);
