@@ -661,6 +661,9 @@ private:
 						break;
 					}
 					case Record::Done:
+						if (m_options.on_frame) {
+							m_options.on_frame(m_result.frames);
+						}
 						(void)Gen5::AgcSuspendPoint();
 						m_result.frames++;
 						break;

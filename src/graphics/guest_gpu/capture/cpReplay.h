@@ -14,6 +14,7 @@
 // when the game wrote it.
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace Libs::Graphics::CpCapture {
@@ -24,6 +25,7 @@ struct ReplayOptions {
 	std::string directory;  // the capture
 	std::string output;     // frames.csv goes here
 	Feed        feed = Feed::Free;
+	std::function<void(uint32_t frame)> on_frame; // before each frame boundary, on the feeding thread
 };
 
 struct ReplayResult {

@@ -11,6 +11,8 @@ class Presenter;
 [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
 void                     WindowRun();
 void                     WindowShutdown();
+// Frames shown since the start, or made in their place while the window is hidden for tools.
+[[nodiscard]] uint64_t   WindowPresentedFrames();
 
 } // namespace Libs::Graphics
 

@@ -1131,6 +1131,10 @@ void WindowRun() {
 	g_window->render_context->GetPipelineCache().Save();
 }
 
+uint64_t WindowPresentedFrames() {
+	return g_window != nullptr ? g_window->loop.presented_frames.load(std::memory_order_relaxed) : 0;
+}
+
 void WindowShutdown() {
 	if (g_window != nullptr) {
 		Fullscreen::Detach();
