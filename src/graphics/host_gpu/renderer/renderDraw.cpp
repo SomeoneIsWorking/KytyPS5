@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/xess.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsrUpscale.h"
+#include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
@@ -4426,7 +4427,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// attachments by colour target, and the game's temporal upscale replaced by DLSS, FSR or XeSS
 	// (one of them, in that order). A replaced draw records nothing else; like a skipped one
 	// (KYTY_PIPELINE_SKIP below) no run record may be continued across it.
-	if (Dlss::Requested() || FrameGen::Requested() || Fsr::UpscaleRequested() || Xess::Requested())
+	if (Dlss::Requested() || FrameGen::Requested() || Fsr::UpscaleSwitch::Wanted() || Xess::Requested())
 	    [[unlikely]] {
 		NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
 		                state.depth_info.image_id);
@@ -4436,9 +4437,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		if (state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
 		    ((Dlss::Requested() && TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
-		     (!Dlss::Requested() && Fsr::UpscaleRequested() &&
+		     (!Dlss::Requested() && Fsr::UpscaleSwitch::Wanted() &&
 		      TryFsrUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
-		     (!Dlss::Requested() && !Fsr::UpscaleRequested() && Xess::Requested() &&
+		     (!Dlss::Requested() && !Fsr::UpscaleSwitch::Wanted() && Xess::Requested() &&
 		      TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
 			m_run.valid        = false;
 			m_run_active       = false;

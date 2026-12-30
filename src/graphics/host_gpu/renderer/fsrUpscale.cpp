@@ -18,15 +18,12 @@
 
 namespace Libs::Graphics::Fsr {
 
-bool UpscaleRequested() {
-	return Config::GetFsrOptions().upscale;
-}
-
 #if !KYTY_FFX
 
 bool Upscaler::Upscale(VkCommandBuffer, const UpscaleInput&, const Defer&) {
 	return false;
 }
+void Upscaler::Release(const Defer&) {}
 UpscaleReport Upscaler::Last() {
 	return {};
 }
@@ -82,16 +79,9 @@ public:
 		if (depth != VK_NULL_HANDLE && depth_width >= width && depth_height >= height) {
 			return true;
 		}
-		if (depth != VK_NULL_HANDLE) {
-			defer([device = Ffx::Device::Handle(), image = depth, memory = depth_memory]() {
-				VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage(device, image, nullptr);
-				VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
-			});
-		}
 		const uint32_t image_width  = std::max(width, depth_width);
 		const uint32_t image_height = std::max(height, depth_height);
-		depth                       = VK_NULL_HANDLE;
-		depth_width = depth_height = 0;
+		RetireDepth(defer);
 		if (!Ffx::Device::CreateImage(VK_FORMAT_R32_SFLOAT, image_width, image_height, depth, depth_memory)) {
 			depth = VK_NULL_HANDLE;
 			Log::WriteToConsoleAndLog(
@@ -101,6 +91,17 @@ public:
 		depth_width  = image_width;
 		depth_height = image_height;
 		return true;
+	}
+
+	static void RetireDepth(const Defer& defer) {
+		if (depth != VK_NULL_HANDLE) {
+			defer([device = Ffx::Device::Handle(), image = depth, memory = depth_memory]() {
+				VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage(device, image, nullptr);
+				VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
+			});
+		}
+		depth       = VK_NULL_HANDLE;
+		depth_width = depth_height = 0;
 	}
 
 	static void Retire(Slot& slot, const Defer& defer) {
@@ -261,6 +262,18 @@ bool Upscaler::Upscale(VkCommandBuffer cmd, const UpscaleInput& in, const Defer&
 	}
 	S::report = {true, in.render_width, in.render_height, in.output.width, in.output.height, {jitter[0], jitter[1]}};
 	return true;
+}
+
+void Upscaler::Release(const Defer& defer) {
+	using S = UpscaleState;
+	if (std::ranges::none_of(S::slots, [](const Slot& slot) { return slot.context != nullptr; })) {
+		return;
+	}
+	for (auto& slot: S::slots) {
+		S::Retire(slot, defer);
+	}
+	S::RetireDepth(defer);
+	Log::WriteToConsoleAndLog("FSR: upscaling is off, its memory is freed\n");
 }
 
 UpscaleReport Upscaler::Last() {

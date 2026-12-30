@@ -12,7 +12,7 @@
 // AMD FSR 3.1 upscaling in place of the game's temporal upscale pass (TaaLite, dlss.h), built from
 // source with the renderer (3rdparty/FidelityFX-SDK, KYTY_FFX) and called directly.
 //
-// Config::FsrOptions::upscale (ASTROHYBRID_FSR=1; DLSS wins when both are asked for): at the pass
+// UpscaleSwitch (ASTROHYBRID_FSR=1 at start, the game's options menu later; DLSS keeps the pass): at the pass
 // (fsr.inc, RenderExecutor::TryFsrUpscale) FSR reads the pass's colour, the G-buffer depth (as an R32F
 // copy) and motion vectors, and writes the pass's output target; the game's pass is not drawn. The
 // output stays the pass's (2432x1368); the final output pass scales it to the screen and composites
@@ -27,8 +27,6 @@
 //  - A descriptor set FSR cannot allocate turns upscaling off; the game's pass runs from then on.
 // Config::FsrOptions::sharpness (ASTROHYBRID_FSR_SHARPNESS=0..1, default 0: no RCAS).
 namespace Libs::Graphics::Fsr {
-
-[[nodiscard]] bool UpscaleRequested();
 
 struct UpscaleInput {
 	FrameGen::ImageInput color;  // SHADER_READ_ONLY_OPTIMAL
@@ -57,6 +55,8 @@ public:
 
 	// Render thread. True: the upscale is recorded into `cmd` and the output written.
 	static bool                        Upscale(VkCommandBuffer cmd, const UpscaleInput& input, const Defer& defer);
+	// Render thread, with upscaling off: the contexts and the depth copy go once the commands using them completed.
+	static void                        Release(const Defer& defer);
 	[[nodiscard]] static UpscaleReport Last();
 };
 

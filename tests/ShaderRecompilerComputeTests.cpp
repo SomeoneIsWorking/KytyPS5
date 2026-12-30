@@ -515,6 +515,10 @@ struct TextureCacheTestAccess {
     cache.m_pressure_gc_enabled = true;
   }
 
+  static uint64_t RegisteredBytes(const TextureCache &cache) {
+    return cache.m_registered_image_memory;
+  }
+
   static uint64_t PendingRetirementBytes(const TextureCache &cache) {
     return cache.m_pressure_retirement_bytes;
   }
@@ -25498,6 +25502,118 @@ public:
     RenderExecutorTestAccess::DestroyDescriptorPipelines(executor, descriptor_pipelines);
     std::printf("[gpu]     %-32s ok (%s)\n", name,
                 DepthLayoutStableEnabled() ? "stable" : "per-draw");
+  }
+
+  // The player changes the render size or FSR (KytyGpuUpscaleFrom): each size has its own render targets
+  // in the same guest memory. Images of sizes no longer drawn must not pile up with the changes.
+  void CheckRenderSizeChanges() {
+    constexpr const char *name = "RenderSizeChanges";
+    constexpr uintptr_t base = 0x0000000210000000ull;
+    constexpr uint64_t allocation_size = 0x8000000;
+    constexpr uint64_t allocation_alignment = 0x200000;
+    EnsureRuntimeContext();
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed mapping failed");
+
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, allocation_size);
+    auto &cache = context.GetTextureCache();
+
+    // Six targets of the render size and three of the post-processing's, one after the other.
+    const auto targets = [&](vk::Extent2D render, vk::Extent2D post) {
+      constexpr auto tile = Prospero::TileMode::kRenderTarget;
+      std::vector<ImageDesc> result;
+      uint64_t at = 0;
+      for (uint32_t i = 0; i < 9; ++i) {
+        const auto size = i < 6 ? render : post;
+        const bool wide = i % 3 == 0;
+        const auto format = wide ? Prospero::BufferFormat::k16_16_16_16Float
+                                 : Prospero::BufferFormat::k8_8_8_8UNorm;
+        const uint32_t pitch = TileGetTexturePitch(format, size.width, tile);
+        TileSizeAlign total{};
+        TileSizeOffset mip{};
+        TilePaddedSize padded{};
+        TileGetTextureSize(format, size.width, size.height, 1, tile, &total, &mip, &padded);
+        at = (at + 0xffff) & ~uint64_t{0xffff};
+        ImageDesc desc{};
+        desc.type = BindingType::RenderTarget;
+        desc.info.data = {base + at, total.size};
+        desc.info.pixel_format =
+            wide ? vk::Format::eR16G16B16A16Sfloat : vk::Format::eR8G8B8A8Unorm;
+        desc.info.guest_format = format;
+        desc.info.type = Prospero::ImageType::kColor2D;
+        desc.info.extent = {size.width, size.height, 1};
+        desc.info.resources = {1, 1};
+        desc.info.pitch = pitch;
+        desc.info.bytes_per_block = wide ? 8 : 4;
+        desc.info.samples = 1;
+        desc.info.tile_mode = tile;
+        desc.info.mip_layout[0] = {mip.offset, mip.size, pitch, size.height};
+        desc.view_info.format = desc.info.pixel_format;
+        desc.view_info.type = vk::ImageViewType::e2D;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+        result.push_back(desc);
+        at += total.size;
+      }
+      Require(name, "layout", at <= allocation_size, "the targets exceed their memory");
+      return result;
+    };
+    // A third of the game's sizes, with and without the post-processing at 4K.
+    std::vector<std::vector<ImageDesc>> sizes;
+    for (const vk::Extent2D render : {vk::Extent2D{640, 360}, {534, 300}, {427, 240}}) {
+      sizes.push_back(targets(render, {811, 456}));
+      sizes.push_back(targets(render, {1280, 720}));
+    }
+
+    constexpr uint32_t kChanges = 24;
+    std::vector<uint64_t> held;
+    for (uint32_t change = 0; change < kChanges; ++change) {
+      for (uint32_t frame = 0; frame < 12; ++frame) {
+        for (auto desc : sizes[change % sizes.size()]) {
+          const auto id = cache.FindImage(TextureCacheTestAccess::Target(cache), desc);
+          (void)cache.FindRenderTarget(id, desc);
+          cache.MarkGpuWritten(id);
+        }
+        for (uint32_t submit = 0; submit < 6; ++submit) {
+          scheduler.Flush();
+          OnGpuThread(context, [&] { cache.RunGarbageCollector(); });
+        }
+        cache.AdvanceFrame();
+      }
+      held.push_back(TextureCacheTestAccess::RegisteredBytes(cache));
+    }
+    scheduler.Finish();
+    const auto last_round = std::max_element(held.end() - sizes.size(), held.end());
+    const auto round_before =
+        std::max_element(held.end() - 2 * sizes.size(), held.end() - sizes.size());
+    std::string text;
+    for (const auto bytes : held) {
+      text += " " + std::to_string(bytes >> 20u);
+    }
+    std::printf("[gpu]     %s: MiB of images after each change:%s\n", name, text.c_str());
+    Require(name, "memory levels off", *last_round <= *round_before,
+            "images of sizes no longer drawn pile up");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // KYTY_UPLOAD_DMA: CPU-dirty buffer uploads staged through the transfer queue reach the cache
@@ -60582,6 +60698,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--tiler-scratch-hold-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckTilerScratchHold();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--render-size-changes-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRenderSizeChanges();
     return 0;
   }
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

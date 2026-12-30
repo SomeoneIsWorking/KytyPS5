@@ -30,7 +30,6 @@ enum class PresentMode { Fifo, Mailbox, Immediate };
 
 // AMD FSR 3.1 (renderer/fsr.h, renderer/fsrUpscale.h); read from the environment by the hybrid bridge.
 struct FsrOptions {
-	bool  upscale                = false; // ASTROHYBRID_FSR=1, unless ASTROHYBRID_DLSS=1
 	float sharpness              = 0.0f;  // ASTROHYBRID_FSR_SHARPNESS, 0..1
 	bool  frame_generation_debug = false; // ASTROHYBRID_FSRFG_DEBUG=1: FSR's debug view and checks
 	bool  depth_inverted         = false; // ASTROHYBRID_FSR_DEPTH_INVERTED, else ASTROHYBRID_DLSS_DEPTH_INVERTED

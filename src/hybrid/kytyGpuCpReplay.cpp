@@ -13,11 +13,21 @@
 namespace {
 
 // KYTY_CP_REPLAY_OPTION=<option>@<frames>: an option of kytyGpuOptions.h goes on and off in turn, each
-// for so many frames, as the player's menu changes it while the game runs.
+// for so many frames, as the player's menu changes it while the game runs. "fsr" for the upscaling.
 std::function<void(uint32_t)> OptionChanges() {
 	unsigned    option = 0;
 	unsigned    every  = 0;
 	const auto* value  = std::getenv("KYTY_CP_REPLAY_OPTION");
+	if (value != nullptr && std::sscanf(value, "fsr@%u", &every) == 1 && every != 0) {
+		return [every](uint32_t frame) {
+			if (frame % every == 0) {
+				const auto on = frame / every % 2;
+				// The recorded frames keep their numbers: from the first on.
+				std::printf("Replay: frame %u, FSR upscaling is %u: %s\n", frame, on,
+				            KytyGpuUpscaleFrom(0, on) != 0 ? "changed" : "refused");
+			}
+		};
+	}
 	if (value == nullptr || std::sscanf(value, "%u@%u", &option, &every) != 2 || every == 0) {
 		return {};
 	}

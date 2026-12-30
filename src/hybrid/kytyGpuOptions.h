@@ -13,9 +13,14 @@ extern "C" {
 #define KYTY_GPU_OPTION_MOTION_CONTROLS  1u /* 0 or 1 */
 #define KYTY_GPU_OPTION_FULLSCREEN       2u /* 0 or 1 */
 #define KYTY_GPU_OPTION_FRAME_GENERATION 3u /* 0 or 1; not with DLSS-G or the low latency mode */
+#define KYTY_GPU_OPTION_FSR_UPSCALING    4u /* 0 or 1: made ready for KytyGpuUpscaleFrom; not with DLSS */
 
 /* Any thread. 0 for an option this renderer does not have or cannot change now, else 1. */
 __attribute__((visibility("default"))) int KytyGpuSetOption(uint32_t option, uint32_t value);
+
+/* FSR in place of the game's temporal upscale from the game's frame `frame` on, the number in the constants
+ * of that pass; told before the commands of that frame are submitted. 0 when this renderer cannot. */
+__attribute__((visibility("default"))) int KytyGpuUpscaleFrom(uint32_t frame, uint32_t on);
 
 /* Called on the window's thread when the player changes an option past KytyGpuSetOption (F11, Alt+Enter,
  * the desktop). One listener; NULL for none. */

@@ -2,6 +2,7 @@
 // relay reads the pad, and the window's fullscreen state between the options menu, F11 and the desktop.
 
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
+#include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/presentation/window/fullscreen.h"
 #include "hybrid/kytyGpuOptions.h"
 #include "hybrid/padMotionRelay.h"
@@ -165,6 +166,46 @@ void FrameGeneration() {
 	Check(!request(1) && !Switch::Requested(), "DLSS-G keeps its presents");
 }
 
+// The game is up to three frames ahead of the renderer: each frame is drawn as the game made it,
+// whenever the change comes.
+void Upscaling() {
+	using Switch = Libs::Graphics::Fsr::UpscaleSwitch;
+	for (const uint32_t first: {0u, 0x7ffffff0u, 0xfffffff0u}) { // the number wraps
+		Switch::Start(false);
+		std::vector<bool> made;
+		uint32_t          drawn = 0;
+		bool              on    = false;
+		const auto        draw  = [&] {
+			const bool wanted = made[drawn];
+			Check(!wanted || Switch::Wanted(), "a frame's targets are followed before its upscale");
+			Check(Switch::On(first + drawn) == wanted, "a frame is upscaled as it was made");
+			++drawn;
+		};
+		for (uint32_t frame = 0; frame < 200; ++frame) {
+			if (frame % 7 == 3 || frame % 11 == 4) {
+				on = !on;
+				Check(KytyGpuUpscaleFrom(first + frame, on ? 1 : 0) == 1, "the renderer can change it");
+			}
+			made.push_back(on);
+			while (made.size() - drawn > frame % 4) {
+				draw();
+			}
+		}
+		while (drawn < made.size()) {
+			draw();
+		}
+		Check(Switch::Wanted() == on, "off, nothing is followed any more");
+	}
+	Switch::Start(false);
+	Check(KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 1) == 1 && !Switch::On(400) && Switch::Wanted(),
+	      "chosen, the frames before its first one are followed");
+	Check(KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 0) == 1 && !Switch::Wanted(), "off again");
+	Switch::Start(true);
+	Check(Switch::Wanted() && Switch::On(5), "on from the first frame");
+	Switch::TakenOver();
+	Check(KytyGpuUpscaleFrom(6, 0) == 0 && KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 0) == 0 && Switch::On(6), "DLSS keeps the pass");
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +213,7 @@ int main() {
 	MotionSensors(false);
 	FullscreenState();
 	FrameGeneration();
+	Upscaling();
 	Check(KytyGpuSetOption(999, 1) == 0, "an option the renderer does not have");
 	std::printf("LiveOptionTests: passed\n");
 	return 0;

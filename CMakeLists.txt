@@ -790,6 +790,7 @@ add_executable(live_option_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/hybrid/padMotionRelay.cpp"
 )
 target_include_directories(live_option_tests PRIVATE ${inc_headers})
+target_compile_definitions(live_option_tests PRIVATE KYTY_FFX=1)
 
 # Live switches (common/liveSwitch.h, KYTY_LIVE_FILE): parsing, application at the flip, the
 # synthetic CP spin and the live-control thread.

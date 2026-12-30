@@ -58,7 +58,7 @@ FrameGen::ImageInput FsrInput(const Image& image, VkImageLayout layout) {
 } // namespace
 
 bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output) {
-	if (!Fsr::UpscaleRequested() || pixel.runtime == nullptr || !*pixel.runtime) {
+	if (pixel.runtime == nullptr || !*pixel.runtime) {
 		return false;
 	}
 	if (pixel.runtime->program->shader_hash != Get().pass_hash) {
@@ -82,6 +82,14 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
 	in.render_width      = cb[6];
 	in.render_height     = cb[7];
 	in.frame             = cb[11];
+	auto&      scheduler = m_context.GetCommandScheduler();
+	const auto defer     = [&scheduler](Common::UniqueFunction<void>&& operation) {
+		scheduler.DeferOperation(std::move(operation));
+	};
+	if (!Fsr::UpscaleSwitch::On(in.frame)) {
+		Fsr::Upscaler::Release(defer);
+		return false;
+	}
 	if (cb[13] == 0) {
 		return FsrPassStats::Fail(Fallback::NoMotionVectors);
 	}
@@ -119,11 +127,7 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
 	in.color             = FsrInput(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	in.depth             = FsrInput(depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	in.output            = FsrInput(out, VK_IMAGE_LAYOUT_GENERAL);
-	auto&      scheduler = m_context.GetCommandScheduler();
-	const bool done      = Fsr::Upscaler::Upscale(static_cast<VkCommandBuffer>(cmd), in,
-	                                              [&scheduler](Common::UniqueFunction<void>&& operation) {
-                                                 scheduler.DeferOperation(std::move(operation));
-                                             });
+	const bool done      = Fsr::Upscaler::Upscale(static_cast<VkCommandBuffer>(cmd), in, defer);
 	// FSR's dispatches bind their own pipelines and descriptor sets.
 	buffer.ForgetBoundState();
 	if (!done) {

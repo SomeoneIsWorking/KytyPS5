@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/ffxDeviceFunctions.h"
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
+#include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstring>
@@ -101,7 +102,7 @@ bool PrepareStaging(VkDeviceSize size) {
 } // namespace
 
 bool Device::InUse() {
-	return Fsr::FrameGenSwitch::Requested() || Config::GetFsrOptions().upscale;
+	return Fsr::FrameGenSwitch::Requested() || Fsr::UpscaleSwitch::Wanted();
 }
 
 void Device::OnDeviceCreated(VkPhysicalDevice, const VkDeviceCreateInfo& info) {

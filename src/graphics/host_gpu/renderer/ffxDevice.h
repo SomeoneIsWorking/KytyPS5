@@ -22,7 +22,7 @@ class Device {
 public:
 	Device() = delete;
 
-	// Whether an FSR effect is on: upscaling (Config::GetFsrOptions) or frame generation (FrameGenSwitch).
+	// Whether an FSR effect is on: upscaling (UpscaleSwitch) or frame generation (FrameGenSwitch).
 	[[nodiscard]] static bool InUse();
 
 	// Right after vkCreateDevice, then once the device is ready.

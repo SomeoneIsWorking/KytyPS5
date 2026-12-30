@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/renderer/fsrUpscale.h"
+#include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/host_gpu/renderer/xess.h"
 
 #include "common/logging/log.h"
@@ -413,7 +414,7 @@ ImageId RenderExecutor::UpscalerDepthFor(ImageId color) const {
 }
 
 void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, ImageId depth) {
-	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::UpscaleRequested() && !Xess::Requested()) ||
+	if ((!Dlss::Requested() && !FrameGen::Requested() && !Fsr::UpscaleSwitch::Wanted() && !Xess::Requested()) ||
 	    !depth) {
 		return;
 	}

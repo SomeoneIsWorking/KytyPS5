@@ -13,6 +13,7 @@
 #define KYTY_GPU_BUILDING_DLL
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
+#include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "hybrid/cheats/astroCheatRuntime.h"
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/padMotionRelay.h"
@@ -594,8 +595,6 @@ bool EnvironmentIs(const char* name, const char* expected) {
 Config::FsrOptions FsrFromEnvironment() {
 	Config::FsrOptions fsr;
 	fsr.frame_generation_debug = EnvironmentIs("ASTROHYBRID_FSRFG_DEBUG", "1");
-	// DLSS replaces the same upscale pass and wins when both are asked for.
-	fsr.upscale = EnvironmentIs("ASTROHYBRID_FSR", "1") && !EnvironmentIs("ASTROHYBRID_DLSS", "1");
 	if (const char* sharpness = std::getenv("ASTROHYBRID_FSR_SHARPNESS"); sharpness != nullptr) {
 		fsr.sharpness = std::clamp(std::strtof(sharpness, nullptr), 0.0f, 1.0f);
 	}
@@ -642,6 +641,12 @@ void RendererThread() {
 			Libs::Graphics::Fsr::FrameGenSwitch::TakenOver();
 		}
 		(void)Libs::Graphics::Fsr::FrameGenSwitch::Request(EnvironmentIs("ASTROHYBRID_FSRFG", "1"));
+		// DLSS replaces the same upscale pass and wins when both are asked for.
+		if (EnvironmentIs("ASTROHYBRID_DLSS", "1")) {
+			Libs::Graphics::Fsr::UpscaleSwitch::TakenOver();
+		} else {
+			Libs::Graphics::Fsr::UpscaleSwitch::Start(EnvironmentIs("ASTROHYBRID_FSR", "1"));
+		}
 		options.shader_optimization_type = ShaderOptimizationFromEnvironment();
 		options.vblank_frequency         = EnvironmentSize("KYTY_GPU_VBLANK_HZ", 60);
 		// KYTY_GPU_INDEX=<n>: use the n-th Vulkan physical device, which is what the launcher's
