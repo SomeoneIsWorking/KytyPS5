@@ -204,6 +204,10 @@ struct LogExecutor {
 		     VerifyHash::Value(Op::SetAttachmentFeedbackLoopEnable,
 		                       static_cast<VkImageAspectFlags>(a)));
 	}
+	void setFragmentShadingRateKHR(vk::Extent2D a) {
+		Push(Op::SetFragmentShadingRate,
+		     VerifyHash::Value(Op::SetFragmentShadingRate, a.width | (a.height << 16u)));
+	}
 	void draw(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 		Push(Op::Draw, VerifyHash::Value(Op::Draw, a, b, c, d));
 	}
@@ -707,6 +711,12 @@ public:
 				const auto a = vk::ImageAspectFlags(Below(7));
 				e.setAttachmentFeedbackLoopEnableEXT(a);
 				expected.push_back({op, VerifyHash::Value(op, static_cast<VkImageAspectFlags>(a))});
+				break;
+			}
+			case Op::SetFragmentShadingRate: {
+				const vk::Extent2D a {1 + Below(2), 1 + Below(2)};
+				e.setFragmentShadingRateKHR(a);
+				expected.push_back({op, VerifyHash::Value(op, a.width | (a.height << 16u))});
 				break;
 			}
 			case Op::Draw: {

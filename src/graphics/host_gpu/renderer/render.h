@@ -849,6 +849,15 @@ public:
 			m_owner->m_buffer.setAttachmentFeedbackLoopEnableEXT(aspects);
 		}
 	}
+	void setFragmentShadingRateKHR(vk::Extent2D texels) const {
+		if (m_owner->Encoding()) {
+			m_owner->m_encoder->setFragmentShadingRateKHR(texels);
+		} else {
+			const std::array combine {vk::FragmentShadingRateCombinerOpKHR::eKeep,
+			                          vk::FragmentShadingRateCombinerOpKHR::eKeep};
+			m_owner->m_buffer.setFragmentShadingRateKHR(&texels, combine.data());
+		}
+	}
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) const {
 		if (m_owner->Encoding()) {
@@ -1019,8 +1028,8 @@ private:
 // persists in a command buffer until it is set again or a pipeline with that state static is
 // bound. It is therefore reusable only in the same command buffer while the graphics pipeline
 // bound there is still the one the recording draw bound: every renderer pipeline declares the
-// same dynamic states (color-write enable only with color attachments, tracked separately), and
-// any other graphics pipeline bind (blits) or a Begin changes the bound pipeline.
+// same dynamic states (color-write enable only with color attachments, tracked separately; the
+// shading rate only where the pipeline takes one, set again after any other pipeline), and any other graphics pipeline bind (blits) or a Begin changes the bound pipeline.
 struct GraphicsDynamicStateShadow {
 	static constexpr uint32_t MaxViewports = 16;
 
@@ -1047,6 +1056,7 @@ struct GraphicsDynamicStateShadow {
 	std::array<vk::Bool32, RENDER_COLOR_ATTACHMENTS_MAX> color_write {};
 	bool                 feedback_valid = false;
 	vk::ImageAspectFlags feedback;
+	vk::Extent2D         shading_rate; // zero: not set
 	// KYTY_PIPELINE_DYNAMIC_STATE (PipelineDynamicRasterStateEnabled).
 	vk::CullModeFlags    cull_mode;
 	vk::FrontFace        front_face               = vk::FrontFace::eCounterClockwise;

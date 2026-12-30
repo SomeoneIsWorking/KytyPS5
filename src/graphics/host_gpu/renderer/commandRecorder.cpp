@@ -523,6 +523,11 @@ struct CommandRecorder::NativeExecutor {
 	void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) {
 		command.setAttachmentFeedbackLoopEnableEXT(aspects);
 	}
+	void setFragmentShadingRateKHR(vk::Extent2D texels) {
+		const std::array combine {vk::FragmentShadingRateCombinerOpKHR::eKeep,
+		                          vk::FragmentShadingRateCombinerOpKHR::eKeep};
+		command.setFragmentShadingRateKHR(&texels, combine.data());
+	}
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) {
 		command.draw(vertex_count, instance_count, first_vertex, first_instance);
@@ -1035,6 +1040,7 @@ void CommandRecorder::InstallVerifyHooks() {
 		KYTY_RECORDER_HOOK(vkCmdSetDepthBounds);
 		KYTY_RECORDER_HOOK(vkCmdSetColorWriteEnableEXT);
 		KYTY_RECORDER_HOOK(vkCmdSetAttachmentFeedbackLoopEnableEXT);
+		KYTY_RECORDER_HOOK(vkCmdSetFragmentShadingRateKHR);
 		KYTY_RECORDER_HOOK(vkCmdDraw);
 		KYTY_RECORDER_HOOK(vkCmdDrawIndexed);
 		KYTY_RECORDER_HOOK(vkCmdDrawIndirect);

@@ -22,6 +22,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/coarseShading.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -3797,6 +3798,7 @@ static CommitStats::DrawShape MakeCommitShape(
 		words.Add(dynamic.color_write[i]);
 	}
 	words.Add(static_cast<uint32_t>(dynamic.feedback));
+	words.Add(dynamic.shading_rate.width);
 	words.Add(static_cast<uint32_t>(dynamic.cull_mode));
 	words.Add(static_cast<uint64_t>(dynamic.front_face));
 	words.Add(dynamic.depth_bounds_test_enable);
@@ -4602,6 +4604,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				shadow.feedback       = feedback_aspects;
 				shadow.feedback_valid = true;
 				Profiler::CountFrameEvent(Profiler::FrameEvent::DynamicStateCommandsEmitted);
+				g_dynamic_state_emitted++;
+			}
+		}
+		if (pipeline.takes_shading_rate) {
+			const auto rate = CoarseShading::DrawRate(state.depth_info);
+			if (!DynamicStateShadowEnabled() || m_dynamic_state.shading_rate != rate) {
+				vk_buffer.setFragmentShadingRateKHR(rate);
+				m_dynamic_state.shading_rate = rate;
 				g_dynamic_state_emitted++;
 			}
 		}

@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/coarseShading.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/uploadDma.h"
@@ -19315,6 +19316,168 @@ public:
   // rounds through the command processor; every draw's pixels equal its serial draw's. In inline
   // mode with the texturememo part (verify off), every binding of the second round is resolved in
   // a memo run, and so is every view when KYTY_DRAW_SEQUENCE_FAST leaves textures to it.
+  // KYTY_COARSE_TRANSPARENTS=1: a blended draw that leaves its depth target unwritten is shaded once
+  // per 2x2 pixels, and one that writes depth once per pixel.
+  void CheckCoarseTransparents() {
+    constexpr const char *name = "CoarseTransparents";
+    constexpr uintptr_t base = 0x0000000209000000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t vertex_offset = 0x1000;
+    constexpr uint64_t pixel_offset = 0x2000;
+    constexpr uint64_t user_data_offset = 0x4000;
+    constexpr uint64_t target_offset = 0x20000;
+    constexpr uint64_t depth_offset = 0x40000;
+    constexpr uint64_t htile_offset = 0x60000;
+    constexpr uint32_t extent = 32;
+
+    std::vector<u32> vertex_code;
+    AppendVMovLiteral(&vertex_code, 1, 0xbf800000u);
+    AppendVMovLiteral(&vertex_code, 2, 0x40400000u);
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    AppendVMovU32(&vertex_code, 0, 0);
+    AppendVMovLiteral(&vertex_code, 6, 0x3f800000u);
+    vertex_code.push_back(EncodeExp0(0x0c, 0xf));
+    vertex_code.push_back(EncodeExp1(3, 4, 0, 6));
+    vertex_code.push_back(EncodeExp0(0x20, 0xf));
+    vertex_code.push_back(EncodeExp1(0, 0, 0, 0));
+    AppendEnd(&vertex_code);
+    // The colour is where the pixel shader ran: v0, v1 the barycentrics, v2, v3 the position.
+    std::vector<u32> pixel_code;
+    pixel_code.push_back(EncodeExp0(0x00, 0xf));
+    pixel_code.push_back(EncodeExp1(2, 3, 2, 3));
+    AppendEnd(&pixel_code);
+
+    EnsureRuntimeContext();
+    Require(name, "shading rate", m_runtime_context.fragment_shading_rate_enabled,
+            "run with KYTY_COARSE_TRANSPARENTS=1 on a device with pipeline shading rates");
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memset(memory, 0, allocation_size);
+    const auto vertex_address = base + vertex_offset;
+    const auto pixel_address = base + pixel_offset;
+    auto *user_data = reinterpret_cast<ShaderUserData *>(memory + user_data_offset);
+    std::memcpy(memory + vertex_offset, vertex_code.data(), vertex_code.size() * sizeof(u32));
+    std::memcpy(memory + pixel_offset, pixel_code.data(), pixel_code.size() * sizeof(u32));
+    ShaderMapUserData(vertex_address,
+                      {.type = Prospero::ShaderBinaryType::kGs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+    ShaderMapUserData(pixel_address,
+                      {.type = Prospero::ShaderBinaryType::kPs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(pixel_code.size() * sizeof(u32))});
+
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
+      GraphicsInitJmpTables();
+      CommandProcessor processor(context, 0);
+      processor.Reset();
+      processor.BufferInit();
+      context.MapMemory(base, allocation_size);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &executor = context.GetRenderExecutor();
+      auto &texture_cache = context.GetTextureCache();
+      auto &registers = processor.GetCtx();
+      auto &shaders = processor.GetShCtx();
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, extent, extent);
+      registers.SetWindowScissor(0, 0, extent, extent, false);
+      registers.SetGenericScissor(0, 0, extent, extent, false);
+      registers.SetViewportScissor(0, 0, 0, extent, extent, false);
+      registers.SetRenderTargetMask(0xf);
+      registers.SetShaderMask(0xf);
+      registers.SetPsInControl(0x8000);
+      registers.SetPsInputEna(0x302);
+      registers.SetPsInputAddr(0x302);
+      registers.SetColorBase(0, {.addr = base + target_offset});
+      auto target_info = HW::ColorInfo{.format = Prospero::ChannelLayout::k32_32_32_32,
+                                       .channel_type = Prospero::ChannelType::kFloat,
+                                       .channel_order = Prospero::ChannelOrder::kStandard};
+      target_info.blend_bypass = false;
+      registers.SetColorInfo(0, target_info);
+      registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+      registers.SetTargetOutputMode(0, 4);
+      auto blend = registers.GetBlendControl(0);
+      blend.enable = true;
+      blend.color_srcblend = blend.color_destblend = blend.alpha_srcblend =
+          blend.alpha_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+      registers.SetBlendControl(0, blend);
+      HW::DepthRenderTarget depth_target{};
+      depth_target.z_info = HW::DepthZInfo::Decode(0x22900983u);
+      depth_target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
+      depth_target.z_read_base_addr = base + depth_offset;
+      depth_target.z_write_base_addr = base + depth_offset;
+      depth_target.htile_data_base_addr = base + htile_offset;
+      depth_target.size = {extent - 1, extent - 1, true};
+      registers.SetDepthRenderTarget(depth_target);
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      shaders.SetEsShaderBase(vertex_address);
+      shaders.SetPsShaderBase(pixel_address);
+
+      RenderColorInfo color{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), color, 0);
+      Require(name, "color target", static_cast<bool>(color.image_id), "no target");
+      // How many pixels hold the position of the middle of their own block of `block` pixels.
+      const auto shaded_by = [&](bool writes_depth, u32 block) {
+        HW::DepthControl depth_control{};
+        depth_control.z_enable = true;
+        depth_control.z_write_enable = writes_depth;
+        depth_control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
+        registers.SetDepthControl(depth_control);
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), color.image_id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                           {.vertex_count = 3, .instance_count = 1});
+        const auto pixels =
+            ReadCachedTexel(name, context, color.image_id, {}, {extent, extent, 1});
+        u32 matching = 0;
+        for (u32 i = 0; i < extent * extent; i++) {
+          const auto middle = [block](u32 at) {
+            return static_cast<float>(at / block * block) + static_cast<float>(block) / 2.0f;
+          };
+          matching += std::bit_cast<float>(pixels.at(i * 4u)) == middle(i % extent) &&
+                      std::bit_cast<float>(pixels.at(i * 4u + 1u)) == middle(i / extent);
+        }
+        return matching;
+      };
+      constexpr u32 all = extent * extent;
+      const auto before = shaded_by(true, 1);
+      const auto transparent = shaded_by(false, 2);
+      const auto after = shaded_by(true, 1);
+      std::printf("[gpu]     %-32s once per 2x2: %u of %u pixels; with depth written, once per "
+                  "pixel: %u and %u\n",
+                  name, transparent, all, before, after);
+      Require(name, "transparent draw", transparent == all, "not shaded once per 2x2 pixels");
+      Require(name, "draws that write depth", before == all && after == all,
+              "not shaded once per pixel");
+      scheduler.Finish();
+      context.UnmapMemory(base, allocation_size);
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+  }
+
   void CheckDrawPrepEngineTextures() {
     constexpr const char *name = "DrawPrepEngineTextures";
     constexpr uintptr_t base = 0x0000000209000000ull;
@@ -33424,6 +33587,7 @@ private:
       m_runtime_context.transfer_queue = m_transfer_queue;
     }
     m_runtime_context.attachment_feedback_loop_enabled = true;
+    m_runtime_context.fragment_shading_rate_enabled = CoarseShading::Requested();
     m_runtime_context.provoking_vertex_last_enabled = true;
     // The harness device requires and enables both (production rasterization features).
     m_runtime_context.color_write_enable_enabled = true;
@@ -33862,6 +34026,12 @@ private:
       clock_features.pNext = const_cast<void *>(device_info.pNext);
       device_info.pNext = &clock_features;
     }
+    vk::PhysicalDeviceFragmentShadingRateFeaturesKHR shading_rate{};
+    if (CoarseShading::Requested()) {
+      shading_rate.pipelineFragmentShadingRate = VK_TRUE;
+      shading_rate.pNext = const_cast<void *>(device_info.pNext);
+      device_info.pNext = &shading_rate;
+    }
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions = {
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -33876,6 +34046,9 @@ private:
         VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
         VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
         VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME};
+    if (CoarseShading::Requested()) {
+      device_extensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    }
     if (robustness2_supported) {
       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
@@ -60655,6 +60828,11 @@ int main(int argc, char **argv) {
     vulkan.CheckDrawPrepEngineDraw();
     vulkan.CheckDrawPrepEngineTextures();
     vulkan.CheckDrawPrepDispatch();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--coarse-transparents-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckCoarseTransparents();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-run-only") == 0) {

@@ -214,6 +214,7 @@ const char* OpName(Op op) noexcept {
 	    "SetDepthBounds",
 	    "SetColorWriteEnable",
 	    "SetAttachmentFeedbackLoopEnable",
+	    "SetFragmentShadingRate",
 	    "Draw",
 	    "DrawIndexed",
 	    "DrawMeshTasks",
@@ -1204,6 +1205,8 @@ KYTY_STREAM_UINT_STATE(setFrontFace, SetFrontFace, vk::FrontFace, U32(value))
 KYTY_STREAM_UINT_STATE(setDepthBoundsTestEnable, SetDepthBoundsTestEnable, vk::Bool32, value)
 KYTY_STREAM_UINT_STATE(setAttachmentFeedbackLoopEnableEXT, SetAttachmentFeedbackLoopEnable,
                        vk::ImageAspectFlags, static_cast<VkImageAspectFlags>(value))
+KYTY_STREAM_UINT_STATE(setFragmentShadingRateKHR, SetFragmentShadingRate, vk::Extent2D,
+                       value.width | (value.height << 16u))
 #undef KYTY_STREAM_UINT_STATE
 
 void Encoder::setDepthBias(float constant, float clamp, float slope) {

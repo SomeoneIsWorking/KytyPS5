@@ -140,6 +140,8 @@ public:
 		bool                    uses_push_descriptors = false;
 		// Built by the start-up compute prewarm and not used by a dispatch yet (statistics only).
 		bool                    prewarmed             = false;
+		// The draw sets its shading rate (coarseShading.h).
+		bool                    takes_shading_rate    = false;
 	};
 
 	struct GraphicsPrograms {

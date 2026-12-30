@@ -74,6 +74,7 @@ enum class Op : uint16_t {
 	SetDepthBounds,
 	SetColorWriteEnable,
 	SetAttachmentFeedbackLoopEnable,
+	SetFragmentShadingRate,
 	Draw,
 	DrawIndexed,
 	DrawMeshTasks,
@@ -718,6 +719,7 @@ public:
 	void setDepthBounds(float min, float max);
 	void setColorWriteEnableEXT(uint32_t count, const vk::Bool32* enables);
 	void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects);
+	void setFragmentShadingRateKHR(vk::Extent2D texels);
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance);
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,

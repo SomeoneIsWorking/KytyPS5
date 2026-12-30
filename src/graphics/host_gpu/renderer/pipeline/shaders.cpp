@@ -5,6 +5,7 @@
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/coarseShading.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -534,6 +535,14 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	if (graphics.attachment_feedback_loop_enabled) {
 		dynamic_states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
+	}
+	const bool blends = std::any_of(static_params.blend_enable,
+	                                static_params.blend_enable + rendering.color_count,
+	                                [](const auto enabled) { return static_cast<bool>(enabled); });
+	pipeline.takes_shading_rate =
+	    ps_active && CoarseShading::PipelineTakesRate(graphics, blends, rendering.color_count, with_depth);
+	if (pipeline.takes_shading_rate) {
+		dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
 	}
 
 	vk::PipelineDynamicStateCreateInfo dynamic_state {};

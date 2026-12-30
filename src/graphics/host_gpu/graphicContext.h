@@ -86,6 +86,7 @@ struct GraphicContext {
 	bool                               shader_image_int64_atomics_enabled    = false;
 	// bool fp64_denorm_preserve = false; // Temporarily disabled.
 	bool                               attachment_feedback_loop_enabled      = false;
+	bool                               fragment_shading_rate_enabled         = false; // coarseShading.h
 	bool                               provoking_vertex_last_enabled         = false;
 	// VK_EXT_color_write_enable: draws turn attachments without an image off through dynamic
 	// colour-write enables. Without it (older drivers, MoltenVK) pipelines keep their static write

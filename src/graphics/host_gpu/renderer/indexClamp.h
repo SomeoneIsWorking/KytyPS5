@@ -44,7 +44,7 @@ class StreamBuffer;
 // recording completed in it. The first 16 clamped records are also logged one by one
 // ("NativeIndexClamp: clamped ...").
 //
-// KYTY_NATIVE_INDEX_CLAMP:
+// KYTY_NATIVE_INDEX_CLAMP (Live::Switch):
 //   unset | 1 | on  clamp (default: the unclamped draw can hang the GPU);
 //   0               off: the guest's records are drawn as they are (the old behaviour).
 // A draw with more than MaxRecords records takes the CPU path when the clamp is on.

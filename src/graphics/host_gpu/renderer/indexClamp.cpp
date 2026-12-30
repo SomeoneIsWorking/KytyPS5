@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/liveSwitch.h"
 #include "gpu_mesh_shaders/gpu_index_clamp_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -13,26 +14,15 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace Libs::Graphics::NativeIndexClamp {
 
+// Default on: an unclamped record can run a draw until the gfx ring times out.
+static Live::Switch g_enabled("KYTY_NATIVE_INDEX_CLAMP", Live::ParseDefaultOn);
+
 bool Enabled() {
-	static const bool enabled = [] {
-		const auto* value = std::getenv("KYTY_NATIVE_INDEX_CLAMP");
-		// Default on: an unclamped record can run a draw until the gfx ring times out.
-		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "1") == 0 ||
-		    std::strcmp(value, "on") == 0) {
-			return true;
-		}
-		if (std::strcmp(value, "0") == 0) {
-			return false;
-		}
-		std::fprintf(stderr, "KYTY_NATIVE_INDEX_CLAMP=%s is not 0, 1 or on; using on\n", value);
-		return true;
-	}();
-	return enabled;
+	return g_enabled.On();
 }
 
 Totals& GetTotals() {

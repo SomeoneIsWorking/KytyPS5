@@ -390,6 +390,12 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
 			exec.setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags(p.value));
 			break;
 		}
+		case Op::SetFragmentShadingRate: {
+			const auto& p = reader.Get<UintPacket>();
+			check(VerifyHash::Value(op, p.value));
+			exec.setFragmentShadingRateKHR({p.value & 0xffffu, p.value >> 16u});
+			break;
+		}
 		case Op::Draw: {
 			const auto& p = reader.Get<DrawPacket>();
 			check(VerifyHash::Value(op, p.vertex_count, p.instance_count, p.first_vertex,
