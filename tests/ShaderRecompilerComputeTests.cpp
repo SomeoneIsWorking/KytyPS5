@@ -20230,6 +20230,7 @@ public:
       const auto late_before = totals.late_fallbacks.load();
       const auto mismatches_before = totals.verify_mismatches.load();
       const auto reused_before = totals.acquire_reused.load();
+      const auto recalled_before = totals.recalled.load();
       const auto partial_before = totals.partial_pushes.load();
       const auto depth_excluded_before = totals.depth_promotions_excluded.load();
       clear();
@@ -20240,6 +20241,7 @@ public:
       late = totals.late_fallbacks.load() - late_before;
       mismatches = totals.verify_mismatches.load() - mismatches_before;
       reused = totals.acquire_reused.load() - reused_before;
+      const auto recalled = totals.recalled.load() - recalled_before;
       partial = totals.partial_pushes.load() - partial_before;
       Require(name, "serial and command-processor run draws", read() == serial,
               "the command processor's draws differ from the serial draws (continued " +
@@ -20268,24 +20270,30 @@ public:
         // predecessor's acquisition; the second stream's first one cannot: the upload of its
         // rewritten texture ended the rendering instance.
         const uint64_t want_continued = alternate_samplers ? 0 : 2 * draws_per_stream - 1;
-        const uint64_t want_late = alternate_samplers ? 0 : 1;
+        // With KYTY_DRAW_RUN_RECALL a stream's third draw and those after it continue the record of
+        // their own sampler instead; the second stream's first draw recalls one and falls back late.
+        const bool recalls = alternate_samplers && DrawRun::RecallEnabled();
+        const uint64_t want_recalled = recalls ? 2 * (draws_per_stream - 2) + 1 : 0;
+        const uint64_t want_late = alternate_samplers && !recalls ? 0 : 1;
         const uint64_t want_reused = !DrawRun::AcquireReuseEnabled() || !alternate_samplers
                                          ? 0
-                                         : 2 * (draws_per_stream - 1);
+                                         : 2 * (draws_per_stream - 1) - (recalls ? 2 * (draws_per_stream - 2) : 0);
         // KYTY_DRAW_RUN_PUSH: every continuation but the late fallback pushes only its per-draw
         // descriptors (verify mode: would have).
         const uint64_t want_partial =
-            DrawRun::PushPartialEnabled() ? want_continued - want_late : 0;
+            DrawRun::PushPartialEnabled() && !alternate_samplers ? want_continued - want_late : 0;
         Require(name, "continuations",
                 depth_loose ? (alternate_samplers ? (DrawRun::AcquireReuseEnabled() ? reused > 0 : reused == 0)
                                                      : continued > 0) :
                 continued == want_continued && late == want_late && reused == want_reused &&
-                    partial == want_partial,
+                    recalled == want_recalled && partial == want_partial,
                 "continued " + std::to_string(continued) + ", late fallbacks " +
                     std::to_string(late) + ", acquisitions reused " + std::to_string(reused) +
-                    ", partial pushes " + std::to_string(partial) + "; expected " +
+                    ", recalled " + std::to_string(recalled) + ", partial pushes " +
+                    std::to_string(partial) + "; expected " +
                     std::to_string(want_continued) + ", " + std::to_string(want_late) + ", " +
-                    std::to_string(want_reused) + " and " + std::to_string(want_partial));
+                    std::to_string(want_reused) + ", " + std::to_string(want_recalled) + " and " +
+                    std::to_string(want_partial));
       } else {
         Require(name, "no run without the switch",
                 continued == 0 && late == 0 && reused == 0 && partial == 0,
