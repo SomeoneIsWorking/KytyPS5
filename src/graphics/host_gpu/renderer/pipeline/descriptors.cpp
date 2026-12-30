@@ -1708,8 +1708,6 @@ void RenderExecutor::PrepareBindings(RecordTarget record_target, const ShaderSta
 	prepared.flattened_srt = {};
 	prepared.shader_data_buffer = {};
 	prepared.shared_memory      = {};
-	prepared.buffer_sources.clear();
-	prepared.buffers.clear();
 	if (!keep_images) {
 		prepared.samplers.clear();
 	}
@@ -1927,8 +1925,13 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	auto&       cache    = m_context.GetBufferCache();
 	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::FindBuffer);
 
-	prepared.buffer_sources.clear();
-	prepared.buffer_sources.reserve(program.info.buffers.size());
+	if (prepared.buffers_program != &program) {
+		prepared.buffers_program = &program;
+		prepared.buffer_sources.assign(program.info.buffers.size(), {});
+		prepared.buffers.assign(program.info.buffers.size(), {});
+		prepared.buffer_offsets.assign(program.info.buffers.size(), 0);
+		prepared.buffer_proofs.assign(program.info.buffers.size(), {});
+	}
 	// KYTY_DRAW_PREP_BINDINGS buffers: the ranges the worker decoded and clamped, while the guest
 	// virtual ranges are the ones it clamped against. FindBuffer (it may create and join buffers)
 	// runs here, in the same order, either way.
@@ -2014,8 +2017,11 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			address = serial_base;
 			size    = serial_size;
 		}
+		auto& source = prepared.buffer_sources[i];
+		auto& proof  = prepared.buffer_proofs[i];
 		if (address == 0 && size == 0) {
-			prepared.buffer_sources.push_back({});
+			source          = {};
+			proof.signature = 0;
 			continue;
 		}
 		if (size > unbounded_read_limit &&
@@ -2030,13 +2036,23 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			// decode the V# here, so the plan and serial ranges above stay as they are.
 			size = unbounded_read_limit;
 		}
+		if (proof.signature != 0 && source.address == address && source.size == size &&
+		    cache.ReadBufferHolds(proof)) {
+			// The buffer of the last use; RebindBuffers looks at the rest of the proof, and takes
+			// the worker's result where it no longer holds.
+			if (resolution != nullptr && i < 64u && plan->buffer_ids[i] == source.id) {
+				prepared.resolved_buffers |= uint64_t {1} << i;
+			}
+			continue;
+		}
+		proof.signature = 0;
 		if (resolution != nullptr && i < 64u && plan->buffer_ids[i] &&
 		    DrawPrep::ResolutionHolds(*resolution, Coherence::MakeRange(address, size))) {
 			const auto resolved = plan->buffer_ids[i];
 			if (!resolve_verify) {
 				OwnedCounters::Add(DrawPrep::GetResolveTotals().find_taken, 1);
 				prepared.resolved_buffers |= uint64_t {1} << i;
-				prepared.buffer_sources.push_back({address, size, resolved});
+				source = {address, size, resolved};
 				continue;
 			}
 			// The normal lookup decides; it must find the resolved buffer.
@@ -2046,7 +2062,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				DrawPrep::ReportResolveMismatch("buffer", address, size);
 			}
 			prepared.resolved_buffers |= uint64_t {1} << i;
-			prepared.buffer_sources.push_back({address, size, found});
+			source = {address, size, found};
 			continue;
 		}
 		if (prefetch_at_find) {
@@ -2056,7 +2072,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			}
 		}
 		BufferLookupStats::PartScope find_scope(BufferLookupStats::Part::FindCall);
-		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
+		source = {address, size, cache.FindBuffer(address, size)};
 	}
 }
 
@@ -2380,6 +2396,23 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
 	}
 }
 
+// Verify mode: the binding a kept read would have reused against the lookup's. A copy into the
+// stream ring made again may hold bytes the guest wrote meanwhile, as two draws' copies may.
+static void VerifyKeptRead(BufferCache& cache, const PreparedBindings::BufferSource& source,
+                           const vk::DescriptorBufferInfo& kept, uint32_t kept_offset,
+                           const vk::DescriptorBufferInfo& found, uint32_t found_offset) {
+	OwnedCounters::Add(DrawPrep::GetResolveTotals().verify_checks, 1);
+	if (kept == found && kept_offset == found_offset) {
+		return;
+	}
+	const auto stream = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
+	if (kept.buffer != stream || found.buffer != stream || kept.range != found.range) {
+		DrawPrep::ReportResolveMismatch("kept read binding", source.address, source.size);
+		return;
+	}
+	OwnedCounters::Add(DrawPrep::GetResolveTotals().verify_raced, 1);
+}
+
 void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	auto* pass = CpGaps::CurrentDrawPassSample();
@@ -2391,10 +2424,8 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 	const auto& program   = *prepared.runtime->program;
 	const auto& snapshot  = *prepared.runtime->resources;
 	const auto& layout    = program.bindings;
-	EXIT_IF(prepared.buffer_sources.size() != program.info.buffers.size());
+	EXIT_IF(prepared.buffers_program != &program);
 
-	prepared.buffers.clear();
-	prepared.buffers.reserve(program.info.buffers.size());
 	EXIT_IF(prepared.shader_data.size() != layout.ShaderDataDwords());
 	// A plan's shader data (PrepareBindings) holds zero offsets and the fields until the offsets
 	// are packed below; a later rebind of these bindings starts from the reset again.
@@ -2434,7 +2465,7 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 			const bool adopted = i < 64u && ((prepared.resolved_buffers >> i) & 1u) != 0 &&
 			                     prepared.plan->buffer_clean[i] != 0;
 			if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted &&
-			    !adopted) {
+			    !adopted && prepared.buffer_proofs[i].signature == 0) {
 				cache.PrefetchReadBindingHint(source.address, source.size);
 			}
 		}
@@ -2446,7 +2477,9 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 	auto* resolution = prepared.resolved_buffers != 0 && m_binding_plan != nullptr
 	                       ? &m_binding_plan->buffers
 	                       : nullptr;
-	const bool resolve_verify = resolution != nullptr && DrawPrep::ResolveVerifyMode() != 0;
+	const bool verify_kept    = DrawPrep::ResolveVerifyMode() != 0;
+	const bool resolve_verify = resolution != nullptr && verify_kept;
+	uint64_t   kept_reads     = 0;
 	vk::DescriptorBufferInfo resolved;
 	uint32_t                 resolved_offset = 0;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
@@ -2455,6 +2488,21 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 		const auto& resource = program.info.buffers[i];
 		const auto& source   = prepared.buffer_sources[i];
 		const bool uniform_view = uniform_views.Next(i);
+		auto&      bound        = prepared.buffers[i];
+		auto&      proof        = prepared.buffer_proofs[i];
+		const bool kept = proof.signature != 0 && cache.ReadHolds(proof, source.address, source.size);
+		if (kept && !verify_kept) {
+			pack_memory_offset(i, prepared.buffer_offsets[i]);
+			kept_reads++;
+			DrawPrep::ResolveCensus::NoteBufferRead(source.address, source.size);
+			if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
+				cache.FoldKeptRead(source.address, source.size, source.id, bound,
+				                   prepared.buffer_offsets[i]);
+			}
+			continue;
+		}
+		const auto kept_descriptor = bound;
+		const auto kept_offset     = prepared.buffer_offsets[i];
 		bool     compare          = false;
 		uint64_t resolved_dirtied = 0;
 		if (resolution != nullptr && i < 64u && ((worker_reads >> i) & 1u) != 0 &&
@@ -2467,7 +2515,9 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 		                            : nullptr,
 		                        resolve_verify, resolved, resolved_offset, resolved_dirtied)) {
 			if (!resolve_verify) {
-				prepared.buffers.push_back(resolved);
+				bound                      = resolved;
+				prepared.buffer_offsets[i] = resolved_offset;
+				proof                      = cache.LastReadProof();
 				if (((packed_reads >> i) & 1u) == 0) {
 					pack_memory_offset(i, resolved_offset);
 				}
@@ -2486,20 +2536,30 @@ void RenderExecutor::RebindBuffers(RecordTarget record_target, PreparedBindings&
 				                           BufferLookupStats::Now() - ranges_start);
 			}
 		}
-		prepared.buffers.push_back(NativeStorageBuffer(
-		    record_target, m_context, prepared.buffer_sources[i], program.info.buffers[i],
-		    program.stage, i, buffer_offset, written, uniform_view));
+		bound = NativeStorageBuffer(record_target, m_context, prepared.buffer_sources[i],
+		                            program.info.buffers[i], program.stage, i, buffer_offset, written,
+		                            uniform_view);
+		prepared.buffer_offsets[i] = buffer_offset;
+		if (source.address != 0 && source.size != 0 && IsPlainReadBinding(resource)) {
+			proof = cache.LastReadProof();
+		} else {
+			proof.signature = 0;
+		}
+		if (kept) [[unlikely]] {
+			VerifyKeptRead(cache, source, kept_descriptor, kept_offset, bound, buffer_offset);
+		}
 		if (compare) [[unlikely]] {
 			const auto dword  = layout.memory_offset_dword + i / 4u;
 			const auto packed = ((packed_reads >> i) & 1u) != 0
 			                        ? static_cast<int32_t>((prepared.shader_data[dword] >> ((i % 4u) * 8u)) & 0xffu)
 			                        : -1;
 			VerifyResolvedRead(cache.Tracker(), resolved, resolved_offset, packed,
-			                   prepared.buffers.back(), buffer_offset, prepared.buffer_sources[i],
+			                   bound, buffer_offset, prepared.buffer_sources[i],
 			                   resolved_dirtied);
 		}
 		pack_memory_offset(i, buffer_offset);
 	}
+	OwnedCounters::Add(DrawPrep::GetResolveTotals().read_kept, kept_reads);
 	CommitStats::StepMark(CommitStats::Step::RbBindings);
 	prepared.mip_stats_canary = false;
 	BufferLookupStats::PartScope mip_scope(BufferLookupStats::Part::MipStats);
@@ -3019,6 +3079,31 @@ private:
 
 } // namespace
 
+// Narrows a continuation's buffer write to the elements that differ from the ones in effect (the
+// last push at this bind point, of the same programs); false when none does.
+bool RenderExecutor::KeepChangedBuffers(vk::WriteDescriptorSet& write, size_t start) const {
+	if (start + write.descriptorCount > m_pushed_buffers.size()) {
+		return true;
+	}
+	const auto* before = m_pushed_buffers.data() + start;
+	const auto* now    = write.pBufferInfo;
+	uint32_t    first  = 0;
+	uint32_t    end    = write.descriptorCount;
+	while (first < end && now[first] == before[first]) {
+		first++;
+	}
+	if (first == end) {
+		return false;
+	}
+	while (now[end - 1] == before[end - 1]) {
+		end--;
+	}
+	write.pBufferInfo     = now + first;
+	write.dstArrayElement = first;
+	write.descriptorCount = end - first;
+	return true;
+}
+
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
@@ -3285,6 +3370,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 			if (m_descriptor_buffers.size() != buffer_start) {
 				write.pBufferInfo = m_descriptor_buffers.data() + buffer_start;
+				if (partial && !KeepChangedBuffers(write, buffer_start)) {
+					continue;
+				}
 			}
 			if (m_descriptor_images.size() != image_start) {
 				write.pImageInfo = m_descriptor_images.data() + image_start;
@@ -3324,6 +3412,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		buffer.InvalidatePushConstants();
 	}
 
+	bool pushed = false;
 	if (!m_descriptor_writes.empty()) {
 		EXIT_IF(pipeline.descriptor_set_layout == nullptr);
 		if (DescriptorOffsetAuditEnabled()) [[unlikely]] {
@@ -3368,6 +3457,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(),
 			    known_miss);
 			CountDescriptorPushMiss(result, m_descriptor_writes);
+			pushed = true;
 		} else {
 			const CommitStats::SubScope desc_scope(CommitStats::Sub::DescSet);
 			const bool fresh = std::ranges::any_of(
@@ -3376,6 +3466,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		if (pass != nullptr) [[unlikely]] {
 			pass->descriptor_ticks += CpGaps::Tsc() - descriptor_start;
+		}
+	}
+	if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics) {
+		// What is in effect now, whether it was pushed for this draw or an earlier one.
+		m_pushed_buffers.swap(m_descriptor_buffers);
+		if (!pushed && !partial) {
+			m_pushed_buffers.clear();
 		}
 	}
 	CommitStats::StepMark(CommitStats::Step::CbDescriptors);

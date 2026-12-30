@@ -200,7 +200,7 @@ namespace {
 struct ResolveCounts {
 	uint64_t looked_up = 0, found = 0, find_taken = 0, read_taken = 0, structure_stale = 0,
 	         read_unclean = 0, verify_checks = 0, verify_mismatches = 0, verify_raced = 0,
-	         unclean_unseen = 0, unclean_moved = 0, unclean_clean = 0;
+	         unclean_unseen = 0, unclean_moved = 0, unclean_clean = 0, read_kept = 0;
 };
 
 ResolveCounts LoadTotals() {
@@ -212,7 +212,8 @@ ResolveCounts LoadTotals() {
 	        load(g_totals.structure_stale), load(g_totals.read_unclean),
 	        load(g_totals.verify_checks), load(g_totals.verify_mismatches),
 	        load(g_totals.verify_raced),    load(g_totals.unclean_unseen),
-	        load(g_totals.unclean_moved),   load(g_totals.unclean_clean)};
+	        load(g_totals.unclean_moved),   load(g_totals.unclean_clean),
+	        load(g_totals.read_kept)};
 }
 
 void PrintCounts(const char* label, const ResolveCounts& now, const ResolveCounts& since) {
@@ -220,14 +221,14 @@ void PrintCounts(const char* label, const ResolveCounts& now, const ResolveCount
 	            " taken by FindBuffers, %" PRIu64 " bound as reads, %" PRIu64
 	            " structure-stale, %" PRIu64 " not clean; verify %" PRIu64 " checks, %" PRIu64
 	            " mismatches, %" PRIu64 " raced by a fault; not clean: %" PRIu64 " unseen, %" PRIu64
-	            " moved, %" PRIu64 " clean at commit\n",
+	            " moved, %" PRIu64 " clean at commit; %" PRIu64 " reads kept\n",
 	            label, now.looked_up - since.looked_up, now.found - since.found,
 	            now.find_taken - since.find_taken, now.read_taken - since.read_taken,
 	            now.structure_stale - since.structure_stale, now.read_unclean - since.read_unclean,
 	            now.verify_checks - since.verify_checks,
 	            now.verify_mismatches - since.verify_mismatches, now.verify_raced - since.verify_raced,
 	            now.unclean_unseen - since.unclean_unseen, now.unclean_moved - since.unclean_moved,
-	            now.unclean_clean - since.unclean_clean);
+	            now.unclean_clean - since.unclean_clean, now.read_kept - since.read_kept);
 }
 
 constexpr uint64_t SummaryIntervalNs = 10'000'000'000ull;

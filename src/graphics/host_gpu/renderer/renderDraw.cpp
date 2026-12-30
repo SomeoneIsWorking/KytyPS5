@@ -834,10 +834,43 @@ static bool PixelShaderHasDepthOrCoverageSideEffects(const HW::ShaderRegisters& 
 	       db.shader_dual_export_enable || db.shader_execute_on_noop || sh_regs.AlphaToMask();
 }
 
+struct PreparedIndexBuffer {
+	vk::Buffer     buffer = nullptr;
+	vk::DeviceSize offset = 0;
+	vk::IndexType  type   = vk::IndexType::eUint16;
+
+	bool operator==(const PreparedIndexBuffer&) const = default;
+};
+
+struct PreparedVertexBuffers {
+	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
+
+	std::array<vk::Buffer, MaxBuffers>     buffers {};
+	std::array<vk::DeviceSize, MaxBuffers> offsets {};
+	std::array<vk::DeviceSize, MaxBuffers> sizes {};
+	uint32_t                               count = 0;
+
+	bool operator==(const PreparedVertexBuffers& other) const {
+		return count == other.count &&
+		       std::equal(buffers.begin(), buffers.begin() + count, other.buffers.begin()) &&
+		       std::equal(offsets.begin(), offsets.begin() + count, other.offsets.begin()) &&
+		       std::equal(sizes.begin(), sizes.begin() + count, other.sizes.begin());
+	}
+};
+
+// The vertex and index buffers of the last draw: the reads they came from, and what is bound.
+struct DrawGeometry {
+	std::array<BufferCache::KeptRead, PreparedVertexBuffers::MaxBuffers> vertex_reads;
+	BufferCache::KeptRead                                                index_read;
+	PreparedVertexBuffers                                                vertex_bound;
+	PreparedIndexBuffer                                                  index_bound;
+};
+
 // One per RenderExecutor, reused by every draw instead of being value-initialised (tens of KB)
 // each time. Reset() returns it to the value-initialised state for every field a draw reads
 // before writing: the fields below `programs` are bookkeeping for that.
 struct DrawRenderState {
+	DrawGeometry          geometry;
 	RenderDepthInfo       depth_info;
 	RenderColorInfo       color_info[RENDER_COLOR_ATTACHMENTS_MAX] = {};
 	uint32_t              color_count                              = 0;
@@ -1273,12 +1306,6 @@ struct DrawIndexBufferSource {
 	uint32_t      guest_element_size = 0;
 };
 
-struct PreparedIndexBuffer {
-	vk::Buffer     buffer = nullptr;
-	vk::DeviceSize offset = 0;
-	vk::IndexType  type   = vk::IndexType::eUint16;
-};
-
 struct PreparedIndirectBuffers {
 	vk::Buffer     args         = nullptr;
 	vk::DeviceSize args_offset  = 0;
@@ -1418,15 +1445,6 @@ static uint64_t VertexBufferDescriptorSize(const ShaderVertexInputBuffer& buffer
 	}
 	return size;
 }
-
-struct PreparedVertexBuffers {
-	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
-
-	std::array<vk::Buffer, MaxBuffers>     buffers {};
-	std::array<vk::DeviceSize, MaxBuffers> offsets {};
-	std::array<vk::DeviceSize, MaxBuffers> sizes {};
-	uint32_t                               count = 0;
-};
 
 bool DrawPrep::CollectVertexRanges(const ShaderVertexInputInfo& vs_input_info,
                                    VertexRangePlan& ranges, uint32_t& invalid) {
@@ -1598,6 +1616,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&                
 static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
                                      const ShaderVertexInputInfo&     vs_input_info,
                                      const DrawPrep::VertexRangePlan* planned,
+                                     DrawGeometry&                    geometry,
                                      PreparedVertexBuffers&           prepared) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
@@ -1644,8 +1663,8 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
 	for (uint32_t i = 0; i < ranges->merged_count; i++) {
 		const auto& range           = ranges->merged[i];
 		const auto  size            = range.acquired_end - range.base_address;
-		const auto [handle, offset] =
-		    cache.ObtainBuffer(RecordTarget {buffer}, range.base_address, size, false);
+		const auto [handle, offset] = cache.ObtainKeptRead(
+		    RecordTarget {buffer}, geometry.vertex_reads[i], range.base_address, size);
 		acquired[i]                 = {handle, offset};
 		SetVulkanObjectNameF(
 		    buffer.GetContext().GetGraphics().device, handle->Handle(),
@@ -3350,7 +3369,8 @@ void RenderExecutor::DrawRunVerify(const DrawRenderState& state, const RenderSta
 }
 
 static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffer,
-                                              const DrawIndexBufferSource& source) {
+                                              const DrawIndexBufferSource& source,
+                                              DrawGeometry&                geometry) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 	PreparedIndexBuffer prepared;
 	if (source.size == 0) {
@@ -3365,8 +3385,8 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		                     "Kyty.IndexBuffer[guest=transient size=0x{:x} type={}]", source.size,
 		                     static_cast<uint32_t>(source.type));
 	} else {
-		auto [buffer_ptr, offset] = buffer.GetContext().GetBufferCache().ObtainBuffer(
-		    RecordTarget {buffer}, source.address, source.size, false);
+		auto [buffer_ptr, offset] = buffer.GetContext().GetBufferCache().ObtainKeptRead(
+		    RecordTarget {buffer}, geometry.index_read, source.address, source.size);
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
 		SetVulkanObjectNameF(buffer.GetContext().GetGraphics().device, prepared.buffer,
@@ -3376,8 +3396,13 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	return prepared;
 }
 
+// `kept`: the draw is in the last one's rendering instance, so what that bound is still bound.
 static void CommitVertexBuffers(const CommandSink&           vk_buffer,
-                                const PreparedVertexBuffers& prepared) {
+                                const PreparedVertexBuffers& prepared, bool kept,
+                                PreparedVertexBuffers& bound) {
+	if (kept && prepared == bound) {
+		return;
+	}
 	for (uint32_t i = 0; i < prepared.count; i++) {
 		EXIT_IF(prepared.buffers[i] == nullptr);
 	}
@@ -3386,12 +3411,15 @@ static void CommitVertexBuffers(const CommandSink&           vk_buffer,
 		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
 		                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
 	}
+	bound = prepared;
 }
 
-static void CommitIndexBuffer(const CommandSink& vk_buffer, const PreparedIndexBuffer& prepared) {
-	if (prepared.buffer == nullptr) {
+static void CommitIndexBuffer(const CommandSink& vk_buffer, const PreparedIndexBuffer& prepared,
+                              bool kept, PreparedIndexBuffer& bound) {
+	if (prepared.buffer == nullptr || (kept && prepared == bound)) {
 		return;
 	}
+	bound = prepared;
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
 
@@ -4115,12 +4143,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			}
 		}
 		if (CpCommit::Enabled(CpCommit::Part::Draws)) {
-			AcquireVertexBuffersInto(buffer, state.vertex_info[0], vertex_ranges, vertex_bindings);
+			AcquireVertexBuffersInto(buffer, state.vertex_info[0], vertex_ranges, state.geometry,
+			                         vertex_bindings);
 		} else {
 			vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_ranges);
 		}
 		CommitStats::StepMark(CommitStats::Step::VertexAcquire);
-		index_binding = PrepareIndexBuffer(buffer, index_source);
+		index_binding = PrepareIndexBuffer(buffer, index_source, state.geometry);
 	}
 	PreparedIndirectBuffers indirect_buffers;
 	MeshIndirect::Converter::Slot mesh_slot;
@@ -4194,11 +4223,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// buffers).
 		vertex_bindings = PreparedVertexBuffers {};
 		if (CpCommit::Enabled(CpCommit::Part::Draws)) {
-			AcquireVertexBuffersInto(buffer, state.vertex_info[0], nullptr, vertex_bindings);
+			AcquireVertexBuffersInto(buffer, state.vertex_info[0], nullptr, state.geometry,
+			                         vertex_bindings);
 		} else {
 			vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0], nullptr);
 		}
-		index_binding = PrepareIndexBuffer(buffer, index_source);
+		index_binding = PrepareIndexBuffer(buffer, index_source, state.geometry);
 		if (indirect != nullptr) {
 			indirect_buffers = ObtainIndirectBuffers(buffer, *indirect);
 		}
@@ -4223,11 +4253,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			if (!mesh_active) {
 				vertex_bindings = PreparedVertexBuffers {};
 				if (CpCommit::Enabled(CpCommit::Part::Draws)) {
-					AcquireVertexBuffersInto(buffer, state.vertex_info[0], nullptr, vertex_bindings);
+					AcquireVertexBuffersInto(buffer, state.vertex_info[0], nullptr, state.geometry,
+					                         vertex_bindings);
 				} else {
 					vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0], nullptr);
 				}
-				index_binding = PrepareIndexBuffer(buffer, index_source);
+				index_binding = PrepareIndexBuffer(buffer, index_source, state.geometry);
 			}
 			if (indirect != nullptr) {
 				indirect_buffers = ObtainIndirectBuffers(buffer, *indirect);
@@ -4487,7 +4518,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	CommitStats::StepMark(CommitStats::Step::DrawScope);
 	if (!mesh_active) {
 		const CommitStats::SubScope vertex_scope(CommitStats::Sub::VertexCommit);
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(vk_buffer, vertex_bindings, m_run_active, state.geometry.vertex_bound);
 	}
 	CommitStats::StepMark(CommitStats::Step::VertexCommit);
 	if (state.ps_active && !draw.IsIndexed()) {
@@ -4534,7 +4565,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	CommitStats::StepMark(CommitStats::Step::CbTail);
 	CommitStats::Mark(CommitStats::Phase::CommitBindings);
-	if (!mesh_active) CommitIndexBuffer(vk_buffer, index_binding);
+	if (!mesh_active) CommitIndexBuffer(vk_buffer, index_binding, m_run_active, state.geometry.index_bound);
 	CommitStats::StepMark(CommitStats::Step::IndexCommit);
 
 	// KYTY_DRAW_RUN continuation: the dynamic state is a function of the same registers, targets and

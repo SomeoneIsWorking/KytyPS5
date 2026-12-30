@@ -38,6 +38,7 @@ struct ResolveTotals {
 	std::atomic<uint64_t> found {0};            // of those, covered by a registered buffer
 	std::atomic<uint64_t> find_taken {0};       // FindBuffers used the worker's buffer
 	std::atomic<uint64_t> read_taken {0};       // RebindBuffers bound it
+	std::atomic<uint64_t> read_kept {0};        // RebindBuffers kept the last use's (ReadHolds)
 	std::atomic<uint64_t> structure_stale {0};  // the structure log met the range
 	std::atomic<uint64_t> read_unclean {0};     // not seen clean, or touched since: normal lookup
 	std::atomic<uint64_t> verify_checks {0};

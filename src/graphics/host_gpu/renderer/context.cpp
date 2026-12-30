@@ -820,6 +820,7 @@ int32_t CommandBuffer::PushDescriptors(vk::PipelineBindPoint point, vk::Pipeline
 		// equal to this (its upload deduplicated to the same range) is then recorded again, which
 		// is only redundant; the Sky Garden start avoids no push at all (DescriptorPushesAvoided).
 		StateSink().pushDescriptorSetKHR(point, layout, set, count, writes);
+		m_descriptor_epochs[BindingPointIndex(point)]++;
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DescriptorPushes);
 		state.layout    = nullptr;
 		state.bound_set = nullptr;

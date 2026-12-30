@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
@@ -3080,6 +3081,7 @@ bool BufferCache::ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
 	result       = {&buffer, buffer.Offset(vaddr)};
 	if (apply) {
 		TouchBuffer(buffer);
+		NoteReadProof(clean_signature, 0, m_bda_structure_epoch.load(std::memory_order_acquire));
 		if (DrawPrep::ResolveDigest::Gate::On()) [[unlikely]] {
 			FoldResolved(vaddr, size, result);
 		}
@@ -3763,6 +3765,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(RecordTarget target, uint
                                                        uint64_t size, bool is_written,
                                                        bool is_texel_buffer, BufferId id) {
 	DrawPrep::ResolveCensus::NoteBufferRead(vaddr, size);
+	m_read_proof.signature = 0;
 	auto& command = target.Command();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
@@ -3781,6 +3784,51 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(RecordTarget target, uint
 		FoldResolved(vaddr, size, obtained);
 	}
 	return obtained;
+}
+
+void BufferCache::NoteReadProof(uint64_t signature, uint64_t epoch, uint64_t structure) noexcept {
+	// KYTY_BINDING_EPOCH_MEMO_VERIFY compares every lookup, so none is kept.
+	m_read_proof = {m_binding_memo_verify == 0 && structure != UINT64_MAX ? signature : 0, epoch,
+	                structure, m_scheduler.CurrentTick(), m_gc_tick};
+}
+
+bool BufferCache::ReadHolds(const ReadProof& proof, uint64_t vaddr, uint64_t size) const noexcept {
+	return proof.signature != 0 && ReadBufferHolds(proof) && proof.gc_tick == m_gc_tick &&
+	       proof.tick == m_scheduler.CurrentTick() &&
+	       (proof.epoch == 0 || proof.epoch == SyncEpoch::Current()) &&
+	       m_memory_tracker.RangeSignature(vaddr, size) == proof.signature;
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::ObtainKeptRead(RecordTarget target, KeptRead& kept,
+                                                         uint64_t vaddr, uint64_t size) {
+	const bool verify = DrawPrep::ResolveVerifyMode() != 0;
+	const bool holds  = kept.vaddr == vaddr && kept.size == size &&
+	                   ReadHolds(kept.proof, vaddr, size) && !DrawPrep::ResolveDigest::Gate::On();
+	if (holds && !verify) {
+		DrawPrep::ResolveCensus::NoteBufferRead(vaddr, size);
+		return {kept.buffer, kept.offset};
+	}
+	const auto [buffer, offset] = ObtainBuffer(target, vaddr, size, false);
+	if (holds) {
+		OwnedCounters::Add(DrawPrep::GetResolveTotals().verify_checks, 1);
+		// Two copies into the stream ring may differ.
+		if (kept.buffer != buffer || (kept.offset != offset && buffer != &m_stream_buffer)) {
+			DrawPrep::ReportResolveMismatch("kept geometry read", vaddr, size);
+		}
+	}
+	kept = {vaddr, size, buffer, offset, m_read_proof};
+	return {buffer, offset};
+}
+
+void BufferCache::FoldKeptRead(uint64_t vaddr, uint64_t size, BufferId id,
+                               const vk::DescriptorBufferInfo& descriptor,
+                               uint32_t                        adjustment) const {
+	const auto* buffer = m_slot_buffers.try_get(id);
+	const bool  cached = buffer != nullptr && buffer->Handle() == descriptor.buffer;
+	DrawPrep::ResolveDigest::FoldBuffer(vaddr, size, vaddr);
+	FoldReadBinding(vaddr, size,
+	                cached ? buffer->Offset(vaddr) : descriptor.offset + adjustment, descriptor,
+	                adjustment);
 }
 
 void BufferCache::FoldResolved(uint64_t vaddr, uint64_t size,
@@ -4263,6 +4311,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(RecordTarget tar
 				}
 				BufferLookupStats::SetOutcome(cross ? LookupOutcome::MemoCross : LookupOutcome::MemoHit);
 			}
+			NoteReadProof(before, epoch,
+			              stream ? m_bda_structure_epoch.load(std::memory_order_acquire)
+			                     : memo.guard);
 			if (m_binding_memo_verify != 0) {
 				const auto copy = memo;
 				return VerifyBindingHit(target, copy, hit, id, cross);
@@ -4354,6 +4405,7 @@ bool BufferCache::TryLeanReadMiss(RecordTarget target, uint64_t vaddr, uint64_t 
 	if (m_binding_hot_enabled) {
 		BindingHotMemoSlot(vaddr, size) = entry;
 	}
+	NoteReadProof(before, epoch, structure);
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoRecords);
 	m_binding_memo_totals.records++;
 	return true;
@@ -4405,6 +4457,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
 	if (m_binding_hot_enabled) {
 		BindingHotMemoSlot(vaddr, size) = entry;
 	}
+	NoteReadProof(entry.signature, epoch, m_bda_structure_epoch.load(std::memory_order_acquire));
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoRecords);
 	m_binding_memo_totals.records++;
 }

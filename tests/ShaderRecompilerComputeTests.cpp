@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
 #include "graphics/guest_gpu/command_processor/cpSequencer.h"
+#include "graphics/guest_gpu/command_processor/drawGroup.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -58,6 +59,7 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/syncEpoch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -19677,6 +19679,44 @@ public:
                 static_cast<unsigned long long>(DrawRun::GetTotals().verify_checks.load()));
   }
 
+  // Writes a DrawGroup packet of draws with four vertex and eight pixel user SGPRs.
+  class DrawGroupWriter {
+  public:
+    explicit DrawGroupWriter(bool indirect) {
+      m_group.magic = KYTY_GPU_DRAW_GROUP_MAGIC;
+      m_group.version = KYTY_GPU_DRAW_GROUP_VERSION;
+      m_group.stages = 2;
+      m_group.flags = indirect ? KYTY_GPU_DRAW_GROUP_INDIRECT : 0;
+      m_group.row_words = sizeof(KytyGpuDrawRow) / sizeof(u32) + 12u;
+      m_group.stage[0].first_register = Pm4::SPI_SHADER_USER_DATA_GS_0;
+      m_group.stage[0].words = 4;
+      m_group.stage[1].first_register = Pm4::SPI_SHADER_USER_DATA_PS_0;
+      m_group.stage[1].words = 8;
+      for (auto &stage: m_group.stage) {
+        stage.table_word = KYTY_GPU_DRAW_NO_TABLE;
+      }
+    }
+    void Add(const KytyGpuDrawRow &row, const std::array<u32, 4> &vertex, const std::vector<u32> &pixel) {
+      m_group.draws++;
+      std::array<u32, sizeof(row) / sizeof(u32)> words{};
+      std::memcpy(words.data(), &row, sizeof(row));
+      m_rows.insert(m_rows.end(), words.begin(), words.end());
+      m_rows.insert(m_rows.end(), vertex.begin(), vertex.end());
+      m_rows.insert(m_rows.end(), pixel.begin(), pixel.end());
+    }
+    void AppendTo(std::vector<u32> &stream) const {
+      std::array<u32, sizeof(m_group) / sizeof(u32)> words{};
+      std::memcpy(words.data(), &m_group, sizeof(m_group));
+      stream.push_back(KYTY_PM4(1u + words.size() + m_rows.size(), Pm4::IT_NOP, Pm4::R_ZERO));
+      stream.insert(stream.end(), words.begin(), words.end());
+      stream.insert(stream.end(), m_rows.begin(), m_rows.end());
+    }
+
+  private:
+    KytyGpuDrawGroup m_group{};
+    std::vector<u32> m_rows;
+  };
+
   // KYTY_DRAW_RUN with vertex input that changes inside one run: draws of one structure (programs,
   // registers, no T# or S#) whose vertex tables, passed in user SGPRs, give each draw another
   // layout: stride, attribute offset (in the V# and in the attribute word), one or two bindings,
@@ -19692,6 +19732,8 @@ public:
     constexpr uint64_t pixel_offset = 0x2000;
     constexpr uint64_t metadata_offset = 0x3000;
     constexpr uint64_t tables_offset = 0x4000;
+    constexpr uint64_t constants_offset = 0x5000;
+    constexpr uint64_t indices_offset = 0x6000;
     constexpr uint64_t data_offset = 0x10000;
     constexpr uint64_t target_offset = 0x80000;
     constexpr uint32_t extent = 32;
@@ -19719,11 +19761,17 @@ public:
     vertex_code.push_back(EncodeExp0(0x20, 0xf));
     vertex_code.push_back(EncodeExp1(12, 12, 12, 14));
     AppendEnd(&vertex_code);
-    // The interpolated colour value in red, green and blue, 1 in alpha.
+    // The interpolated colour value in red, green and blue, the sum of the two constants (V#s
+    // s[0:3] and s[4:7]) in alpha.
     std::vector<u32> pixel_code;
     pixel_code.push_back(EncodeVintrp(0, 20, 0, 0, 0));
     pixel_code.push_back(EncodeVintrp(1, 20, 0, 0, 1));
-    AppendVMovLiteral(&pixel_code, 21, 0x3f800000u);
+    for (u32 c = 0; c < 2; c++) {
+      pixel_code.push_back(EncodeMubuf0(0x0cu, 0, false, false)); // buffer_load_dword
+      pixel_code.push_back(EncodeMubuf1(21 + c, c, 0));
+    }
+    pixel_code.push_back(EncodeSopp(0x0c, 0));
+    pixel_code.push_back(EncodeVop2(0x03u, 21, Vgpr(21), 22)); // v_add_f32
     pixel_code.push_back(EncodeExp0(0x00, 0xf));
     pixel_code.push_back(EncodeExp1(20, 20, 20, 21));
     AppendEnd(&pixel_code);
@@ -19851,12 +19899,38 @@ public:
                        static_cast<u32>(attribute_table >> 32u)};
     }
     const std::array<u32, 3> draw{0xc0012d00u, 3u, 0x2u};
+    // The constants; every one at another offset from the descriptor alignment.
+    std::array<float, 4> constants{0.25f, 0.75f, 2.0f, 4.0f};
+    const auto constant_address = [&](u32 c) { return base + constants_offset + uint64_t{c} * 0x104u; };
+    std::array<ShaderBufferResource, constants.size()> constant_sharps{};
+    for (u32 c = 0; c < constants.size(); c++) {
+      std::memcpy(memory + (constant_address(c) - base), &constants[c], sizeof(float));
+      constant_sharps[c].UpdateAddress48(constant_address(c));
+      constant_sharps[c].fields[2] = 4;
+      constant_sharps[c].fields[3] = DstSel(4, 5, 6, 7) |
+                                     (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) |
+                                     (3u << 28u); // bounds in bytes
+    }
+    // Three indices from the first or the fifth entry, the latter short or long; the arguments of a
+    // draw with each. The zeros at 0x40 make a triangle of no area.
+    const std::array<uint16_t, 3> short_indices{0, 1, 2};
+    const std::array<uint16_t, 7> later_indices{77, 77, 77, 77, 0, 1, 2};
+    const std::array<u32, 7> long_indices{77, 77, 77, 77, 0, 1, 2};
+    std::memcpy(memory + indices_offset, short_indices.data(), sizeof(short_indices));
+    std::memcpy(memory + indices_offset + 0x100, long_indices.data(), sizeof(long_indices));
+    std::memcpy(memory + indices_offset + 0x180, later_indices.data(), sizeof(later_indices));
+    for (u32 k = 0; k < 2; k++) {
+      const std::array<u32, 5> arguments{3, 1, k * 4u, 0, 0}; // indices, instances, first index
+      std::memcpy(memory + indices_offset + 0x200 + k * 0x20u, arguments.data(), sizeof(arguments));
+    }
 
     const auto context_owner = MakeRenderContext();
     auto &context = *context_owner;
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
     uint64_t continued = 0;
+    uint64_t kept = 0;
+    uint64_t kept_continued = 0;
     context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
       GraphicsInitJmpTables();
       CommandProcessor processor(context, 0);
@@ -19900,6 +19974,10 @@ public:
       shaders.SetEsShaderBase(vertex_address);
       shaders.SetPsShaderBase(pixel_address);
       shaders.SetGsShaderResource2({.user_sgpr = 4});
+      shaders.SetPsShaderResource2({.user_sgpr = 8});
+      for (u32 i = 0; i < 8; i++) {
+        shaders.SetPsUserSgpr(i, constant_sharps[i / 4].fields[i % 4], HW::UserSgprType::Unknown);
+      }
 
       RenderColorInfo color{};
       RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), color, 0);
@@ -19974,6 +20052,192 @@ public:
         Require(name, "no run without the switch", continued == 0,
                 "the run bookkeeping ran without KYTY_DRAW_RUN");
       }
+      // What a draw keeps of the last one's bindings (BufferCache::ReadHolds, the narrowed push,
+      // the vertex buffer binding): draws that change none, one or all of the vertex data and the
+      // two constants, while the guest and the command stream rewrite both under them. The wanted
+      // sums are the test's own.
+      struct Step {
+        u32 layout;
+        std::array<u32, 2> constants;
+        bool rewrite = false; // a WRITE_DATA of the first constant and the colours before it
+      };
+      constexpr std::array<Step, 9> steps{{{3, {0, 1}},
+                                           {3, {0, 1}},
+                                           {3, {2, 1}},
+                                           {3, {2, 3}},
+                                           {3, {2, 3}, true},
+                                           {3, {2, 3}},
+                                           {5, {0, 3}},
+                                           {3, {3, 0}},
+                                           {3, {3, 0}, true}}};
+      const auto color_address = [&](u32 k) { return base + data_offset + uint64_t{k} * 0x1000u + 0x100u; };
+      std::array<float, layouts.size()> colors{};
+      for (u32 k = 0; k < layouts.size(); k++) {
+        colors[k] = value(k);
+      }
+      auto &memory_reads = DrawPrep::GetResolveTotals();
+      const auto kept_before = memory_reads.read_kept.load();
+      const auto rounds_before = totals.continued.load();
+      const auto resolve_mismatches = memory_reads.verify_mismatches.load();
+      float next = 8.0f; // every rewritten value is another one
+      // The same draws unindexed, indexed, and indexed as the port's packets (DrawGroup), whose rows
+      // name an index buffer, first vertex and instance count only where these change.
+      enum class Form : uint8_t { Auto, Indexed, Group, IndirectGroup };
+      constexpr std::array<Form, 10> forms{Form::Auto,  Form::Auto,  Form::Indexed,       Form::Indexed,
+                                           Form::Group, Form::Group, Form::IndirectGroup, Form::IndirectGroup,
+                                           Form::Group, Form::Indexed};
+      for (u32 round = 0; round < forms.size(); round++) {
+        const auto form = forms[round];
+        const auto write_backing = [&](uint64_t address, const void *data, uint64_t size) {
+          Require(name, "guest write", Libs::LibKernel::Memory::TryWriteBacking(address, data, size),
+                  "the backing could not be written");
+          context.GetBufferCache().InvalidateMemory(address, size);
+        };
+        if (round != 0) {
+          constants[3] = next++;
+          write_backing(constant_address(3), &constants[3], sizeof(float));
+          colors[3] = next++;
+          const std::array<float, 3> written{colors[3], colors[3], colors[3]};
+          write_backing(color_address(3), written.data(), sizeof(written));
+          SyncEpoch::Advance(); // a submission does
+        }
+        clear();
+        std::vector<u32> stream;
+        const auto write_data = [&](uint64_t address, float data) {
+          stream.insert(stream.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0u, static_cast<u32>(address),
+                                       static_cast<u32>(address >> 32u), std::bit_cast<u32>(data)});
+        };
+        float color_sum = 0;
+        float constant_sum = 0;
+        if (form != Form::Auto) {
+          // Values no draw may keep.
+          stream.insert(stream.end(), {KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 0), Pm4::GE_INDX_OFFSET, 5u,
+                                       KYTY_PM4(2, Pm4::IT_NUM_INSTANCES, 0), 3u});
+        }
+        std::optional<DrawGroupWriter> group;
+        const auto end_group = [&] {
+          if (group) {
+            group->AppendTo(stream);
+            group.reset();
+          }
+        };
+        uint64_t bound_indices = 0;
+        bool first_draw = true;
+        for (const auto &step: steps) {
+          if (step.rewrite) {
+            end_group();
+            constants[step.constants[0]] = next++;
+            write_data(constant_address(step.constants[0]), constants[step.constants[0]]);
+            colors[step.layout] = next++;
+            for (u32 v = 0; v < 3; v++) {
+              write_data(color_address(step.layout) + v * 4u, colors[step.layout]);
+            }
+          }
+          // An indexed round begins with nothing drawn, so that a draw left with those indices shows.
+          const bool empty = first_draw && form != Form::Auto;
+          if (!empty) {
+            constant_sum += constants[step.constants[0]] + constants[step.constants[1]];
+            color_sum += colors[step.layout];
+          }
+          std::vector<u32> pixel_words;
+          for (const auto c: step.constants) {
+            pixel_words.insert(pixel_words.end(), std::begin(constant_sharps[c].fields),
+                               std::end(constant_sharps[c].fields));
+          }
+          const u32 buffer = static_cast<u32>(&step - steps.data()) % 2;
+          const u32 index_type = buffer != 0 ? round % 2 : 0; // another type ends a run
+          const auto index_address =
+              base + indices_offset + (empty ? 0x40u : buffer == 0 ? 0u : index_type != 0 ? 0x100u : 0x180u);
+          KytyGpuDrawRow row{};
+          row.draw[0] = 3;
+          row.draw[1] = buffer * 4u;
+          row.draw[2] = 3;
+          if (first_draw) {
+            row.sets |= KYTY_GPU_DRAW_FIRST_VERTEX | KYTY_GPU_DRAW_INSTANCES;
+            row.instances = 1;
+            first_draw = false;
+          }
+          if (bound_indices != index_address) {
+            row.sets |= KYTY_GPU_DRAW_INDEX_BASE | KYTY_GPU_DRAW_INDEX_COUNT | KYTY_GPU_DRAW_INDEX_TYPE;
+            row.index_base[0] = static_cast<u32>(index_address);
+            row.index_base[1] = static_cast<u32>(index_address >> 32u);
+            row.index_count = 3 + buffer * 4u;
+            row.index_type = index_type;
+            bound_indices = index_address;
+          }
+          if (form == Form::Group || form == Form::IndirectGroup) {
+            if (form == Form::IndirectGroup) {
+              const auto arguments = base + indices_offset + 0x200u;
+              row.sets |= KYTY_GPU_DRAW_ARGUMENTS;
+              row.arguments[0] = static_cast<u32>(arguments);
+              row.arguments[1] = static_cast<u32>(arguments >> 32u);
+              row.draw[0] = buffer * 0x20u;
+              row.draw[1] = 0;
+              row.draw[2] = 0;
+            }
+            if (!group) {
+              group.emplace(form == Form::IndirectGroup);
+            }
+            group->Add(row, user_sgprs[step.layout], pixel_words);
+          } else {
+            stream.push_back(KYTY_PM4(6, Pm4::IT_SET_SH_REG, Pm4::R_ZERO));
+            stream.push_back(Pm4::SPI_SHADER_USER_DATA_GS_0);
+            stream.insert(stream.end(), user_sgprs[step.layout].begin(), user_sgprs[step.layout].end());
+            stream.push_back(KYTY_PM4(10, Pm4::IT_SET_SH_REG, Pm4::R_ZERO));
+            stream.push_back(Pm4::SPI_SHADER_USER_DATA_PS_0);
+            stream.insert(stream.end(), pixel_words.begin(), pixel_words.end());
+            if (form == Form::Auto) {
+              stream.insert(stream.end(), draw.begin(), draw.end());
+            } else {
+              if ((row.sets & KYTY_GPU_DRAW_INSTANCES) != 0) {
+                stream.insert(stream.end(), {KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 0), Pm4::GE_INDX_OFFSET,
+                                             0u, KYTY_PM4(2, Pm4::IT_NUM_INSTANCES, 0), 1u});
+              }
+              if ((row.sets & KYTY_GPU_DRAW_INDEX_BASE) != 0) {
+                stream.insert(stream.end(),
+                              {KYTY_PM4(3, Pm4::IT_INDEX_BASE, 0), row.index_base[0], row.index_base[1],
+                               KYTY_PM4(2, Pm4::IT_INDEX_BUFFER_SIZE, 0), row.index_count,
+                               KYTY_PM4(2, Pm4::IT_INDEX_TYPE, 0), row.index_type});
+              }
+              stream.push_back(KYTY_PM4(5, Pm4::IT_DRAW_INDEX_OFFSET_2, 0));
+              stream.insert(stream.end(), std::begin(row.draw), std::end(row.draw));
+            }
+          }
+        }
+        end_group();
+        Pm4Execution execution;
+        Require(name, "kept stream", processor.Process(execution, stream) == Pm4ProcessResult::Complete,
+                "the draw stream did not complete");
+        const auto image = read();
+        bool right = image.size() == size_t{extent} * extent * 4u;
+        for (size_t i = 0; right && i < image.size(); i++) {
+          right = std::abs(std::bit_cast<float>(image[i]) - (i % 4 == 3 ? constant_sum : color_sum)) < 1e-2f;
+        }
+        Require(name, "kept bindings", right,
+                "round " + std::to_string(round) + " (form " + std::to_string(static_cast<u32>(form)) +
+                    "): a draw read data that is not its own; wanted " +
+                    std::to_string(color_sum) + " and " + std::to_string(constant_sum) + ", got " +
+                    (image.size() >= 4 ? std::to_string(std::bit_cast<float>(image[0])) + " and " +
+                                             std::to_string(std::bit_cast<float>(image[3]))
+                                       : std::string("no pixels")));
+      }
+      kept = memory_reads.read_kept.load() - kept_before;
+      kept_continued = totals.continued.load() - rounds_before;
+      Require(name, "kept binding verify",
+              memory_reads.verify_mismatches.load() == resolve_mismatches,
+              "a kept binding differed from its lookup");
+      // A guest write that no submission announces ends what a read of clean memory rests on.
+      constexpr uint64_t clean_offset = 0x18000;
+      constexpr uint64_t clean_size = 0x5000;
+      auto &cache = context.GetBufferCache();
+      (void)cache.ObtainBuffer(RecordTarget{scheduler.Current()}, base + clean_offset, clean_size, false);
+      const auto proof = cache.LastReadProof();
+      Require(name, "kept clean read", cache.ReadHolds(proof, base + clean_offset, clean_size),
+              "an unchanged range would be looked up again");
+      cache.InvalidateMemory(base + clean_offset + 0x4000u, sizeof(u32));
+      Require(name, "kept read after a guest write",
+              !cache.ReadHolds(proof, base + clean_offset, clean_size),
+              "a range the guest wrote would be kept");
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
@@ -19986,8 +20250,9 @@ public:
     Require(name, "release direct backing",
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
             "vertex input allocation release failed");
-    std::printf("[gpu]     %-32s ok (continued %llu)\n", name,
-                static_cast<unsigned long long>(continued));
+    std::printf("[gpu]     %-32s ok (continued %llu and %llu, reads kept %llu)\n", name,
+                static_cast<unsigned long long>(continued),
+                static_cast<unsigned long long>(kept_continued), static_cast<unsigned long long>(kept));
   }
 
   // KYTY_DRAW_PREP_DISPATCH (drawPrep.h): direct dispatches of a compute shader that stores its

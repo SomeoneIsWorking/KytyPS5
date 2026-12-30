@@ -231,6 +231,32 @@ The uniform view only changes the alignment where `minUniformBufferOffsetAlignme
 Z1 Extreme 780M, RADV), so a verify run on them cannot tell a wrong uniform-view walk. That is why
 there is one walk for both threads.
 
+## Kept reads
+
+A stage's prepared bindings stay for its next use with the same program (`PreparedBindings::buffers`), each plain read with the
+proof of its lookup (`BufferCache::ReadProof`): the range's tracker signature, the sync epoch unless no page was CPU-dirty, the
+buffer structure epoch, the scheduler tick and the collection tick. `FindBuffers` keeps the buffer while the range is the same
+and the structure holds; `RebindBuffers` keeps the descriptor and its offset while the whole proof holds (`ReadHolds`), and looks
+the range up otherwise. These are the rules of `KYTY_BINDING_EPOCH_MEMO`, without its table. Vertex and index ranges do the same
+through `ObtainKeptRead`.
+
+A continuation (`DrawRun`) then writes only the descriptors that differ from the ones in effect (`KeepChangedBuffers`, the range
+from the first to the last changed element of each write) and binds vertex and index buffers only when they differ from the last
+draw's.
+
+Draws of one material may come as one packet (`command_processor/drawGroup.h`, layout in `hybrid/kytyGpuDrawPacket.h`): a NOP
+whose rows each set their registers and go through the handler of the draw packet they stand for. A row's state is the
+registers, as with any draw, so it keeps, continues and falls back by the rules above. A packet of direct draws is a draw to the
+preparation window, one of indirect draws a fence; one of another version is skipped as a NOP.
+
+- The "DrawResolve adoption" line counts the reads kept.
+- `KYTY_DRAW_RESOLVE_VERIFY=1|exit` looks every kept read up again and compares. Two copies into the stream ring may differ and
+  count as raced.
+- `KYTY_BINDING_EPOCH_MEMO_VERIFY` and the resolution digest look at every read: nothing is kept under the first, and under the
+  second a kept read folds what its lookup would.
+- Test: `shader_recompiler_compute_tests --draw-run-vertex-input-only` draws while the guest and the command stream rewrite the
+  constants and vertices of draws that keep them, and sends the same draws as register packets and as draw groups.
+
 ## Resolution digest
 
 `KYTY_DRAW_RESOLVE_DIGEST=1` (drawPrep/resolveDigest.h) hashes what the resolver decided for

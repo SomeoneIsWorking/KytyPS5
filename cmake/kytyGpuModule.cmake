@@ -11,7 +11,7 @@ set(KYTY_GPU_HOST_NIDS "doCCHPPfxkI=KytyGpuAstroHdr" "KMphJjTcNgk=KytyGpuAstroTo
 function(kyty_gpu_module_exports nids_file out_asm out_map)
 	file(STRINGS "${nids_file}" rows REGEX "^KYTY_GPU_NID\\(")
 	set(asm ".text\n")
-	set(map "{\n  global:\n    KytyGpuGetApi;\n    KytyGpuGetNid;\n    KytyGpuCpReplay;\n    KytyGpuSceneDepth;\n")
+	set(map "{\n  global:\n    KytyGpuGetApi;\n    KytyGpuGetNid;\n    KytyGpuCpReplay;\n    KytyGpuSceneDepth;\n    KytyGpuDrawPacketVersion;\n")
 	foreach(row IN LISTS rows)
 		if(NOT row MATCHES "^KYTY_GPU_NID\\(([0-9]+), \"([^\"]+)\", \"([^\"]+)\"")
 			message(FATAL_ERROR "kyty_gpu: unreadable NID row: ${row}")
@@ -46,6 +46,7 @@ function(add_kyty_gpu_module sources link_libraries include_dirs)
 	kyty_gpu_module_exports("${nids_file}" "${asm}" "${map}")
 	add_library(kyty_gpu SHARED ${sources} "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp"
 		"${KYTY_SOURCE_DIR}/hybrid/kytyGpuCpReplay.cpp"
+		"${KYTY_SOURCE_DIR}/hybrid/kytyGpuDrawPacket.cpp"
 		"${KYTY_SOURCE_DIR}/hybrid/kytyGpuSceneDepth.cpp" "${asm}")
 	set_target_properties(kyty_gpu PROPERTIES PREFIX "" LINK_DEPENDS "${map}")
 	target_link_libraries(kyty_gpu PRIVATE ${link_libraries} ${CMAKE_DL_LIBS})

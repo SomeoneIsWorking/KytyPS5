@@ -1741,6 +1741,45 @@ void MeasureWorkerGate(uint32_t reps, const char* only) {
 // ---------------------------------------------------------------------------------------------
 // Packet classification (S0/S6)
 
+// A NOP with draws in it is a draw, or a fence with indirect ones; any other payload is skipped.
+void TestDrawGroupClassification() {
+	using DrawPrep::ClassifyPacket;
+	using DrawPrep::PacketClass;
+	namespace Pm4 = Libs::Graphics::Pm4;
+	using Group   = KytyGpuDrawGroup;
+	constexpr uint32_t row_words = sizeof(KytyGpuDrawRow) / sizeof(uint32_t) + 4u;
+	constexpr uint32_t length    = 1u + sizeof(Group) / sizeof(uint32_t) + 2u * row_words;
+	const auto classify = [&](auto&& change, uint32_t missing = 0) {
+		Group group {};
+		group.magic                   = KYTY_GPU_DRAW_GROUP_MAGIC;
+		group.version                 = KYTY_GPU_DRAW_GROUP_VERSION;
+		group.stages                  = 1;
+		group.draws                   = 2;
+		group.row_words               = row_words;
+		group.stage[0].first_register = Pm4::SPI_SHADER_USER_DATA_GS_0;
+		group.stage[0].words          = 4;
+		change(group);
+		std::array<uint32_t, length> body {};
+		std::memcpy(body.data(), &group, sizeof(group));
+		return ClassifyPacket(KYTY_PM4(length, Pm4::IT_NOP, Pm4::R_ZERO), body.data(),
+		                      length - missing);
+	};
+	Check(classify([](Group&) {}) == PacketClass::Draw, "a draw group is a draw");
+	Check(classify([](Group& group) { group.flags = KYTY_GPU_DRAW_GROUP_INDIRECT; }) ==
+	          PacketClass::Fence,
+	      "a group of indirect draws is a fence");
+	const auto skipped = [&](auto&& change, const char* what, uint32_t missing = 0) {
+		Check(classify(change, missing) == PacketClass::WindowSafe, what);
+	};
+	skipped([](Group& group) { group.magic++; }, "another NOP is skipped");
+	skipped([](Group& group) { group.version++; }, "a group of another version is skipped");
+	skipped([](Group& group) { group.draws = 3; }, "a group longer than its packet is skipped");
+	skipped([](Group& group) { group.stages = 5; }, "a group of too many stages is skipped");
+	skipped([](Group& group) { group.stage[0].first_register = Pm4::SPI_SHADER_USER_DATA_GS_31; },
+	        "a group that sets other registers is skipped");
+	skipped([](Group&) {}, "a group cut off by its buffer's end is skipped", 1);
+}
+
 void TestPacketClassification() {
 	using DrawPrep::ClassifyPacket;
 	using DrawPrep::PacketClass;
@@ -1812,6 +1851,7 @@ void TestPacketClassification() {
 		Check(classify(4, Pm4::IT_NOP, Pm4::R_ZERO, body.data()) == PacketClass::Fence,
 		      "flip marker is a fence");
 	}
+	TestDrawGroupClassification();
 	for (const auto r: {Pm4::R_CONTEXT_STATE, Pm4::R_PUSH_MARKER, Pm4::R_POP_MARKER}) {
 		Check(classify(3, Pm4::IT_NOP, r) == PacketClass::WindowSafe,
 		      "context state and markers are window-safe");

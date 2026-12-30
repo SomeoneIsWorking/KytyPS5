@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/eagerReadbackPages.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/syncEpoch.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -183,6 +184,36 @@ public:
 	[[nodiscard]] bool ObtainResolvedRead(uint64_t vaddr, uint64_t size, BufferId id,
 	                                      uint64_t clean_signature, bool apply,
 	                                      std::pair<Buffer*, uint64_t>& result);
+	// What the buffer and offset a read binding got rest on, held by the binding for its next use
+	// (the rules of KYTY_BINDING_EPOCH_MEMO, without the table).
+	struct ReadProof {
+		uint64_t signature = 0; // MemoryTracker::RangeSignature; 0: nothing may be kept
+		uint64_t epoch     = 0; // SyncEpoch; 0: no page was CPU-dirty, the signature is enough
+		uint64_t structure = 0;
+		uint64_t tick      = 0;
+		uint64_t gc_tick   = 0; // the buffer was touched in it
+	};
+	// The proof of the last ObtainBuffer or ObtainResolvedRead (GPU thread).
+	[[nodiscard]] const ReadProof& LastReadProof() const noexcept { return m_read_proof; }
+	// Whether the binding of [vaddr, vaddr + size) that has `proof` would get the same again.
+	[[nodiscard]] bool ReadHolds(const ReadProof& proof, uint64_t vaddr, uint64_t size) const noexcept;
+	// Whether FindBuffer would still find the binding's buffer.
+	[[nodiscard]] bool ReadBufferHolds(const ReadProof& proof) const noexcept {
+		return proof.structure == m_bda_structure_epoch.load(std::memory_order_acquire);
+	}
+	// A read outside the shader bindings (vertex and index ranges) that is often the last one again.
+	struct KeptRead {
+		uint64_t  vaddr  = 0;
+		uint64_t  size   = 0;
+		Buffer*   buffer = nullptr;
+		uint64_t  offset = 0;
+		ReadProof proof;
+	};
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainKeptRead(RecordTarget target, KeptRead& kept,
+	                                                          uint64_t vaddr, uint64_t size);
+	// KYTY_DRAW_RESOLVE_DIGEST: a kept shader read folds what its lookup would.
+	void FoldKeptRead(uint64_t vaddr, uint64_t size, BufferId id,
+	                  const vk::DescriptorBufferInfo& descriptor, uint32_t adjustment) const;
 	// KYTY_DRAW_RESOLVE_DIGEST: a plain read binding of guest [vaddr, vaddr + size), found at `offset`
 	// in its buffer (a cached one or a utility ring), bound through `descriptor` with `adjustment`
 	// packed into the shader data.
@@ -580,6 +611,8 @@ private:
 	ObtainReadBinding(RecordTarget target, uint64_t vaddr, uint64_t size, BufferId id);
 	[[nodiscard]] std::pair<Buffer*, uint64_t>
 	ObtainReadBindingMemo(RecordTarget target, uint64_t vaddr, uint64_t size, BufferId id);
+	void NoteReadProof(uint64_t signature, uint64_t epoch, uint64_t structure) noexcept;
+	ReadProof m_read_proof;
 	// KYTY_CP_COMMIT_STATS=steps: the last ObtainReadBindingMemo call was a memo hit.
 	bool m_last_read_hit = false;
 	// KYTY_DRAW_RESOLVE_DIGEST: a lookup's result (ResolveDigest::FoldBuffer).

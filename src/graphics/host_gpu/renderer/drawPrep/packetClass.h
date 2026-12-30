@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_PACKETCLASS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_PACKETCLASS_H_
 
+#include "graphics/guest_gpu/command_processor/drawGroup.h"
 #include "graphics/guest_gpu/pm4.h"
 
 #include <cstdint>
@@ -31,7 +32,8 @@ enum class PacketClass : uint8_t {
 // - INDIRECT_BUFFER call/chain (4 dwords): moves the fetcher. The 14-dword form is a
 //   conditional branch on guest memory: a fence.
 // Draws: DRAW_INDEX_2, DRAW_INDEX_OFFSET_2, DRAW_INDEX_AUTO, DISPATCH_DRAW_PREAMBLE (handled as
-// DRAW_INDEX_2). Indirect draws read GPU-written arguments and are fences.
+// DRAW_INDEX_2), a NOP with draws in it (DrawGroup). Indirect draws, those of a DrawGroup too, read
+// GPU-written arguments and are fences.
 [[nodiscard]] inline PacketClass ClassifyPacket(uint32_t header, const uint32_t* body,
                                                 uint32_t remaining_dw) {
 	const auto opcode = (header >> 8u) & 0xffu;
@@ -62,6 +64,9 @@ enum class PacketClass : uint8_t {
 					const auto id = body[0] & 0xfffu;
 					return id == 0x0u || id == 0x4u || id == 0xdu ? PacketClass::WindowSafe
 					                                               : PacketClass::Fence;
+				}
+				if (const auto group = DrawGroup::Find(header, body, remaining_dw)) {
+					return group->Indirect() ? PacketClass::Fence : PacketClass::Draw;
 				}
 				return PacketClass::WindowSafe;
 			}
@@ -114,7 +119,8 @@ struct RegisterIndirectRange {
 	return true;
 }
 
-[[nodiscard]] inline FenceKind ClassifyFence(uint32_t header) {
+[[nodiscard]] inline FenceKind ClassifyFence(uint32_t header, const uint32_t* body = nullptr,
+                                             uint32_t remaining_dw = 0) {
 	const auto opcode = (header >> 8u) & 0xffu;
 	switch (opcode) {
 		case Pm4::IT_SET_SH_REG_INDIRECT:
@@ -152,6 +158,9 @@ struct RegisterIndirectRange {
 		case Pm4::IT_CONTEXT_CONTROL: return FenceKind::ContextControl;
 		case Pm4::IT_NOP:
 			switch (KYTY_PM4_R(header)) {
+				case Pm4::R_ZERO:
+					return DrawGroup::Find(header, body, remaining_dw) ? FenceKind::IndirectDraw
+					                                                   : FenceKind::Marker;
 				case Pm4::R_RELEASE_MEM: return FenceKind::EndOfPipe;
 				case Pm4::R_ACQUIRE_MEM: return FenceKind::AcquireMem;
 				case Pm4::R_WRITE_DATA:
@@ -171,7 +180,7 @@ struct RegisterIndirectRange {
 [[nodiscard]] inline bool AdvancesSyncEpoch(uint32_t header, const uint32_t* body,
                                             uint32_t remaining_dw) {
 	return ClassifyPacket(header, body, remaining_dw) == PacketClass::Fence &&
-	       ClassifyFence(header) != FenceKind::RegIndirect;
+	       ClassifyFence(header, body, remaining_dw) != FenceKind::RegIndirect;
 }
 
 } // namespace Libs::Graphics::DrawPrep

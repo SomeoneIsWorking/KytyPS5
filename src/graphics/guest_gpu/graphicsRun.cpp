@@ -2340,7 +2340,7 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
 				auto       packet_class = DrawPrep::ClassifyPacket(header, packet + 1, remaining_dw);
 				auto       fence_kind   = DrawPrep::FenceKind::Other;
 				if (packet_class == DrawPrep::PacketClass::Fence) {
-					fence_kind = DrawPrep::ClassifyFence(header);
+					fence_kind = DrawPrep::ClassifyFence(header, packet + 1, remaining_dw);
 					// Register loads from clean guest memory keep the window open (drawPrep.h).
 					DrawPrep::RegisterIndirectRange pairs;
 					if (fence_kind == DrawPrep::FenceKind::RegIndirect &&

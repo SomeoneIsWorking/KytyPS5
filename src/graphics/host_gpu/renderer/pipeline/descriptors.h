@@ -48,6 +48,12 @@ struct PreparedBindings {
 	// become stale and need resolving again when bindings are rebound.
 	std::vector<BufferSource>             buffer_sources;
 	std::vector<vk::DescriptorBufferInfo> buffers;
+	// The offset adjustment and the proof of every read in `buffers`. They stay for the stage's next
+	// use with the same program: a range that is the same then keeps its descriptor while the proof
+	// holds (RebindBuffers). No signature: looked up again.
+	std::vector<uint32_t>                                buffer_offsets;
+	std::vector<BufferCache::ReadProof>                  buffer_proofs;
+	const ShaderRecompiler::IR::CompiledShaderInfo*      buffers_program = nullptr;
 	std::vector<TextureBinding>           images;
 	std::vector<vk::Sampler>              samplers;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};

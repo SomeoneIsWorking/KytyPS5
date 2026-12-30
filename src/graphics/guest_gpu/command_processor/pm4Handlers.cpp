@@ -4,6 +4,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/drawGroup.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -2271,6 +2272,9 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 	if (r == Pm4::R_ZERO) {
 		if ((buffer[0] & 0xffff0000u) == 0x68750000u) {
 			return CpOpMarker(cp, cmd_id, buffer, dw, num_dw);
+		}
+		if (const auto group = DrawGroup::Find(cmd_id, buffer, dw)) {
+			group->Draw(cp);
 		}
 		return KYTY_PM4_LEN(cmd_id) - 1;
 	}
