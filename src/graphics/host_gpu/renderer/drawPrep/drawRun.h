@@ -292,7 +292,9 @@ enum class JoinMiss : uint8_t {
 	Pipeline,
 	Pixel,     // the pixel shader reads other data
 	Buffers,   // a storage buffer is in another host buffer
-	Vertices,  // in another host buffer, or not whole vertices away
+	VertexCopies,  // a small mesh the CPU wrote, copied into the stream ring for each draw
+	VertexBuffers, // in another host buffer
+	Vertices,      // not whole vertices away
 	Indices,
 	Recording, // the rendering instance or the index clamp's dispatch ended
 	Count
@@ -418,6 +420,8 @@ void CountVerifyCheck() noexcept;
 void ReportMismatch(const char* what, uint64_t detail = 0);
 // GPU thread: the 10-second console line.
 void PrintSummary();
+// The joined draws since the start, and why others were not added (a replay prints it at its end).
+void ReportJoined();
 
 } // namespace DrawRun
 } // namespace Libs::Graphics

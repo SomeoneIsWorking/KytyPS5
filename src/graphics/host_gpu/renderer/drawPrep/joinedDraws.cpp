@@ -194,6 +194,16 @@ std::optional<uint32_t> JoinedDraws::FirstVertex(const Draw& draw) const {
 	return static_cast<uint32_t>(first.value_or(0));
 }
 
+DrawRun::JoinMiss JoinedDraws::VertexMiss(const Draw& draw) const {
+	const auto own    = std::span(draw.vertices->buffers).first(draw.vertices->count);
+	const auto groups = std::span(m_vertices.buffers).first(m_vertices.count);
+	const auto stream = m_stream->Handle();
+	if (std::ranges::count(own, stream) + std::ranges::count(groups, stream) != 0) {
+		return DrawRun::JoinMiss::VertexCopies;
+	}
+	return std::ranges::equal(own, groups) ? DrawRun::JoinMiss::Vertices : DrawRun::JoinMiss::VertexBuffers;
+}
+
 void JoinedDraws::Close(DrawRun::JoinMiss miss) {
 	if (m_open) {
 		DrawRun::CountMiss(miss);
@@ -213,7 +223,7 @@ bool JoinedDraws::Fits(const Draw& draw, bool continues) {
 	                  : draw.pipeline != m_pipeline ? JoinMiss::Pipeline
 	                  : !SamePixelData(draw.pixel)  ? JoinMiss::Pixel
 	                  : !SameBuffers(*draw.vertex)  ? JoinMiss::Buffers
-	                  : !first_vertex               ? JoinMiss::Vertices
+	                  : !first_vertex               ? VertexMiss(draw)
 	                  : !first_index                ? JoinMiss::Indices
 	                                                : JoinMiss::Count;
 	if (miss != JoinMiss::Count) {

@@ -20738,10 +20738,6 @@ public:
                                            Form::Group, Form::Group, Form::IndirectGroup, Form::IndirectGroup,
                                            Form::Group, Form::Indexed, Form::LedGroup,      Form::GpuGroup,
                                            Form::GpuGroup};
-      // The vertex data as a level's meshes are, in the cache; a small range the CPU wrote is a copy in
-      // the stream ring for each draw.
-      (void)context.GetBufferCache().ObtainBuffer(RecordTarget{scheduler.Current()}, base + data_offset,
-                                                  layouts.size() * data_step, false);
       const auto joined_before = totals.joined.load();
       for (u32 round = 0; round < forms.size(); round++) {
         const auto form = forms[round];
@@ -20751,6 +20747,10 @@ public:
           context.GetBufferCache().InvalidateMemory(address, size);
         };
         if (round != 0) {
+          // The vertex data as a level's meshes are, in the cache: a small range on a CPU-dirty page is a
+          // copy in the stream ring for each draw, and a write fault dirties the pages around it too.
+          (void)context.GetBufferCache().ObtainBuffer(RecordTarget{scheduler.Current()}, base + data_offset,
+                                                      layouts.size() * data_step, false);
           constants[3] = next++;
           write_backing(constant_address(3), &constants[3], sizeof(float));
           colors[3] = next++;

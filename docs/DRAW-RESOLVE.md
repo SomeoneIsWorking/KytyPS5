@@ -281,7 +281,10 @@ as one of them.
 - Not joined: indirect draws whose arguments are read on the CPU, mesh shaders, user clip planes, legacy quad lists, and draws whose pixel
   shader writes buffers. Vertex attributes past the end of a joined draw's own vertices read what follows them instead of zero.
 - `KYTY_JOIN_DRAWS=any` lets every indexed draw lead a group. It is for replays of recordings made before the packets.
-- The 10 s `DrawRun` line counts the groups and the draws added to them.
+- A mesh of up to 16 KB on a CPU-dirty page is copied into the stream ring for each draw, so its vertices are rarely whole
+  ones apart and it does not join. A guest write fault dirties the pages around it too.
+- The 10 s `DrawRun` line counts the groups, the draws added to them and why others were not; a replay prints the sums at its end.
+  `KYTY_CP_COMMIT_STATS=steps-instr` (a diagnostics build) tells the instructions of `joined` and `leads` draws from `cont` ones.
 - Test: `KYTY_JOIN_DRAWS=1 shader_recompiler_compute_tests --draw-run-vertex-input-only` (`draw_run_joined`) compares the picture
   with the draws' own sums and the number of joined draws with the wanted one.
 

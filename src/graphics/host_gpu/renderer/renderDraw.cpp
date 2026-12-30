@@ -4599,6 +4599,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			OwnedCounters::Add(DrawRun::GetTotals().joined, 1);
 			DrawRunRecordDraw(buffer, state, m_run_slice_offset, rendering, stages,
 			                  bounded ? &written : nullptr, *pipeline_object);
+			CommitStats::StepMark(CommitStats::Step::RunRecord);
+			if (CommitStats::Enabled()) [[unlikely]] {
+				CommitStats::NoteJoined();
+			}
 			return;
 		}
 		m_joined->Close(DrawRun::JoinMiss::Recording);
@@ -5113,6 +5117,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                             shader_write_stages);
 		shape.run_continued = m_run_active;
 		CommitStats::NoteRecorded(shape);
+		if (leads) {
+			CommitStats::NoteLeads();
+		}
 		// The hashing above is the diagnostic's own cost: not counted in any phase.
 		CommitStats::Skip();
 	}

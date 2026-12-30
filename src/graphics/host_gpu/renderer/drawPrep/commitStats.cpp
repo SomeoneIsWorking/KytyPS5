@@ -84,10 +84,13 @@ enum Reason : uint32_t {
 	ReasonDynamic,
 	ReasonWrites,
 	ReasonRunMiss,
+	ReasonLeads,
+	ReasonJoined,
 	ReasonCount
 };
 const char* const kReasonNames[ReasonCount] = {"cont",      "first",   "instance", "pipeline",
-                                               "structure", "dynamic", "writes",   "runmiss"};
+                                               "structure", "dynamic", "writes",   "runmiss",
+                                               "leads",     "joined"};
 
 struct ReasonAggregate {
 	uint64_t                               draws     = 0;
@@ -130,6 +133,7 @@ struct State {
 	// The draw being committed.
 	bool                             active   = false;
 	bool                             recorded = false;
+	Reason                           group    = ReasonCount; // leads or joined, else none
 	uint64_t                         begin    = 0;
 	uint64_t                         last     = 0;
 	uint64_t                         gap      = 0;
@@ -561,6 +565,7 @@ void BeginDraw() {
 	const auto now = Tsc();
 	s.active       = true;
 	s.recorded     = false;
+	s.group        = ReasonCount;
 	s.begin        = now;
 	s.last         = now;
 	s.gap          = s.previous_end != 0 ? now - s.previous_end : 0;
@@ -633,6 +638,14 @@ void NoteRecorded(const DrawShape& shape) {
 	}
 	s.recorded = true;
 	s.shape    = shape;
+}
+
+void NoteLeads() {
+	GetState().group = ReasonLeads;
+}
+
+void NoteJoined() {
+	GetState().group = ReasonJoined;
 }
 
 void EndDraw() {
@@ -741,10 +754,12 @@ void EndDraw() {
 		s.frame_struct.push_back(b.struct_input);
 		s.bind_frame_set.insert(b.bind_input);
 	}
+	if (s.group != ReasonCount) {
+		reason = s.group;
+	} else if (reason != ReasonCount && s.shape.run_continued) {
+		reason = ReasonCont;
+	}
 	if (reason != ReasonCount) {
-		if (s.shape.run_continued) {
-			reason = ReasonCont;
-		}
 		auto& r = s.reasons[reason];
 		r.draws++;
 		r.gap += s.gap;

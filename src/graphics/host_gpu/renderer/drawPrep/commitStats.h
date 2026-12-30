@@ -22,7 +22,7 @@
 // their structure (programs, pipeline, attachments, T#, S#, V# words without base addresses).
 // One console line every 10 s (flushed), "CommitStats 10s: ...".
 // A second line, "StartPhases 10s: ...", splits the draws by the actual KYTY_DRAW_RUN decision:
-// continued, or started for the first shape difference to the previous draw (first of a frame,
+// joined to a group, leading one, continued, or started for the first shape difference to the previous draw (first of a frame,
 // rendering instance or command buffer, pipeline, structure, dynamic state, a previous writing
 // draw the run did not continue, or none: the run missed). Per reason: phases, sub-phases, items
 // and, with KYTY_CP_GAP_STATS=1, the gap before the draw split by the command processor's
@@ -261,6 +261,9 @@ void Mark(Phase phase);
 void Skip();
 // The draw recorded a draw command; its shape (ExecutePreparedDraw, after the draw).
 void NoteRecorded(const DrawShape& shape);
+// The draw leads a group of joined draws, or was added to one (joinedDraws.h) and so is not recorded.
+void NoteLeads();
+void NoteJoined();
 void EndDraw();
 // The lines of the interval so far, at once (the CP replay at idle, the GPU thread stopped).
 void Report();

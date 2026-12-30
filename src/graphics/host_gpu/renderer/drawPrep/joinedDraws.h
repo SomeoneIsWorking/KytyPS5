@@ -105,6 +105,8 @@ private:
 	// Null in the one that does not match the group's.
 	[[nodiscard]] std::optional<uint32_t> FirstIndex(const Draw& draw) const;
 	[[nodiscard]] std::optional<uint32_t> FirstVertex(const Draw& draw) const;
+	// Why FirstVertex gave none.
+	[[nodiscard]] DrawRun::JoinMiss       VertexMiss(const Draw& draw) const;
 	[[nodiscard]] bool                 SameBuffers(const PreparedBindings& vertex) const;
 	[[nodiscard]] bool                 SamePixelData(const PreparedBindings* pixel) const;
 	void                               Write(const Draw& draw);

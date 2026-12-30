@@ -476,12 +476,31 @@ const char* Name(JoinMiss miss) {
 		case JoinMiss::Pipeline: return "pipeline";
 		case JoinMiss::Pixel: return "pixel data";
 		case JoinMiss::Buffers: return "storage buffers";
-		case JoinMiss::Vertices: return "vertices";
+		case JoinMiss::VertexCopies: return "vertices copied for the draw";
+		case JoinMiss::VertexBuffers: return "vertices in another host buffer";
+		case JoinMiss::Vertices: return "vertices not whole ones apart";
 		case JoinMiss::Indices: return "indices";
 		case JoinMiss::Recording: return "recording";
 		case JoinMiss::Count: break;
 	}
 	return "";
+}
+
+void ReportJoined() {
+	const auto groups = g_totals.join_groups.load(std::memory_order_relaxed);
+	if (groups == 0) {
+		return;
+	}
+	std::string misses;
+	for (size_t i = 0; i < std::size(g_totals.join_misses); i++) {
+		misses += fmt::format(", {} {}", Name(static_cast<JoinMiss>(i)),
+		                      g_totals.join_misses[i].load(std::memory_order_relaxed));
+	}
+	std::printf("DrawRun in all: %" PRIu64 " of %" PRIu64 " draws joined to %" PRIu64
+	            " groups; groups ended by%s\n",
+	            g_totals.joined.load(std::memory_order_relaxed),
+	            g_totals.draws.load(std::memory_order_relaxed), groups, misses.c_str() + 1);
+	std::fflush(stdout);
 }
 
 void PrintSummary() {
