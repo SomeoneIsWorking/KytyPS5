@@ -185,6 +185,10 @@ struct WaitRecord {
 };
 // The wait of the fault this thread resolves; its MapFault takes it.
 void NoteWait(const WaitRecord& wait) noexcept;
+// The command processor added copies of pages to a recording ahead of need
+// (BufferCache::IssueEagerReadbacks): how many, how many of them for shared areas, the pages still
+// left for a later recording, and its time for it. "FaultMap   copies ahead" line.
+void NoteCopiesAhead(uint64_t copies, uint64_t area_copies, uint64_t left, uint64_t ns) noexcept;
 void MapProtect(bool unprotect, bool no_access, uint64_t pages, uint64_t ns) noexcept;
 // Inside the tracker's write-fault resolution on this thread (protection calls count as "in fault").
 void MapInFault(bool inside) noexcept;

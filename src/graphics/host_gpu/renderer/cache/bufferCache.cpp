@@ -823,7 +823,8 @@ bool EagerReadbackEnabled() {
 
 // KYTY_READBACK_EAGER_PAGES (hot pages kept, default 64, at most 256),
 // KYTY_READBACK_EAGER_IDLE_FRAMES (frames without a readback before a page stops being hot,
-// default 600) and KYTY_READBACK_EAGER_FRAME_BUDGET (copies per page and frame, default 4).
+// default 600), KYTY_READBACK_EAGER_FRAME_BUDGET (copies per page and frame, default 4) and
+// KYTY_READBACK_EAGER_AREA_BUDGET (copies of partly written pages per frame, default 256; 0: none).
 EagerReadbackPages::Limits EagerReadbackLimits() {
 	EagerReadbackPages::Limits limits;
 	limits.capacity =
@@ -832,6 +833,8 @@ EagerReadbackPages::Limits EagerReadbackLimits() {
 	    std::clamp<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_IDLE_FRAMES", 600), 1, 1000000));
 	limits.frame_budget = static_cast<uint32_t>(
 	    std::clamp<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_FRAME_BUDGET", 4), 1, 1024));
+	limits.area_budget = static_cast<uint32_t>(
+	    std::min<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_AREA_BUDGET", 256), 4096));
 	return limits;
 }
 
@@ -873,7 +876,7 @@ struct BufferCache::SideReadback {
 struct BufferCache::SideReadbackState {
 	static constexpr uint32_t SlotCount = 16;
 	// One tracker page each; a slot is busy from its eager copy's issue to its publication.
-	static constexpr uint32_t EagerSlotCount = 64;
+	static constexpr uint32_t EagerSlotCount = 128;
 	struct Slot {
 		vk::CommandBuffer command = nullptr;
 		// Set by the GPU thread at issue, cleared after the slot's publication has read it.
@@ -2130,6 +2133,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			    if (!is_write || g_readback_eager_writes.On()) {
 				    NoteEagerRead(vaddr, size, gpu_thread);
 			    }
+			    if (is_write && !gpu_thread) {
+				    NoteSharedWrite(vaddr, size);
+			    }
 			    CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
 			    ReadMemoryDrain(vaddr, size, is_write, trace);
 		    });
@@ -2180,6 +2186,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		}
 		if (!is_write || g_readback_eager_writes.On()) {
 			NoteEagerRead(vaddr, size, false);
+		}
+		if (is_write) {
+			NoteSharedWrite(vaddr, size);
 		}
 		result = TryIssueSideReadback(vaddr, size, issued);
 		if ((result == SideIssueResult::CurrentWriter || result == SideIssueResult::Unbounded) &&
@@ -2922,6 +2931,14 @@ void BufferCache::NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_r
 	}
 }
 
+void BufferCache::NoteSharedWrite(uint64_t vaddr, uint64_t size) {
+	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	if (m_eager_enabled && m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+	    !m_gpu_modified_ranges.Intersects(vaddr, size)) {
+		m_eager.NoteSharedWrite(page, m_memory_tracker.Frame());
+	}
+}
+
 void BufferCache::IssueEagerReadbacks() {
 	// Called by the command processor right before it submits the current recording, between
 	// packets, never from inside another cache operation: a Submit can also happen inside one
@@ -2941,14 +2958,24 @@ void BufferCache::IssueEagerReadbacks() {
 	if (m_eager.Candidates() == 0) {
 		return;
 	}
-	const auto tick = m_scheduler.CurrentTick();
-	m_eager.IssueCandidates(frame, [this, tick](uint64_t page) {
+	const auto tick  = m_scheduler.CurrentTick();
+	const bool map   = FaultCost::MapEnabled();
+	const auto start = map ? FaultCost::NowNs() : 0;
+	uint64_t   copies = 0, area_copies = 0;
+	m_eager.IssueCandidates(frame, [&](uint64_t page) {
 		const auto result = TryIssueEagerReadback(page, tick);
+		if (result == EagerReadbackPages::IssueResult::Issued) {
+			copies++;
+			area_copies += m_eager.IsHot(page) ? 0 : 1;
+		}
 		if (result == EagerReadbackPages::IssueResult::Retry) {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackEagerRetries);
 		}
 		return result;
 	});
+	if (map) {
+		FaultCost::NoteCopiesAhead(copies, area_copies, m_eager.Candidates(), FaultCost::NowNs() - start);
+	}
 }
 
 EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page, uint64_t tick) {
@@ -2975,6 +3002,10 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 		bytes += stop - start;
 	});
 	if (dirty.empty()) {
+		return Result::Drop;
+	}
+	// Written whole since it became a candidate: no byte of it is the guest's.
+	if (bytes == TRACKER_PAGE_SIZE && !m_eager.IsHot(page)) {
 		return Result::Drop;
 	}
 	// Only bytes whose writers are already submitted: a writer registered by this recording may

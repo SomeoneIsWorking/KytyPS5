@@ -764,6 +764,41 @@ void TestEagerReadbackPages() {
   none.NoteRead(0x10000, 1, true);
   Check(none.Empty() && !none.NoteWrite(0x10000, 4),
         "eager: capacity 0 kept a hot page");
+
+  // Shared areas: partly written pages are copied, whole ones and other areas' are not.
+  constexpr uint64_t area = 2 * EagerReadbackPages::AreaSize;
+  limits.area_budget = 2;
+  EagerReadbackPages shared(limits);
+  (void)shared.NoteWrite(area + 0x800, page);
+  Check(shared.Candidates() == 0, "eager: a page became a candidate without a shared area");
+  shared.NoteSharedWrite(area + 0x5000, 1);
+  (void)shared.NoteWrite(area + 0x800, 3 * page);
+  Check(shared.Candidates() == 2 && shared.IsCandidate(area) && shared.IsCandidate(area + 3 * page),
+        "eager: a write in a shared area did not mark exactly its partly written pages");
+  (void)shared.NoteWrite(area + 0x10800, 8);
+  Check(shared.Candidates() == 2, "eager: more pages of shared areas wait than the budget allows");
+  shared.IssueCandidates(1, [&](uint64_t address) {
+    return address == area ? Result::Retry : Result::Issued;
+  });
+  Check(shared.Candidates() == 1 && shared.IsCandidate(area),
+        "eager: issue results did not update a shared area's candidates");
+  (void)shared.NoteWrite(area + 0x10800, 8);
+  issued = 0;
+  const auto issue_all = [&](uint64_t) {
+    issued++;
+    return Result::Issued;
+  };
+  shared.IssueCandidates(1, issue_all);
+  Check(issued == 1 && shared.Candidates() == 1, "eager: the shared areas' budget was not applied");
+  shared.IssueCandidates(2, issue_all);
+  Check(issued == 2 && shared.Candidates() == 0,
+        "eager: a page held back by the budget was not copied next frame");
+  (void)shared.NoteWrite(area + 2 * page, 2 * page);
+  (void)shared.NoteWrite(area + EagerReadbackPages::AreaSize + 0x800, 8);
+  Check(shared.Candidates() == 0, "eager: a whole page or another area's page became a candidate");
+  shared.Sweep(12);
+  (void)shared.NoteWrite(area + 0x800, 8);
+  Check(shared.Empty(), "eager: a shared area outlived its idle frames");
 }
 
 void TestReadbackPendingUnmark() {

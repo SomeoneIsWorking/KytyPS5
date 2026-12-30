@@ -267,6 +267,7 @@ struct MapWindow {
 	WaitStats                                 waits[2][WaitPaths] {}; // [write][path]
 	std::unordered_map<uint64_t, WaitingCode> waiting_code;           // by instruction
 	std::unordered_map<uint64_t, BlockStats> blocks; // key: address >> 16
+	uint64_t ahead_copies = 0, ahead_area_copies = 0, ahead_left = 0, ahead_ns = 0; // NoteCopiesAhead
 	uint64_t faults[ThreadClasses] {};
 	uint64_t fault_ns[ThreadClasses] {};
 	uint64_t part_ns[ThreadClasses][static_cast<int>(Part::Count)] {};
@@ -363,6 +364,10 @@ void DumpMap(const MapWindow& window, uint32_t frame, double seconds) {
 			            100.0 * static_cast<double>(w.own_byte) / n);
 		}
 	}
+	std::printf("FaultMap   copies ahead: %.1f/frame, %.1f of them for shared areas, %.1f left for a later "
+	            "recording, %.3f ms/frame of the command processor\n",
+	            per(window.ahead_copies), per(window.ahead_area_copies), per(window.ahead_left),
+	            per(window.ahead_ns) / 1e6);
 	{
 		std::vector<std::pair<uint64_t, const WaitingCode*>> code;
 		code.reserve(window.waiting_code.size());
@@ -1359,6 +1364,17 @@ void NoteWait(const WaitRecord& wait) noexcept {
 	if (g_map_enabled) {
 		t_wait = wait;
 	}
+}
+
+void NoteCopiesAhead(uint64_t copies, uint64_t area_copies, uint64_t left, uint64_t ns) noexcept {
+	if (!g_map_enabled) {
+		return;
+	}
+	std::scoped_lock lock(g_map_mutex);
+	g_map.ahead_copies += copies;
+	g_map.ahead_area_copies += area_copies;
+	g_map.ahead_left += left;
+	g_map.ahead_ns += ns;
 }
 
 void MapFault(const FaultRecord& record) noexcept {

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 
 namespace Libs::Graphics {
 
@@ -15,8 +16,14 @@ namespace Libs::Graphics {
 // fault, or a GPU-thread read such as indirect draw arguments. While a page is hot, a recording
 // that writes it makes it a candidate; a later submission records a copy of its dirty bytes that
 // is published to the backing when that submission completes, so a read after completion finds
-// the page clean instead of faulting. Only bookkeeping lives here: the caller decides whether a
-// candidate can be issued. Not thread-safe (GPU thread).
+// the page clean instead of faulting.
+//
+// Memory the guest hands out anew each frame does not reuse pages: there a guest write that waited
+// for a page the GPU had written in part makes the whole area around it shared, and every page a GPU
+// write in the area covers only in part becomes a candidate.
+//
+// Only bookkeeping lives here: the caller decides whether a candidate can be issued. Not
+// thread-safe (GPU thread).
 class EagerReadbackPages final {
 public:
 	struct Limits {
@@ -28,7 +35,11 @@ public:
 		uint32_t idle_frames = 600;
 		// Copies issued per page and frame; later candidates wait for the next frame.
 		uint32_t frame_budget = 4;
+		// Copies of partly written pages in shared areas per frame, and how many wait at once
+		// (0: no areas).
+		uint32_t area_budget = 256;
 	};
+	static constexpr uint64_t AreaSize = 0x100000;
 	enum class IssueResult : uint8_t {
 		Issued, // copy recorded: the candidate is served
 		Retry,  // not possible now (e.g. the writer is in the current recording): keep it
@@ -56,15 +67,24 @@ public:
 		it->second.cp        = it->second.cp || cp;
 	}
 
+	// A guest write in `frame` waited for `page`, which the GPU had written only in part.
+	void NoteSharedWrite(uint64_t page, uint32_t frame) {
+		if (m_limits.area_budget != 0) {
+			m_areas[page / AreaSize] = frame;
+		}
+	}
+
 	// GPU contents of [address, address + size) are written: hot pages in the range become
 	// candidates. Returns true when one of them was read back by the GPU thread. Called for every
 	// writable binding, so a range outside [first hot page, last hot page] costs two compares.
 	bool NoteWrite(uint64_t address, uint64_t size) {
-		if (m_pages.empty() || size == 0) {
+		if (size == 0) {
 			return false;
 		}
 		const uint64_t end = address + size;
-		if (end <= m_low || address >= m_high) {
+		NoteEdge(address);
+		NoteEdge(end);
+		if (m_pages.empty() || end <= m_low || address >= m_high) {
 			return false;
 		}
 		const uint64_t first = address & ~(TRACKER_PAGE_SIZE - 1);
@@ -83,6 +103,15 @@ public:
 	// Issued and Drop clear the candidate; Retry (and a spent budget) keep it.
 	template <typename Issue>
 	void IssueCandidates(uint32_t frame, Issue&& issue) {
+		if (m_edge_frame != frame) {
+			m_edge_frame  = frame;
+			m_edge_issued = 0;
+		}
+		for (auto it = m_edges.begin(); it != m_edges.end() && m_edge_issued < m_limits.area_budget;) {
+			const auto result = issue(*it);
+			m_edge_issued += result == IssueResult::Issued ? 1 : 0;
+			it = result == IssueResult::Retry ? std::next(it) : m_edges.erase(it);
+		}
 		if (m_candidates == 0) {
 			return;
 		}
@@ -118,6 +147,9 @@ public:
 			return;
 		}
 		m_swept_frame = frame;
+		std::erase_if(m_areas, [&](const auto& area) {
+			return static_cast<uint32_t>(frame - area.second) > m_limits.idle_frames;
+		});
 		bool erased   = false;
 		for (auto it = m_pages.begin(); it != m_pages.end();) {
 			if (static_cast<uint32_t>(frame - it->second.last_read) > m_limits.idle_frames) {
@@ -132,13 +164,17 @@ public:
 		}
 	}
 
-	[[nodiscard]] bool     Empty() const noexcept { return m_pages.empty(); }
+	[[nodiscard]] bool     Empty() const noexcept {
+		return m_pages.empty() && m_areas.empty() && m_edges.empty();
+	}
 	[[nodiscard]] size_t   Size() const noexcept { return m_pages.size(); }
-	[[nodiscard]] uint32_t Candidates() const noexcept { return m_candidates; }
+	[[nodiscard]] uint32_t Candidates() const noexcept {
+		return m_candidates + static_cast<uint32_t>(m_edges.size());
+	}
 	[[nodiscard]] bool     IsHot(uint64_t page) const { return m_pages.contains(page); }
 	[[nodiscard]] bool     IsCandidate(uint64_t page) const {
 		const auto it = m_pages.find(page);
-		return it != m_pages.end() && it->second.candidate;
+		return (it != m_pages.end() && it->second.candidate) || m_edges.contains(page);
 	}
 
 private:
@@ -150,6 +186,17 @@ private:
 		bool     candidate    = false;
 	};
 	using Map = std::map<uint64_t, Page>;
+
+	// `boundary` is where a GPU write starts or ends: inside a page, it leaves the rest of the page.
+	void NoteEdge(uint64_t boundary) {
+		if (m_areas.empty() || boundary % TRACKER_PAGE_SIZE == 0 || !m_areas.contains(boundary / AreaSize)) {
+			return;
+		}
+		const uint64_t page = boundary & ~(TRACKER_PAGE_SIZE - 1);
+		if (m_edges.size() < m_limits.area_budget && !m_pages.contains(page)) {
+			m_edges.insert(page);
+		}
+	}
 
 	Map::iterator Erase(Map::iterator it) {
 		if (it->second.candidate) {
@@ -176,7 +223,13 @@ private:
 		}
 	}
 
-	Map      m_pages;
+	Map m_pages;
+	// Shared areas (address / AreaSize) with the frame a guest write last waited there.
+	std::map<uint64_t, uint32_t> m_areas;
+	// Partly written pages of shared areas still to be copied.
+	std::set<uint64_t> m_edges;
+	uint32_t           m_edge_frame  = 0;
+	uint32_t           m_edge_issued = 0;
 	// [first hot page, end of the last hot page); empty when no page is hot.
 	uint64_t m_low         = 0;
 	uint64_t m_high        = 0;
