@@ -108,6 +108,27 @@ only with `KYTY_GPU_OP_COUNTERS=1` or `KYTY_GPU_OP_PROFILE`. Nothing is reused.
 Output: `TextureSetCensus ...` lines every 10 guest frames and at the end of a CP replay.
 Test: `shader_recompiler_compute_tests --draw-run-recall-only` with the switch on.
 
+Aerial-4 replay, 2026-12-31, draws a frame over the last 20 frames ("found" is the set's last use, "pass" is no image changed since and
+none of them a storage image or an alias of an attachment):
+
+| draw against the one before it | draws | found in the running instance | pass | found in an earlier one | pass |
+|---|---|---|---|---|---|
+| other pipeline | 525 | 110 | 69 | 376 | 316 |
+| other structure | 220 | 35 | 19 | 185 | 170 |
+| same, but not continued | 151 | 144 | 10 | 0 | 0 |
+| first of an instance | 205 | 2 | 2 | 143 | 71 |
+
+- Reuse inside the running instance would cover 98 of the 897 draws of the first three rows (11 %), at most 1.7 M of 195 M instructions a
+  frame (0.9 %). Not built.
+- Reuse across instances and frames would cover 656 of 1,102 (60 %), at most 11.3 M (5.8 %), before its check and its misses. Not
+  built for now. `KYTY_XFRAME_REUSE` is such a store; it found valid sets for 41 % of what it found and cost 1 % of the frame rate.
+  Why its check refuses more than this count does is not known.
+- No draw failed only because a neighbour in the same 1 MB page changed the image lookup.
+- The upper bounds take the texture steps (`prepstages`, `images`, `cbtransitions`) such a draw costs above a continued one: 12,100 to
+  18,000 instructions.
+- 221 instances end a frame; 77 are followed by one with the same attachments (45 after a submit, 21 after a buffer copy), 49 by one with the
+  same views but another state.
+
 ## Concurrent reads (stage 1)
 
 Every structure below has one writer, the GPU thread. Worker reads go through the shared accessors

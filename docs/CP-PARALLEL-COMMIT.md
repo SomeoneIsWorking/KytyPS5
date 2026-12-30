@@ -81,6 +81,23 @@ order (item 8). What can run out of order: preparation (done), Vulkan replay of 
   plans are now): the one form of parallel commit that is exact without a cache rewrite. It is the
   lane of `opt/cp-prepare` and `opt/cp-plan`.
 
+## Two threads split by pass (study of 2026-12-31, nothing built)
+
+Commit time by pass in the aerial-4 replay, 26.3 ms and 4,993 draws a frame, in recording order: depth prepass 1.8 ms, G-buffer 13.4,
+sun shadows 3.3, the rest (lighting, forward, post) 7.8. The game sends prepass and G-buffer in two submissions, shadows in a third,
+the rest in a fourth.
+
+| split | longer side, both sides independent | with what the first thread still does for the other |
+|---|---|---|
+| prepass and shadows, the rest | 21.2 ms, 81 % | more |
+| prepass and G-buffer, the rest | 15.2 ms, 58 % | 16.3 to 17.8 ms, 62 to 68 % |
+| the same, 60 % of the second side's draws hold | | about 20 to 22 ms, 77 to 85 % |
+
+The second column adds 0.5 to 1.2 us for each of the other side's 2,166 draws (check and apply; a guess of `PARALLEL-RESOLVER.md`). The
+last row resolves the draws that do not hold again on the first thread. 60 % is what stage 1 measured in the game for draws a runner reached with a
+long lead, over all passes; the replay had 17 %. Whether shadow draws hold better was not measured. Splitting by pass only
+chooses other units: the shared state is the list above, and the caches still have one writer.
+
 ## Checking it
 
 `ctl profile <label> --seconds 10 --threads 5` in a session; the resolver is the thread under
