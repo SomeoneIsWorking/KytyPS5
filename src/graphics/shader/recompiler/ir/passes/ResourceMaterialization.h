@@ -55,6 +55,11 @@ void SetUnmappedBufferProbe(SrtMappedRange probe);
 // V#s specialized as null by that rule so far.
 [[nodiscard]] uint64_t UnmappedBufferNulls();
 
+// Whether the specialization was derived from a program with these resources. A stored one may come from
+// a build that translated the shader into other resources.
+[[nodiscard]] bool SpecializationFits(const Program&                program,
+                                      const ResourceSpecialization& specialization);
+
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
 

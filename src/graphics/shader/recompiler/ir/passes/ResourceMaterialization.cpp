@@ -1504,6 +1504,18 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	                            specialization);
 }
 
+bool SpecializationFits(const Program& program, const ResourceSpecialization& specialization) {
+	const auto& images = program.info.images;
+	if (program.info.buffers.size() != specialization.buffers.size() ||
+	    images.size() > specialization.images.size()) {
+		return false;
+	}
+	// Images beyond the program's own are copies of an indirect one.
+	return std::all_of(specialization.images.begin() + static_cast<ptrdiff_t>(images.size()),
+	                   specialization.images.end(),
+	                   [&](const auto& image) { return image.indirect_root < images.size(); });
+}
+
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization) {
 	EXIT_IF(!program.resource_tracking_complete || program.shader_info_complete ||
 	        program.binding_layout_complete);

@@ -3192,6 +3192,13 @@ struct PipelineCache::ProgramCache {
 			if (translated.skip_dispatch) {
 				return skip_after_all();
 			}
+			if (!ShaderRecompiler::IR::SpecializationFits(translated.program, prep.specialization)) {
+				// A journal entry of a build that kept other resources of this shader.
+				lock.lock();
+				KeepTranslation(*source, std::move(keep), dropped);
+				FinishInFlight(record);
+				return nullptr;
+			}
 			auto emitted = EmitPermutation(params, options, std::move(translated),
 			                               prep.specialization, push_data_cursor, key.static_state,
 			                               times);

@@ -95,12 +95,55 @@ Outcome CompileOnce(const Job &job, bool from_copy) {
   return {};
 }
 
+// A shader the translator shortens (Decoder::ShareFoliageBend) keeps its instructions in place, so each
+// resource left is the recorded one first used at the same instruction. False when one is not found.
+bool SpecializeShortened(const ShaderRecompiler::IR::Program &program, Job &job) {
+  auto whole_options = job.options;
+  whole_options.shader_hash = 0;
+  const auto whole = ShaderRecompiler::TranslateProgram(job.code, whole_options);
+  if (!ShaderRecompiler::IR::SpecializationFits(whole.program, job.specialization)) {
+    return false;
+  }
+  const auto pick = [](const auto &left, const auto &recorded, const auto &values, auto &picked) {
+    for (const auto &resource : left) {
+      const auto found = std::find_if(recorded.begin(), recorded.end(), [&](const auto &other) {
+        return other.first_use_pc == resource.first_use_pc;
+      });
+      if (found == recorded.end()) {
+        std::printf("no recorded resource is first used at pc 0x%x\n", resource.first_use_pc);
+        return false;
+      }
+      picked.push_back(values[static_cast<size_t>(found - recorded.begin())]);
+    }
+    return true;
+  };
+  ShaderRecompiler::IR::ResourceSpecialization shortened;
+  if (!pick(program.info.buffers, whole.program.info.buffers, job.specialization.buffers,
+            shortened.buffers) ||
+      !pick(program.info.images, whole.program.info.images, job.specialization.images,
+            shortened.images)) {
+    return false;
+  }
+  std::printf("%s: shortened, %zu of %zu buffers and %zu of %zu images left\n", job.name.c_str(),
+              shortened.buffers.size(), job.specialization.buffers.size(), shortened.images.size(),
+              job.specialization.images.size());
+  job.specialization = std::move(shortened);
+  return true;
+}
+
 // The reference compile; false when the program is not compiled (skip-dispatch). `strict`: a
 // program that names instructions it does not have fails the test; otherwise it is counted in
 // `dead_programs`.
 bool Finish(Job &job, bool strict, size_t *dead_programs = nullptr) {
   auto translated = ShaderRecompiler::TranslateProgram(job.code, job.options);
   if (translated.skip_dispatch) {
+    return false;
+  }
+  if (!ShaderRecompiler::IR::SpecializationFits(translated.program, job.specialization) &&
+      !SpecializeShortened(translated.program, job)) {
+    std::printf("%s: recorded with %zu buffers and %zu images, now %zu and %zu\n", job.name.c_str(),
+                job.specialization.buffers.size(), job.specialization.images.size(),
+                translated.program.info.buffers.size(), translated.program.info.images.size());
     return false;
   }
   const bool translation_dead = CountDeadPlanReferences(translated.program) != 0;
