@@ -18,7 +18,8 @@
 // journal (_PipelineCache/<title>.shaders.journal). Pass a copy: nothing is recorded, but the
 // journal class may rewrite a file it finds damaged. Prints how many permutations name
 // instructions specialization made dead before the clean-up, a digest of the SPIR-V (to compare
-// builds), and whether parallel compiles agree with the single-threaded ones.
+// builds), and whether parallel compiles agree with the single-threaded ones. With KYTY_JOIN_DRAWS
+// the vertex shaders' joined variants are compiled and validated too.
 
 namespace ParallelCompileTests {
 
@@ -348,7 +349,8 @@ int JournalCompile(const char *path, uint32_t threads) {
     options.shader_hash = source.hash;
     options.wave_size = source.wave_size;
     options.user_data_base = source.user_data_base;
-    options.second_module = source.second_module;
+    options.second_module = source.second_module ||
+                            (options.stage == ShaderType::Vertex && JoinedDraws::Requested());
     options.dump_ir = false;
     options.user_data = job->user_data;
     options.back_code = job->back_code;
@@ -376,6 +378,26 @@ int JournalCompile(const char *path, uint32_t threads) {
     }
     jobs.push_back(std::move(job));
   }
+  size_t vertex = 0;
+  size_t joined = 0;
+  std::vector<std::string> invalid;
+  for (const auto &job : jobs) {
+    if (job->options.stage != ShaderType::Vertex) {
+      continue;
+    }
+    vertex++;
+    if (job->spirv_second.empty()) {
+      continue;
+    }
+    joined++;
+    std::string message;
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+    tools.SetMessageConsumer([&message](spv_message_level_t, const char *, const spv_position_t &,
+                                        const char *text) { message += text; });
+    if (!tools.Validate(job->spirv_second)) {
+      invalid.push_back(job->name + ": the joined variant is invalid: " + message);
+    }
+  }
   const auto reference_end = std::chrono::steady_clock::now();
   size_t dead = 0;
   for (const auto &job : jobs) {
@@ -389,15 +411,17 @@ int JournalCompile(const char *path, uint32_t threads) {
                                   digest);
   }
   const auto run_begin = std::chrono::steady_clock::now();
-  const auto failures = RunParallel(jobs, threads, 2);
+  auto failures = RunParallel(jobs, threads, 2);
+  failures.insert(failures.end(), invalid.begin(), invalid.end());
   const auto end = std::chrono::steady_clock::now();
   const auto ms = [](auto a, auto b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   std::printf("%s: %zu permutations compiled, %zu skipped; %zu with dead plan references after "
-              "specialization, %zu still with them when compiled; SPIR-V digest %016" PRIx64
+              "specialization, %zu still with them when compiled; %zu of %zu vertex programs have a "
+              "joined variant; SPIR-V digest %016" PRIx64
               "; reference %.0f ms; %u threads x 2 rounds %.0f ms; %zu failures\n",
-              path, jobs.size(), skipped, dead, dead_compiled, digest, ms(begin, reference_end),
+              path, jobs.size(), skipped, dead, dead_compiled, joined, vertex, digest, ms(begin, reference_end),
               threads, ms(run_begin, end), failures.size());
   for (const auto &failure : failures) {
     std::printf("  %s\n", failure.c_str());

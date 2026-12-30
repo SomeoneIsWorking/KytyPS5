@@ -248,7 +248,8 @@ extern Live::Switch g_pipeswap;      // KYTY_DRAW_RUN_PIPESWAP
 // KYTY_DRAW_RUN_INDIRECT (default on): a native indirect draw with a prepared slot
 // (KYTY_DRAW_PREP_INDIRECT) is an engine commit. It may continue a run and seed the next one, and
 // it takes its slot's binding plan without the vertex ranges (planned from placeholder counts).
-// A continuation that would need the argument barrier (which ends rendering) falls back late.
+// A continuation that would need the argument barrier or a new index clamp dispatch (indexClamp.h),
+// which end rendering, falls back late.
 // Astro Bot's Ape Escape level issues about 2,300 single-record indirect draws per frame, each of
 // which used to take the whole serial path and end the run for the draw after it.
 // KYTY_DRAW_RUN_INDIRECT=0: an indirect draw is never a commit and ends the run.
@@ -284,6 +285,19 @@ enum class Miss : uint8_t {
 	Count
 };
 
+// Why a draw after a group of joined draws (joinedDraws.h) was not added to it.
+enum class JoinMiss : uint8_t {
+	Run,       // it does not continue the run
+	Full,
+	Pipeline,
+	Pixel,     // the pixel shader reads other data
+	Buffers,   // a storage buffer is in another host buffer
+	Vertices,  // in another host buffer, or not whole vertices away
+	Indices,
+	Recording, // the rendering instance or the index clamp's dispatch ended
+	Count
+};
+
 struct Totals {
 	std::atomic<uint64_t> draws {0};           // committed draws that reached PrepareDrawRenderState
 	std::atomic<uint64_t> eligible {0};        // recorded draws that can seed a continuation
@@ -315,8 +329,11 @@ struct Totals {
 	std::atomic<uint64_t> verify_checks {0};
 	std::atomic<uint64_t> verify_mismatches {0};
 	std::atomic<uint64_t> misses[static_cast<uint32_t>(Miss::Count)] {};
+	std::atomic<uint64_t> join_misses[static_cast<uint32_t>(JoinMiss::Count)] {};
 };
 [[nodiscard]] Totals& GetTotals();
+void CountMiss(JoinMiss miss) noexcept;
+[[nodiscard]] const char* Name(JoinMiss miss);
 
 // KYTY_DRAW_RUN_KEY_DIAG (live, default 0; diagnostic only, with KYTY_DRAW_RUN on): why committed
 // draws do not continue the run, per 10 s ("DrawRunKeyDiag 10s: ..." line):

@@ -4167,11 +4167,18 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// Unless every kept image is as the previous draw left it, the structure is resolved now, in the normal order relative to the buffer
 	// bindings, which are made again after it (their reservations follow the image identities).
 	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
-	// rendering instance (recording one ends rendering, which a continuation never does). The
-	// index clamp's dispatch always ends rendering, so such a draw never continues a run.
+	// rendering instance (recording one ends rendering, which a continuation never does), and an
+	// index clamp dispatch that can still take it.
+	const auto clamp_joins = [&] {
+		// While no buffer was written since the dispatch (the proof the argument barrier uses, and no
+		// upload that waits for the next instance).
+		const auto active = buffer.ActiveRenderingSerial();
+		return m_index_clamp->Joins(
+		    active == m_indirect_barrier_rendering && !buffer.HasPendingUploads() ? active : 0);
+	};
 	const bool run_indirect_barrier =
-	    indirect != nullptr &&
-	    (index_clamp || buffer.ActiveRenderingSerial() != m_indirect_barrier_rendering);
+	    indirect != nullptr && (index_clamp ? !clamp_joins()
+	                                        : buffer.ActiveRenderingSerial() != m_indirect_barrier_rendering);
 	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
 	// resolved now, with the same repeated binding work as a continuation's fallback.
 	const bool targets_late = m_run_targets_kept &&
@@ -4372,7 +4379,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// KYTY_JOIN_DRAWS: the draw is added to the group of the draws before it, or recorded so that the
 	// draws that follow it in its packet can be.
 	const auto& graphics = m_context.GetGraphics();
-	const bool  joinable = JoinedDraws::Enabled() && draw.IsIndexed() && indirect == nullptr &&
+	const bool  joinable = JoinedDraws::Enabled() && draw.IsIndexed() &&
+	                      (indirect == nullptr || (index_clamp && indirect->max_count == 1 &&
+	                                               indirect->count_addr == 0)) &&
 	                      !mesh_active && vertex_stages.size() == 1 &&
 	                      state.vertex_info[0].user_clip_planes == 0 &&
 	                      ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy &&
@@ -4386,6 +4395,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	    .vertices       = &vertex_bindings,
 	    .indices        = &index_binding,
 	    .pipeline       = pipeline_object->pipeline,
+	    .indirect       = indirect != nullptr,
 	    .index_count    = draw.index_count,
 	    .instance_count = draw.instance_count,
 	    .vertex_offset  = emit.vertex_offset,
@@ -4396,8 +4406,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		if (m_joined == nullptr) {
 			m_joined = std::make_unique<JoinedDraws>();
 		}
-		joins = m_run_active && !m_run_recall && !m_run_pipeswap && m_joined->Fits(joinable_draw);
-		const auto variant = !joins && emit.following != 0 && DrawRun::GetMode() == DrawRun::Mode::On
+		joins = m_joined->Fits(joinable_draw, m_run_active && !m_run_recall && !m_run_pipeswap);
+		const auto following = JoinedDraws::Following(emit.following);
+		const auto variant = !joins && following != 0 && DrawRun::GetMode() == DrawRun::Mode::On
 		                         ? PipelineCache::SecondProgram(state.stage_preps.vertex[0])
 		                         : ShaderProgram {};
 		if (variant) {
@@ -4409,7 +4420,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			if (lead_pipeline != nullptr &&
 			    !m_joined->Reserve(m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream),
 			                       m_context.GetCommandScheduler().CurrentTick(), joinable_draw,
-			                       emit.following + 1u)) {
+			                       following + 1u)) {
 				lead_pipeline = nullptr;
 			}
 		}
@@ -4426,21 +4437,33 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		m_mesh_indirect->Record(buffer, mesh_slot, emit.mesh_inputs, indirect_buffers.args,
 		                        indirect_buffers.args_offset);
 	}
-	if (index_clamp) {
-		// The clamp of the records into the slot the draw reads. It joins the dispatch of an earlier
-		// draw while no buffer was written since (the proof the argument barrier below uses, and no
-		// upload that waits for the next instance); otherwise its own is recorded outside rendering,
-		// before the targets are acquired.
-		const auto active    = buffer.ActiveRenderingSerial();
-		const bool unwritten = active == m_indirect_barrier_rendering && !buffer.HasPendingUploads();
-		const bool join      = m_index_clamp->Joins(unwritten ? active : 0);
+	// The clamp of the records into the slot the draw reads, or into the draw's place in a group.
+	const auto record_clamp = [&](bool join, const std::optional<JoinedDraws::Record>& record) {
 		NativeIndexClamp::Inputs clamp_inputs;
 		clamp_inputs.stride_dwords     = indirect->stride / 4u;
 		clamp_inputs.max_count         = indirect->max_count;
 		clamp_inputs.has_count         = indirect->count_addr != 0;
 		clamp_inputs.index_buffer_size = indirect->index_buffer_size;
-		m_index_clamp->Record(buffer, clamp_slot, clamp_inputs, indirect_buffers.addresses,
+		auto slot                      = clamp_slot;
+		if (record) {
+			slot.records              = record->address;
+			clamp_inputs.first_index  = record->first_index;
+			clamp_inputs.first_vertex = record->first_vertex;
+		}
+		m_index_clamp->Record(buffer, slot, clamp_inputs, indirect_buffers.addresses,
 		                      indirect->args_addr, join);
+	};
+	if (index_clamp) {
+		const bool join = clamp_joins();
+		if (joins && !join) {
+			joins = false;
+			m_joined->Close(DrawRun::JoinMiss::Recording);
+		}
+		if (!joins) {
+			// Its own dispatch is recorded outside rendering, before the targets are acquired.
+			record_clamp(join, lead_pipeline != nullptr ? std::optional {m_joined->NextRecord()}
+			                                            : std::nullopt);
+		}
 	}
 	vk::ImageAspectFlags feedback_aspects;
 	// KYTY_DRAW_PREP_BINDINGS statics: the plan's program flags and scissor union.
@@ -4547,6 +4570,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	CommitStats::StepMark(CommitStats::Step::BarrierSafe);
+	const bool leads = lead_pipeline != nullptr &&
+	                   m_joined->ReservedAt(m_context.GetCommandScheduler().CurrentTick());
+	if (index_clamp && lead_pipeline != nullptr && !leads) {
+		// The acquisition submitted: the draw goes out alone, with its record in its slot.
+		record_clamp(false, std::nullopt);
+	}
 	const CommandBuffer::DrawScope draw_scope(buffer, barrier_safe);
 	// Emission safe point (KYTY_CP_RECORDER): no native handle obtained during the preparation above
 	// is alive; from here the draw's commands go to the recorder (render.h, CommandBuffer::Sink).
@@ -4561,16 +4590,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (joins) {
 		// Records what waits for the draw's rendering, which ends the group's when it is a barrier.
 		buffer.BeginRendering(rendering);
-		if (m_joined->Add(joinable_draw, join_recording())) {
+		const auto record = m_joined->NextRecord();
+		const bool added  = m_joined->Add(joinable_draw, join_recording());
+		if (index_clamp) {
+			record_clamp(true, added ? std::optional {record} : std::nullopt);
+		}
+		if (added) {
 			OwnedCounters::Add(DrawRun::GetTotals().joined, 1);
 			DrawRunRecordDraw(buffer, state, m_run_slice_offset, rendering, stages,
 			                  bounded ? &written : nullptr, *pipeline_object);
 			return;
 		}
-		m_joined->Close();
+		m_joined->Close(DrawRun::JoinMiss::Recording);
 	}
-	const bool leads = lead_pipeline != nullptr &&
-	                   m_joined->ReservedAt(m_context.GetCommandScheduler().CurrentTick());
 	const auto& pipeline = leads ? *lead_pipeline : *pipeline_object;
 	if (leads) {
 		const auto& whole = m_joined->Vertices();
@@ -4942,7 +4974,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const bool writes_ok = DrawRun::WritesEnabled();
 		bool eligible = m_in_engine_commit && m_prepared_validated && m_run_key != 0 &&
 		                !mesh_active &&
-		                (indirect == nullptr || DrawRun::IndirectRunsEnabled()) && !index_clamp &&
+		                (indirect == nullptr || DrawRun::IndirectRunsEnabled()) &&
 		                vertex_stages.size() == 1 &&
 		                (!shader_write_stages || writes_ok) && !feedback_aspects &&
 		                buffer.ActiveRenderingSerial() != 0 &&
@@ -5001,7 +5033,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				         : !m_prepared_validated                                      ? Inelig::NotValidated
 				         : m_run_key == 0                                             ? Inelig::NoKey
 				         : mesh_active                                                ? Inelig::Mesh
-				         : (indirect != nullptr && (!DrawRun::IndirectRunsEnabled() || index_clamp))
+				         : (indirect != nullptr && !DrawRun::IndirectRunsEnabled())
 				             ? Inelig::Indirect
 				         : vertex_stages.size() != 1                                  ? Inelig::VertexStages
 				         : (shader_write_stages && !writes_ok)                        ? Inelig::Writes
@@ -5575,7 +5607,8 @@ bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffe
 	}
 	prep_timer.Stop();
 	DrawEmitInfo emit {};
-	emit.indirect = &source;
+	emit.indirect  = &source;
+	emit.following = source.following;
 	// Mesh draws derive group counts, restart segments and push data from the counts: on the GPU
 	// (KYTY_NATIVE_INDIRECT_MESH, meshIndirect.h), or on the CPU path.
 	if (state.vertex_info[0].stage.program->stage == ShaderType::Mesh) {

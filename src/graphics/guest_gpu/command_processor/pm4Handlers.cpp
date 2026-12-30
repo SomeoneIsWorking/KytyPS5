@@ -1706,6 +1706,18 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	return 1;
 }
 
+// The game's own draw in front of a packet of draws: `buffer` follows the draw's header, `dw` counts
+// from it.
+static void AnnounceDrawGroup(CommandProcessor& cp, const uint32_t* buffer, uint32_t dw, bool indirect) {
+	constexpr uint32_t length = 5; // of DRAW_INDEX_OFFSET_2 and DRAW_INDEX_INDIRECT
+	if (dw > length) {
+		if (const auto group = DrawGroup::Find(buffer[length - 1u], buffer + length, dw - length);
+		    group && group->Indirect() == indirect) {
+			cp.SetFollowingDraws(group->Draws());
+		}
+	}
+}
+
 KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 	CountFrameWork(cp, Profiler::FrameWork::DrawIndirectCommands);
@@ -1721,6 +1733,10 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	const IndirectDrawRegisters registers {
 	    buffer[1] & 0xffffu, buffer[2] & 0xffffu,
 	    indexed && (buffer[2] & (1u << 28u)) != 0 ? buffer[1] >> 16u : Pm4::SH_NOP};
+
+	if (indexed) {
+		AnnounceDrawGroup(cp, buffer, dw, true);
+	}
 
 	cp.DrawIndirect(data_offset, registers, draw_initiator, indexed);
 
@@ -1776,14 +1792,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_size);
 	EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
-	// The game's own draw in front of a packet of draws.
-	constexpr uint32_t length = 5;
-	if (dw > length) {
-		if (const auto group = DrawGroup::Find(buffer[length - 1u], buffer + length, dw - length);
-		    group && !group->Indirect()) {
-			cp.SetFollowingDraws(group->Draws());
-		}
-	}
+	AnnounceDrawGroup(cp, buffer, dw, false);
 
 	cp.DrawIndexOffset(index_offset, index_count);
 

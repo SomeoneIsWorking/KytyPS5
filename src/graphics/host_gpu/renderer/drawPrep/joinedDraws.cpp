@@ -15,12 +15,22 @@ namespace Libs::Graphics {
 
 namespace {
 
-Live::Switch g_join_draws("KYTY_JOIN_DRAWS", Live::ParseDefaultOff);
+enum Mode : int64_t { ModeOff, ModePackets, ModeAny };
+
+Live::Switch g_join_draws("KYTY_JOIN_DRAWS", [](const char* value) -> int64_t {
+	return value != nullptr && std::strcmp(value, "any") == 0 ? ModeAny : Live::ParseDefaultOff(value);
+});
+
+constexpr uint32_t AnyFollowing = 7;
 
 constexpr vk::DeviceSize StorageAlignment = 256; // the most a device may ask for
 
 vk::DeviceSize IndexBytes(vk::IndexType type) {
-	return type == vk::IndexType::eUint32 ? 4u : 2u;
+	switch (type) {
+		case vk::IndexType::eUint8: return 1u;
+		case vk::IndexType::eUint16: return 2u;
+		default: return 4u;
+	}
 }
 
 // Every range of the stage's buffers can be told in 32-bit byte offsets.
@@ -45,6 +55,10 @@ bool JoinedDraws::Enabled() {
 	return g_join_draws.On();
 }
 
+uint32_t JoinedDraws::Following(uint32_t announced) {
+	return g_join_draws.Get() == ModeAny ? std::max(announced, AnyFollowing) : announced;
+}
+
 void JoinedDraws::SwapBindings(PreparedBindings& vertex) {
 	std::swap(vertex.buffers, m_buffers);
 	std::swap(vertex.flattened_srt, m_lines);
@@ -52,6 +66,11 @@ void JoinedDraws::SwapBindings(PreparedBindings& vertex) {
 
 vk::Buffer JoinedDraws::Commands() const {
 	return m_stream->Handle();
+}
+
+JoinedDraws::Record JoinedDraws::NextRecord() const {
+	return {m_stream->BufferDeviceAddress() + RecordsOffset() + m_count * RecordBytes, m_place.first_index,
+	        m_place.first_vertex};
 }
 
 bool JoinedDraws::Reserve(StreamBuffer& stream, uint64_t tick, const Draw& draw, uint32_t draws) {
@@ -87,6 +106,7 @@ bool JoinedDraws::Reserve(StreamBuffer& stream, uint64_t tick, const Draw& draw,
 	m_mapped   = mapped;
 	m_offset   = offset;
 	m_capacity = draws;
+	m_count    = 0;
 	m_lines    = {stream.Handle(), offset + m_table, table_bytes};
 	m_buffers.clear();
 	for (const auto& view: draw.vertex->buffers) {
@@ -114,7 +134,6 @@ void JoinedDraws::Open(const Draw& draw, const Recording& recording) {
 	m_reserved  = false;
 	m_open      = true;
 	m_recording = recording;
-	m_count     = 0;
 	m_pipeline  = draw.pipeline;
 	if (draw.pixel != nullptr) {
 		m_pixel_buffers   = draw.pixel->buffers;
@@ -135,12 +154,19 @@ bool JoinedDraws::SamePixelData(const PreparedBindings* pixel) const {
 	                            Flattened(*pixel) == m_pixel_flattened);
 }
 
-std::optional<JoinedDraws::Place> JoinedDraws::PlaceOf(const Draw& draw) const {
-	const auto& vertices    = *draw.vertices;
+std::optional<uint32_t> JoinedDraws::FirstIndex(const Draw& draw) const {
 	const auto& indices     = *draw.indices;
 	const auto  index_bytes = IndexBytes(m_indices.type);
 	if (indices.buffer != m_indices.buffer || indices.type != m_indices.type ||
-	    indices.offset % index_bytes != 0 || vertices.count != m_vertices.count) {
+	    indices.offset % index_bytes != 0) {
+		return {};
+	}
+	return static_cast<uint32_t>(indices.offset / index_bytes);
+}
+
+std::optional<uint32_t> JoinedDraws::FirstVertex(const Draw& draw) const {
+	const auto& vertices = *draw.vertices;
+	if (vertices.count != m_vertices.count) {
 		return {};
 	}
 	std::optional<vk::DeviceSize> first;
@@ -165,18 +191,37 @@ std::optional<JoinedDraws::Place> JoinedDraws::PlaceOf(const Draw& draw) const {
 	if (first.value_or(0) > std::numeric_limits<int32_t>::max()) {
 		return {};
 	}
-	return Place {.first_index  = static_cast<uint32_t>(indices.offset / index_bytes),
-	              .first_vertex = static_cast<uint32_t>(first.value_or(0))};
+	return static_cast<uint32_t>(first.value_or(0));
 }
 
-bool JoinedDraws::Fits(const Draw& draw) {
-	if (!m_open || m_count == m_capacity || draw.pipeline != m_pipeline || !SamePixelData(draw.pixel) ||
-	    !SameBuffers(*draw.vertex)) {
+void JoinedDraws::Close(DrawRun::JoinMiss miss) {
+	if (m_open) {
+		DrawRun::CountMiss(miss);
+	}
+	m_open = false;
+}
+
+bool JoinedDraws::Fits(const Draw& draw, bool continues) {
+	using DrawRun::JoinMiss;
+	if (!m_open) {
 		return false;
 	}
-	const auto place = PlaceOf(draw);
-	m_place          = place.value_or(Place {});
-	return place.has_value();
+	const auto first_index  = FirstIndex(draw);
+	const auto first_vertex = FirstVertex(draw);
+	const auto miss = !continues                    ? JoinMiss::Run
+	                  : m_count == m_capacity       ? JoinMiss::Full
+	                  : draw.pipeline != m_pipeline ? JoinMiss::Pipeline
+	                  : !SamePixelData(draw.pixel)  ? JoinMiss::Pixel
+	                  : !SameBuffers(*draw.vertex)  ? JoinMiss::Buffers
+	                  : !first_vertex               ? JoinMiss::Vertices
+	                  : !first_index                ? JoinMiss::Indices
+	                                                : JoinMiss::Count;
+	if (miss != JoinMiss::Count) {
+		Close(miss);
+		return false;
+	}
+	m_place = {.first_index = *first_index, .first_vertex = *first_vertex};
+	return true;
 }
 
 bool JoinedDraws::Add(const Draw& draw, const Recording& recording) {
@@ -201,9 +246,6 @@ void JoinedDraws::Write(const Draw& draw) {
 	}
 	std::ranges::copy(Flattened(bindings), m_words.begin() + m_line.FlattenedDword());
 
-	const vk::DrawIndexedIndirectCommand record {
-	    draw.index_count, draw.instance_count, m_place.first_index,
-	    draw.vertex_offset + static_cast<int32_t>(m_place.first_vertex), draw.first_instance};
 	const auto line_bytes = vk::DeviceSize {m_line.Dwords()} * 4u;
 	const auto write      = [&](vk::DeviceSize at, const void* data, vk::DeviceSize size) {
 		std::memcpy(m_mapped + at, data, size);
@@ -212,7 +254,12 @@ void JoinedDraws::Write(const Draw& draw) {
 		}
 	};
 	write(m_table + m_count * line_bytes, m_words.data(), line_bytes);
-	write(CountBytes + m_count * RecordBytes, &record, sizeof(record));
+	if (!draw.indirect) {
+		const vk::DrawIndexedIndirectCommand record {
+		    draw.index_count, draw.instance_count, m_place.first_index,
+		    draw.vertex_offset + static_cast<int32_t>(m_place.first_vertex), draw.first_instance};
+		write(CountBytes + m_count * RecordBytes, &record, sizeof(record));
+	}
 	m_count++;
 	write(0, &m_count, sizeof(m_count));
 }

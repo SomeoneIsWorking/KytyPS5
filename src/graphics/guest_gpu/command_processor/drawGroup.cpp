@@ -40,9 +40,7 @@ void DrawGroup::Draw(CommandProcessor& cp) const {
 			cp.SetDrawIndirectArgsBaseAddress(row.arguments[0] |
 			                                  (static_cast<uint64_t>(row.arguments[1]) << 32u));
 		}
-		if (!Indirect()) {
-			cp.SetFollowingDraws(m_group.draws - 1u - draw);
-		}
+		cp.SetFollowingDraws(m_group.draws - 1u - draw);
 		constexpr uint32_t length = 5;
 		(void)g_cp_op_func[opcode](cp, KYTY_PM4(length, opcode, 0u), row.draw, length, length);
 	}

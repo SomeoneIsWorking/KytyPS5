@@ -60,8 +60,8 @@ namespace NativeIndexClamp {
 [[nodiscard]] bool Enabled();
 
 // Slot layout (dwords): a header of HeaderDwords {records drawn, records clamped, largest count,
-// generation, first clamped record (UINT32_MAX: none), its count before the clamp, 0, 0}, then
-// max_count records of RecordDwords (DrawIndexedIndirectArgs, count clamped).
+// generation, first clamped record (UINT32_MAX: none), its count before the clamp, its instances,
+// its first index}, then max_count records of RecordDwords (DrawIndexedIndirectArgs, count clamped).
 inline constexpr uint32_t HeaderDwords          = 8;
 inline constexpr uint32_t DrawnWord             = 0;
 inline constexpr uint32_t ClampedWord           = 1;
@@ -69,6 +69,8 @@ inline constexpr uint32_t LargestWord           = 2;
 inline constexpr uint32_t GenerationWord        = 3;
 inline constexpr uint32_t FirstClampedWord      = 4;
 inline constexpr uint32_t FirstClampedCountWord = 5;
+inline constexpr uint32_t FirstClampedInstancesWord = 6;
+inline constexpr uint32_t FirstClampedIndexWord = 7;
 inline constexpr uint32_t RecordDwords          = 5;
 inline constexpr uint32_t RecordBytes           = RecordDwords * 4;
 inline constexpr uint32_t HeaderBytes           = HeaderDwords * 4;
@@ -85,6 +87,9 @@ struct Inputs {
 	uint32_t max_count         = 1;
 	bool     has_count         = false; // drawIndexedIndirectCount: the count is min(*count, max)
 	uint32_t index_buffer_size = 0;     // INDEX_BUFFER_SIZE in indices (nonzero)
+	// Added to each record, for buffers bound from an earlier index or vertex than the draw's.
+	uint32_t first_index       = 0;
+	uint32_t first_vertex      = 0;
 };
 
 struct Result {
@@ -130,6 +135,8 @@ public:
 		vk::Buffer buffer     = nullptr;
 		uint64_t   offset     = 0; // bytes, in `buffer`
 		vk::DeviceAddress address = 0;
+		// Where the clamped records go: into the slot, or into a group of joined draws.
+		vk::DeviceAddress records = 0;
 		uint32_t   max_count  = 0;
 		uint32_t   generation = 0;
 

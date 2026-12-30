@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_JOINEDDRAWS_H_
 
 #include "graphics/host_gpu/renderer/drawPrep/drawGeometry.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 
 #include <cstdint>
@@ -13,16 +14,18 @@ namespace Libs::Graphics {
 class StreamBuffer;
 struct PreparedBindings;
 
-// KYTY_JOIN_DRAWS (live, default 0; the shader variants exist only when it was set at startup):
-// neighbouring direct draws of a draw packet (hybrid/kytyGpuDrawPacket.h) as one multi-draw.
+// KYTY_JOIN_DRAWS (live, default 0; the shader variants exist only when it was set at startup;
+// "any" also joins draws outside packets, for replays of recordings without them):
+// neighbouring indexed draws of a draw packet (hybrid/kytyGpuDrawPacket.h) as one multi-draw.
 //
 // The first draw of a group is recorded with the joined variant of its vertex shader
 // (ShaderRecompiler::IR::JoinedDrawLine), each buffer bound whole, as an indirect draw whose
 // records, count and table of lines are in the stream ring. A draw that continues the run
 // (drawRun.h), changes nothing the pixel shader sees and has its buffers, vertices and indices in
 // the same host buffers adds its record and line and raises the count, before the command buffer is
-// submitted; nothing is recorded for it. Everything else about it (finding and uploading what it
-// reads) happened as for any draw.
+// submitted; nothing is recorded for it. The record of a draw whose arguments are in guest memory is
+// written by the index clamp (indexClamp.h), if its dispatch can still take the draw. Everything else
+// about it (finding and uploading what it reads) happened as for any draw.
 //
 // Vertex attributes past the end of a joined draw's own vertices read what follows them in the host
 // buffer instead of zero.
@@ -39,10 +42,17 @@ public:
 		const PreparedIndexBuffer*   indices      = nullptr;
 		// The pipeline that draws it alone: it stands for the programs and the state.
 		vk::Pipeline                 pipeline;
+		bool                         indirect       = false; // the GPU writes its record
 		uint32_t                     index_count    = 0;
 		uint32_t                     instance_count = 0;
 		int32_t                      vertex_offset  = 0;
 		uint32_t                     first_instance = 0;
+	};
+	// The record of the next draw, and what to add to its first index and first vertex.
+	struct Record {
+		vk::DeviceAddress address      = 0;
+		uint32_t          first_index  = 0;
+		uint32_t          first_vertex = 0;
 	};
 	// Where a group is recorded. Within one rendering instance only draws are recorded.
 	struct Recording {
@@ -55,6 +65,8 @@ public:
 
 	[[nodiscard]] static bool Requested();
 	[[nodiscard]] static bool Enabled();
+	// How many draws a group is made for after its first, which announced `announced`.
+	[[nodiscard]] static uint32_t Following(uint32_t announced);
 
 	// Takes room for a group of up to `draws` led by `draw`. False when it cannot lead one, or when
 	// the room is still in use. `tick` is the scheduler's.
@@ -62,10 +74,14 @@ public:
 	[[nodiscard]] bool ReservedAt(uint64_t tick) const { return m_reserved && m_tick == tick; }
 	// The group begins with the draw it was reserved for.
 	void Open(const Draw& draw, const Recording& recording);
-	// Whether the open group can take the draw; Add then does, if nothing ended its recording.
-	[[nodiscard]] bool Fits(const Draw& draw);
+	// Whether the open group can take the draw, which `continues` the run of the draw before it. Add then
+	// does, if nothing ended the group's recording.
+	[[nodiscard]] bool Fits(const Draw& draw, bool continues);
 	[[nodiscard]] bool Add(const Draw& draw, const Recording& recording);
 	void               Close() { m_open = false; }
+	void               Close(DrawRun::JoinMiss miss);
+	// Of the draw Reserve or Fits took last, until Open or Add.
+	[[nodiscard]] Record NextRecord() const;
 
 	// What the first draw binds instead of its own. The vertex buffers reach to the ends of their
 	// buffers. SwapBindings exchanges the storage buffers and the flattened SRT; twice restores them.
@@ -86,7 +102,9 @@ private:
 		uint32_t first_index  = 0;
 		uint32_t first_vertex = 0;
 	};
-	[[nodiscard]] std::optional<Place> PlaceOf(const Draw& draw) const;
+	// Null in the one that does not match the group's.
+	[[nodiscard]] std::optional<uint32_t> FirstIndex(const Draw& draw) const;
+	[[nodiscard]] std::optional<uint32_t> FirstVertex(const Draw& draw) const;
 	[[nodiscard]] bool                 SameBuffers(const PreparedBindings& vertex) const;
 	[[nodiscard]] bool                 SamePixelData(const PreparedBindings* pixel) const;
 	void                               Write(const Draw& draw);

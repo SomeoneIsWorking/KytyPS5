@@ -7904,6 +7904,8 @@ public:
       inputs.max_count = c.max_count;
       inputs.has_count = c.has_count;
       inputs.index_buffer_size = c.index_buffer_size;
+      inputs.first_index = c.max_count * 7u;
+      inputs.first_vertex = c.max_count * 11u;
       return inputs;
     };
     // The simulated CPU path.
@@ -7916,7 +7918,8 @@ public:
       for (u32 i = 0; i < drawn_records && result.records.size() == drawn_records * 5u; i++) {
         const auto &args = c.records[i];
         const u32 index_count = std::min(args[0], c.index_buffer_size);
-        const std::array<u32, 5> cpu{index_count, args[1], args[2], args[3], args[4]};
+        const std::array<u32, 5> cpu{index_count, args[1], args[2] + c.max_count * 7u,
+                                     args[3] + c.max_count * 11u, args[4]};
         Require(name, what, std::equal(cpu.begin(), cpu.end(), result.records.begin() + i * 5u),
                 "record " + std::to_string(i) + " count " + std::to_string(result.records[i * 5u]) +
                     ", expected the CPU path's " + std::to_string(index_count));
@@ -18983,28 +18986,7 @@ public:
         const auto verify_checks = verify_totals.checks.load();
         const auto verify_mismatches = verify_totals.mismatches.load();
         const auto verify_divergences = verify_totals.read_divergences.load();
-        {
-          CpSeq::Sequencer sequencer(processor);
-          processor.AttachSequencer(&sequencer);
-          sequencer.Start();
-          processor.BufferInit();
-          CpSeq::Intake intake;
-          intake.sequence = 1;
-          intake.commands = stream;
-          sequencer.Admit(intake);
-          Pm4Execution execution;
-          bool handoff = false;
-          bool complete = false;
-          for (uint32_t slice = 0; slice < 100000 && !complete && !handoff; slice++) {
-            complete = processor.ResolveSubmission(execution, 1, stream, handoff) ==
-                       Pm4ProcessResult::Complete;
-          }
-          Require(name, "sequenced stream", complete && !handoff,
-                  "the sequencer's ops did not complete the stream");
-          sequencer.Stop();
-          processor.DetachSequencer();
-        }
-        processor.BufferInit();
+        ProcessSequenced(name, processor, stream);
         const auto sequenced = read();
         check("draws through the sequencer", sequenced);
         Require(name, "serial and sequenced pixels", sequenced == serial,
@@ -20373,6 +20355,7 @@ public:
     constexpr uint64_t constants_offset = 0x5000;
     constexpr uint64_t indices_offset = 0x6000;
     constexpr uint64_t data_offset = 0x10000;
+    constexpr uint64_t data_step = 0x4000; // more than a tracked page: one layout's data is rewritten
     constexpr uint64_t target_offset = 0x80000;
     constexpr uint32_t extent = 32;
     constexpr float junk = 1000.0f;
@@ -20476,7 +20459,7 @@ public:
     const auto bias = [](u32 k) { return static_cast<float>(16u * (k + 1u)); };
     std::array<std::array<u32, 4>, layouts.size()> user_sgprs{};
     for (u32 k = 0; k < layouts.size(); k++) {
-      const auto data = base + data_offset + uint64_t{k} * 0x1000u;
+      const auto data = base + data_offset + uint64_t{k} * data_step;
       auto *floats = reinterpret_cast<float *>(memory + (data - base));
       const auto colors = data + 0x100u;
       auto *color_floats = reinterpret_cast<float *>(memory + (colors - base));
@@ -20735,7 +20718,7 @@ public:
                                            {0, {1, 0}},
                                            {6, {1, 0}},
                                            {0, {1, 0}}}};
-      const auto color_address = [&](u32 k) { return base + data_offset + uint64_t{k} * 0x1000u + 0x100u; };
+      const auto color_address = [&](u32 k) { return base + data_offset + uint64_t{k} * data_step + 0x100u; };
       std::array<float, layouts.size()> colors{};
       for (u32 k = 0; k < layouts.size(); k++) {
         colors[k] = value(k);
@@ -20747,11 +20730,18 @@ public:
       float next = 8.0f; // every rewritten value is another one
       // The same draws unindexed, indexed, and indexed as the port's packets (DrawGroup), whose rows
       // name an index buffer, first vertex and instance count only where these change. A led packet
-      // follows its first draw, as the port writes them.
-      enum class Form : uint8_t { Auto, Indexed, Group, IndirectGroup, LedGroup };
-      constexpr std::array<Form, 11> forms{Form::Auto,  Form::Auto,  Form::Indexed,       Form::Indexed,
+      // follows its first draw, as the port writes them. GpuGroup is an indirect one whose arguments
+      // the GPU wrote, one with an index count past the bound range, through the sequencer thread.
+      enum class Form : uint8_t { Auto, Indexed, Group, IndirectGroup, LedGroup, GpuGroup };
+      constexpr uint64_t gpu_arguments_offset = indices_offset + 0x800u;
+      constexpr std::array<Form, 13> forms{Form::Auto,  Form::Auto,  Form::Indexed,       Form::Indexed,
                                            Form::Group, Form::Group, Form::IndirectGroup, Form::IndirectGroup,
-                                           Form::Group, Form::Indexed, Form::LedGroup};
+                                           Form::Group, Form::Indexed, Form::LedGroup,      Form::GpuGroup,
+                                           Form::GpuGroup};
+      // The vertex data as a level's meshes are, in the cache; a small range the CPU wrote is a copy in
+      // the stream ring for each draw.
+      (void)context.GetBufferCache().ObtainBuffer(RecordTarget{scheduler.Current()}, base + data_offset,
+                                                  layouts.size() * data_step, false);
       const auto joined_before = totals.joined.load();
       for (u32 round = 0; round < forms.size(); round++) {
         const auto form = forms[round];
@@ -20767,6 +20757,18 @@ public:
           const std::array<float, 3> written{colors[3], colors[3], colors[3]};
           write_backing(color_address(3), written.data(), sizeof(written));
           SyncEpoch::Advance(); // a submission does
+        }
+        if (form == Form::GpuGroup) {
+          auto &cache = context.GetBufferCache();
+          for (u32 k = 0; k < 2; k++) {
+            const std::array<u32, 5> arguments{k == 0 ? 9u : 3u, 1, k * 4u, 0, 0};
+            const auto address = base + gpu_arguments_offset + k * 0x20u;
+            (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), address, sizeof(arguments),
+                                     true, false);
+            Require(name, "gpu arguments",
+                    cache.TryWriteDataGpu(address, arguments.data(), sizeof(arguments)),
+                    "the arguments could not be written on the GPU");
+          }
         }
         clear();
         std::vector<u32> stream;
@@ -20832,9 +20834,11 @@ public:
             row.index_type = index_type;
             bound_indices = index_address;
           }
-          if (form == Form::Group || form == Form::IndirectGroup || (form == Form::LedGroup && group)) {
-            if (form == Form::IndirectGroup) {
-              const auto arguments = base + indices_offset + 0x200u;
+          const bool indirect = form == Form::IndirectGroup || form == Form::GpuGroup;
+          if (form == Form::Group || indirect || (form == Form::LedGroup && group)) {
+            if (indirect) {
+              const auto arguments =
+                  base + (form == Form::GpuGroup ? gpu_arguments_offset : indices_offset + 0x200u);
               row.sets |= KYTY_GPU_DRAW_ARGUMENTS;
               row.arguments[0] = static_cast<u32>(arguments);
               row.arguments[1] = static_cast<u32>(arguments >> 32u);
@@ -20843,7 +20847,7 @@ public:
               row.draw[2] = 0;
             }
             if (!group) {
-              group.emplace(form == Form::IndirectGroup);
+              group.emplace(indirect);
             }
             group->Add(row, user_sgprs[step.layout], pixel_words);
           } else {
@@ -20875,9 +20879,13 @@ public:
           }
         }
         end_group();
-        Pm4Execution execution;
-        Require(name, "kept stream", processor.Process(execution, stream) == Pm4ProcessResult::Complete,
-                "the draw stream did not complete");
+        if (form == Form::GpuGroup && CpSeq::ConfiguredMode() == CpSeq::Mode::Thread) {
+          ProcessSequenced(name, processor, stream);
+        } else {
+          Pm4Execution execution;
+          Require(name, "kept stream", processor.Process(execution, stream) == Pm4ProcessResult::Complete,
+                  "the draw stream did not complete");
+        }
         const auto image = read();
         bool right = image.size() == size_t{extent} * extent * 4u;
         for (size_t i = 0; right && i < image.size(); i++) {
@@ -20891,16 +20899,24 @@ public:
                                              std::to_string(std::bit_cast<float>(image[3]))
                                        : std::string("no pixels")));
       }
-      // Of each direct packet's draws with one index type: the second, the one after the first rewrite
-      // and the last three.
+      // Of each packet's draws with one index type, unless the CPU reads the arguments: the second, the
+      // one after the first rewrite and the last three.
       joined = totals.joined.load() - joined_before;
       const auto wanted_joined = JoinedDraws::Enabled() && DrawRun::GetMode() == DrawRun::Mode::On &&
                                          DrawPrep::GetMode() != DrawPrep::Mode::Off && certified
-                                     ? 15u
+                                     ? (DrawPrep::GetMode() == DrawPrep::Mode::Parallel &&
+                                                CpSeq::ConfiguredMode() == CpSeq::Mode::Thread
+                                            ? 20u
+                                            : 15u)
                                      : 0u;
+      std::string not_joined;
+      for (u32 i = 0; i < std::size(totals.join_misses); i++) {
+        not_joined += std::string(", ") + DrawRun::Name(static_cast<DrawRun::JoinMiss>(i)) + " " +
+                      std::to_string(totals.join_misses[i].load());
+      }
       Require(name, "joined draws", joined == wanted_joined,
               std::to_string(joined) + " draws were joined to others; expected " +
-                  std::to_string(wanted_joined));
+                  std::to_string(wanted_joined) + "; not joined:" + not_joined);
       kept = memory_reads.read_kept.load() - kept_before;
       kept_continued = totals.continued.load() - rounds_before;
       Require(name, "kept binding verify",
@@ -20934,6 +20950,33 @@ public:
                 static_cast<unsigned long long>(continued),
                 static_cast<unsigned long long>(kept_continued), static_cast<unsigned long long>(kept),
                 static_cast<unsigned long long>(joined));
+  }
+
+  // Runs a stream with a sequencer thread in front of the processor.
+  static void ProcessSequenced(const char *name, CommandProcessor &processor,
+                               const std::vector<u32> &stream) {
+    {
+      CpSeq::Sequencer sequencer(processor);
+      processor.AttachSequencer(&sequencer);
+      sequencer.Start();
+      processor.BufferInit();
+      CpSeq::Intake intake;
+      intake.sequence = 1;
+      intake.commands = stream;
+      sequencer.Admit(intake);
+      Pm4Execution execution;
+      bool handoff = false;
+      bool complete = false;
+      for (uint32_t slice = 0; slice < 100000 && !complete && !handoff; slice++) {
+        complete = processor.ResolveSubmission(execution, 1, stream, handoff) ==
+                   Pm4ProcessResult::Complete;
+      }
+      Require(name, "sequenced stream", complete && !handoff,
+              "the sequencer's ops did not complete the stream");
+      sequencer.Stop();
+      processor.DetachSequencer();
+    }
+    processor.BufferInit();
   }
 
   // KYTY_DRAW_PREP_DISPATCH (drawPrep.h): direct dispatches of a compute shader that stores its
@@ -21068,28 +21111,7 @@ public:
         const auto checks_before = totals.dispatch_verify_checks.load();
         const auto mismatches_before = totals.dispatch_verify_mismatches.load();
         const auto stream = stream_for(1);
-        {
-          CpSeq::Sequencer sequencer(processor);
-          processor.AttachSequencer(&sequencer);
-          sequencer.Start();
-          processor.BufferInit();
-          CpSeq::Intake intake;
-          intake.sequence = 1;
-          intake.commands = stream;
-          sequencer.Admit(intake);
-          Pm4Execution execution;
-          bool handoff = false;
-          bool complete = false;
-          for (uint32_t slice = 0; slice < 100000 && !complete && !handoff; slice++) {
-            complete = processor.ResolveSubmission(execution, 1, stream, handoff) ==
-                       Pm4ProcessResult::Complete;
-          }
-          Require(name, "sequenced stream", complete && !handoff,
-                  "the sequencer's ops did not complete the stream");
-          sequencer.Stop();
-          processor.DetachSequencer();
-        }
-        processor.BufferInit();
+        ProcessSequenced(name, processor, stream);
         expect(1, "sequenced dispatches");
         committed = totals.dispatch_committed.load() - committed_before;
         verified = totals.dispatch_verify_checks.load() - checks_before;

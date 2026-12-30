@@ -260,7 +260,7 @@ preparation window, one of indirect draws a fence; one of another version is ski
 ## Joined draws
 
 `KYTY_JOIN_DRAWS` (live, default 0; set at start-up it also compiles the shader variants, without which nothing joins) records
-direct indexed draws of one packet as one multi-draw (`drawPrep/joinedDraws.h`). The game's own draw in front of a packet counts
+indexed draws of one packet as one multi-draw (`drawPrep/joinedDraws.h`). The game's own draw in front of a packet counts
 as one of them.
 
 - `DrawIndexArgs::following` says how many draws of the packet come after a draw. The first one that has followers and whose
@@ -275,8 +275,12 @@ as one of them.
   recorded for it.
 - That is safe because the count is raised in the same command buffer, tick and rendering instance the group was recorded in,
   and inside one instance only draws are recorded. Any draw that does not join closes the group, so the order stays.
-- Not joined: draws whose arguments are in guest memory, mesh shaders, user clip planes, legacy quad lists, and draws whose pixel
+- The record of a draw whose arguments the GPU wrote (one record, no count buffer) is written by the index clamp
+  (`renderer/indexClamp.h`), which adds the first index and first vertex of the draw's place. Such a draw joins only while the
+  clamp dispatch of the group's rendering instance can still take its job; with `KYTY_NATIVE_INDEX_CLAMP=0` none joins.
+- Not joined: indirect draws whose arguments are read on the CPU, mesh shaders, user clip planes, legacy quad lists, and draws whose pixel
   shader writes buffers. Vertex attributes past the end of a joined draw's own vertices read what follows them instead of zero.
+- `KYTY_JOIN_DRAWS=any` lets every indexed draw lead a group. It is for replays of recordings made before the packets.
 - The 10 s `DrawRun` line counts the groups and the draws added to them.
 - Test: `KYTY_JOIN_DRAWS=1 shader_recompiler_compute_tests --draw-run-vertex-input-only` (`draw_run_joined`) compares the picture
   with the draws' own sums and the number of joined draws with the wanted one.

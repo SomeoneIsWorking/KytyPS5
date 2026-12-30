@@ -112,6 +112,7 @@ struct DrawIndirectSource {
 	uint64_t index_base_addr     = 0;
 	uint32_t index_buffer_size   = 0;
 	uint32_t index_type_and_size = 0;
+	uint32_t following           = 0; // DrawIndexArgs::following
 
 	[[nodiscard]] uint32_t RecordSize() const { return indexed ? 20u : 16u; }
 	// Bytes covering every record that max_count allows.

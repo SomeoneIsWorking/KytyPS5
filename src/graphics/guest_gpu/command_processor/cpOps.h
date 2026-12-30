@@ -228,6 +228,8 @@ struct DrawIndirectOp {
 	uint32_t snapshot            = 0; // IndirectFlagSnapshot
 	uint32_t draw_index_sgpr     = 0; // multi: 1 + the user SGPR given each record's index (0: none)
 	uint64_t window              = 0; // IndirectFlagPrepared
+	uint32_t following           = 0; // DrawIndexArgs::following
+	uint32_t reserved            = 0;
 };
 
 // Dispatch op flags.

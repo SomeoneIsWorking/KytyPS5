@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 
+#include <fmt/format.h>
 #include <xxhash.h>
 
 namespace Libs::Graphics::DrawRun {
@@ -464,6 +465,25 @@ void ReportMismatch(const char* what, uint64_t detail) {
 	}
 }
 
+void CountMiss(JoinMiss miss) noexcept {
+	OwnedCounters::Add(g_totals.join_misses[static_cast<uint32_t>(miss)], 1);
+}
+
+const char* Name(JoinMiss miss) {
+	switch (miss) {
+		case JoinMiss::Run: return "run";
+		case JoinMiss::Full: return "full";
+		case JoinMiss::Pipeline: return "pipeline";
+		case JoinMiss::Pixel: return "pixel data";
+		case JoinMiss::Buffers: return "storage buffers";
+		case JoinMiss::Vertices: return "vertices";
+		case JoinMiss::Indices: return "indices";
+		case JoinMiss::Recording: return "recording";
+		case JoinMiss::Count: break;
+	}
+	return "";
+}
+
 void PrintSummary() {
 	if (!Enabled()) {
 		return;
@@ -471,6 +491,7 @@ void PrintSummary() {
 	static uint64_t                                          last_ns = 0;
 	static std::array<uint64_t, 29>                          last {};
 	static std::array<uint64_t, static_cast<size_t>(Miss::Count)> last_misses {};
+	static std::array<uint64_t, static_cast<size_t>(JoinMiss::Count)> last_join_misses {};
 	// KYTY_CP_OWNED_COUNTERS (ownedCounters.h): the clock is read every 256th call (the line is
 	// due every 10 s; the commit path calls this once per draw).
 	static uint32_t calls = 0;
@@ -529,6 +550,15 @@ void PrintSummary() {
 			last_misses[i] = value;
 		}
 	}
+	std::string join_misses;
+	for (size_t i = 0; i < last_join_misses.size(); i++) {
+		const auto value = g_totals.join_misses[i].load(std::memory_order_relaxed);
+		if (value != last_join_misses[i]) {
+			join_misses += fmt::format("{} {} {}", join_misses.empty() ? "; not added:" : ",",
+			                           Name(static_cast<JoinMiss>(i)), value - last_join_misses[i]);
+			last_join_misses[i] = value;
+		}
+	}
 	std::string by;
 	for (auto& source: g_activity_misses) {
 		if (source.what != nullptr && source.count != source.last) {
@@ -548,7 +578,7 @@ void PrintSummary() {
 	            " matches, %" PRIu64 " recalled, %" PRIu64 " sets missed; image epoch: %" PRIu64
 	            " skips, verify %" PRIu64 " checks, %" PRIu64 " mismatches; targets: %" PRIu64
 	            " kept, %" PRIu64 " late; pipeswap: %" PRIu64 " matches, %" PRIu64 " swapped, %" PRIu64
-	            " incompatible; joined: %" PRIu64 " groups, %" PRIu64 " draws added\n",
+	            " incompatible; joined: %" PRIu64 " groups, %" PRIu64 " draws added%s\n",
 	            static_cast<double>(now - last_ns) * 1e-9,
 	            GetMode() == Mode::Verify ? "verify" : "on", delta[0], delta[1], delta[2], delta[3],
 	            delta[0] != 0 ? 100.0 * static_cast<double>(delta[3]) / static_cast<double>(delta[0])
@@ -556,7 +586,7 @@ void PrintSummary() {
 	            delta[4], misses.empty() ? " none" : misses.c_str(), delta[6], delta[7], delta[8],
 	            delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[16],
 	            delta[17], delta[18], delta[19], delta[20], delta[21], delta[22], delta[23], delta[24],
-	            delta[25], delta[26], delta[27], delta[28]);
+	            delta[25], delta[26], delta[27], delta[28], join_misses.c_str());
 	std::fflush(stdout);
 	if (KeyDiagEnabled()) {
 		PrintKeyDiag(static_cast<double>(now - last_ns) * 1e-9);

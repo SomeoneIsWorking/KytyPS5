@@ -4,11 +4,12 @@
 // Native indirect indexed draws (KYTY_NATIVE_INDEX_CLAMP, renderer/indexClamp.h). Copies the
 // guest DrawIndexedIndirect records a draw reads into the host slot with the index count clamped
 // to INDEX_BUFFER_SIZE, as the CPU path (CommandProcessor::DrawIndirect) and the PS5 hardware
-// clamp it; the start index, base vertex and instances are copied unchanged. NativeIndexClamp::Clamp
+// clamp it, and the job's offsets added to the start index and base vertex. NativeIndexClamp::Clamp
 // is the C++ twin of this shader; the two must stay identical.
 //
 // Slot layout (dwords): a header {records drawn, records clamped, largest count, generation,
-// first clamped record, its count before the clamp, 0, 0}, then the records (5 dwords each). A
+// first clamped record, its count before the clamp, its instances, its first index}, then the records
+// (5 dwords each) unless the job names another place for them. A
 // record "draws" when its count and instance count are nonzero; only those are counted.
 //
 // One workgroup per draw: its records (at most NativeIndexClamp::MaxRecords) are few, and the counts
@@ -20,15 +21,17 @@ struct Job {
 	uvec2 args;
 	uvec2 count; // zero: no count buffer
 	uvec2 slot;
+	uvec2 records; // where the clamped records go
 	uint  stride_dwords;
 	uint  max_count;
 	uint  index_buffer_size;
 	uint  generation;
+	uint  first_index;
+	uint  first_vertex;
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs { Job jobs[]; };
 layout(push_constant) uniform Push { uvec2 jobs; } push_data;
 
-const uint HEADER_DWORDS = 8u;
 const uint RECORD_DWORDS = 5u;
 
 shared uint s_drawn;
@@ -40,6 +43,7 @@ void main() {
 	const Job job = Jobs(push_data.jobs).jobs[gl_WorkGroupID.x];
 	Words args = Words(job.args);
 	Words slot = Words(job.slot);
+	Words clamped_records = Words(job.records);
 	const uint lane = gl_LocalInvocationIndex;
 	if (lane == 0u) {
 		s_drawn = 0u;
@@ -61,12 +65,12 @@ void main() {
 		const uint a = i * job.stride_dwords;
 		const uint count = args.words[a];
 		const uint instances = args.words[a + 1u];
-		const uint o = HEADER_DWORDS + i * RECORD_DWORDS;
-		slot.words[o] = min(count, job.index_buffer_size);
-		slot.words[o + 1u] = instances;
-		slot.words[o + 2u] = args.words[a + 2u];
-		slot.words[o + 3u] = args.words[a + 3u];
-		slot.words[o + 4u] = args.words[a + 4u];
+		const uint o = i * RECORD_DWORDS;
+		clamped_records.words[o] = min(count, job.index_buffer_size);
+		clamped_records.words[o + 1u] = instances;
+		clamped_records.words[o + 2u] = args.words[a + 2u] + job.first_index;
+		clamped_records.words[o + 3u] = args.words[a + 3u] + job.first_vertex;
+		clamped_records.words[o + 4u] = args.words[a + 4u];
 		if (count != 0u && instances != 0u) {
 			drawn++;
 			largest = max(largest, count);
@@ -89,10 +93,10 @@ void main() {
 		slot.words[2] = s_largest;
 		slot.words[3] = job.generation;
 		slot.words[4] = first;
-		slot.words[5] = first != 0xffffffffu
-		                    ? args.words[first * job.stride_dwords]
-		                    : 0u;
-		slot.words[6] = 0u;
-		slot.words[7] = 0u;
+		const bool any_clamped = first != 0xffffffffu;
+		const uint a = first * job.stride_dwords;
+		slot.words[5] = any_clamped ? args.words[a] : 0u;
+		slot.words[6] = any_clamped ? args.words[a + 1u] : 0u;
+		slot.words[7] = any_clamped ? args.words[a + 2u] : 0u;
 	}
 }

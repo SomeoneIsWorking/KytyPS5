@@ -38,9 +38,10 @@ Result Clamp(const Inputs& inputs, std::span<const uint32_t> args, uint32_t coun
 		const auto* in  = args.data() + uint64_t {i} * inputs.stride_dwords;
 		auto*       out = result.records.data() + uint64_t {i} * RecordDwords;
 		std::copy_n(in, RecordDwords, out);
-		// CommandProcessor::DrawIndirect: min(index_count_per_instance, INDEX_BUFFER_SIZE); the
-		// start index, base vertex and instances are the record's.
+		// CommandProcessor::DrawIndirect: min(index_count_per_instance, INDEX_BUFFER_SIZE).
 		out[0] = std::min(in[0], inputs.index_buffer_size);
+		out[2] += inputs.first_index;
+		out[3] += inputs.first_vertex;
 		if (in[0] == 0 || in[1] == 0) {
 			continue;
 		}
@@ -92,12 +93,15 @@ struct Job {
 	vk::DeviceAddress args              = 0;
 	vk::DeviceAddress count             = 0;
 	vk::DeviceAddress slot              = 0;
+	vk::DeviceAddress records           = 0;
 	uint32_t          stride_dwords     = 0;
 	uint32_t          max_count         = 0;
 	uint32_t          index_buffer_size = 0;
 	uint32_t          generation        = 0;
+	uint32_t          first_index       = 0;
+	uint32_t          first_vertex      = 0;
 };
-static_assert(sizeof(Job) == 40);
+static_assert(sizeof(Job) == 56);
 
 // The dispatch's group counts, one group per job, padded to the jobs' alignment.
 constexpr uint64_t TableHeaderBytes = 16;
@@ -194,6 +198,7 @@ Converter::Slot Converter::Reserve(uint32_t max_count) {
 	slot.buffer     = m_ring->Handle();
 	slot.offset     = offset;
 	slot.address    = m_ring->BufferDeviceAddress() + offset;
+	slot.records    = slot.address + HeaderBytes;
 	slot.max_count  = max_count;
 	slot.generation = ++m_generation;
 	return slot;
@@ -270,9 +275,10 @@ void Converter::Record(CommandBuffer& buffer, const Slot& slot, const Inputs& in
 		g_window.dispatches.fetch_add(1, std::memory_order_relaxed);
 	}
 	// The recording is not submitted yet, so the dispatch finds the job and the new group count.
-	const Job  job {source.args,          source.count,     slot.address,
-	                inputs.stride_dwords, inputs.max_count, inputs.index_buffer_size,
-	                slot.generation};
+	const Job  job {source.args,        source.count,         slot.address,
+	                slot.records,       inputs.stride_dwords, inputs.max_count,
+	                inputs.index_buffer_size, slot.generation, inputs.first_index,
+	                inputs.first_vertex};
 	const auto job_offset = m_table.offset + TableHeaderBytes + uint64_t {m_jobs} * sizeof(Job);
 	m_jobs++;
 	const vk::DispatchIndirectCommand groups {m_jobs, 1, 1};
@@ -299,7 +305,7 @@ void Converter::Check(const Slot& slot, const Inputs& inputs, uint64_t args_addr
 	// Completion runner: the recording that wrote the slot has finished. Only the header is read.
 	auto&                              totals = GetTotals();
 	std::array<uint32_t, HeaderDwords> header {};
-	m_ring->Invalidate(slot.offset, SlotBytes(slot.max_count));
+	m_ring->Invalidate(slot.offset, HeaderBytes);
 	std::memcpy(header.data(), m_ring->Mapped().data() + slot.offset, HeaderBytes);
 	if (header[GenerationWord] != slot.generation) {
 		// Not reachable with the Download ring (reuse waits for this check); counted, not trusted.
@@ -319,18 +325,14 @@ void Converter::Check(const Slot& slot, const Inputs& inputs, uint64_t args_addr
 		static std::atomic<uint32_t> logged {0};
 		const auto                   first = header[FirstClampedWord];
 		if (first < slot.max_count && logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-			std::array<uint32_t, RecordDwords> record {};
-			std::memcpy(record.data(),
-			            m_ring->Mapped().data() + slot.RecordsOffset() +
-			                uint64_t {first} * RecordBytes,
-			            RecordBytes);
 			std::printf(
 			    "NativeIndexClamp: clamped %u of %u drawn records of the draw at args=0x%016" PRIx64
 			    " (max %u%s); record %u: count %u -> %u (INDEX_BUFFER_SIZE), instances %u, "
-			    "first index %u, base vertex %d, first instance %u\n",
+			    "first index %u\n",
 			    header[ClampedWord], header[DrawnWord], args_addr, inputs.max_count,
 			    inputs.has_count ? ", count buffer" : "", first, header[FirstClampedCountWord],
-			    record[0], record[1], record[2], static_cast<int32_t>(record[3]), record[4]);
+			    inputs.index_buffer_size, header[FirstClampedInstancesWord],
+			    header[FirstClampedIndexWord]);
 			std::fflush(stdout);
 		}
 	}

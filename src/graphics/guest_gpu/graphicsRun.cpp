@@ -2856,6 +2856,7 @@ CpSeq::DrawIndirectOp CommandProcessor::IndirectDrawOp(uint32_t data_offset,
 	op.data_offset         = data_offset;
 	op.draw_initiator      = draw_initiator;
 	op.flags               = indexed ? CpSeq::IndirectFlagIndexed : 0u;
+	op.following           = std::exchange(m_following_draws, 0u);
 	if (m_front_mode != FrontMode::Direct) {
 		if (m_front_instances_known) {
 			// The back's count still predates the last SET_NUM_INSTANCES: apply it first.
@@ -2959,7 +2960,8 @@ void CommandProcessor::ExecDrawIndirect(const CpSeq::DrawIndirectOp& op) {
 	                           .indexed             = indexed,
 	                           .index_base_addr     = op.index_base_addr,
 	                           .index_buffer_size   = op.index_buffer_size,
-	                           .index_type_and_size = op.index_type_and_size})) {
+	                           .index_type_and_size = op.index_type_and_size,
+	                           .following           = op.following})) {
 		g_cp_op_outcome = "DrawIndirect native";
 		return;
 	}
