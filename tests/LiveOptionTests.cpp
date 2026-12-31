@@ -1,6 +1,7 @@
 // Options changed while the game runs (hybrid/kytyGpuOptions.h): the motion sensors switched while the
 // relay reads the pad, and the window's fullscreen state between the options menu, F11 and the desktop.
 
+#include "graphics/host_gpu/renderer/contactShadows.h"
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/host_gpu/renderer/fsrDeviceNeeds.h"
 #include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
@@ -221,6 +222,15 @@ void Upscaling() {
 	Check(KytyGpuUpscaleFrom(6, 0) == 0 && KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 0) == 0 && Switch::On(6), "DLSS keeps the pass");
 }
 
+void ContactShadowPass() {
+	using Libs::Graphics::ContactShadows;
+	const auto left_out = [] { return ContactShadows::LeavesOut(ContactShadows::ShaderHash); };
+	Check(!left_out() && KytyGpuOptionAvailable(KYTY_GPU_OPTION_CONTACT_SHADOWS) == 1, "drawn at start");
+	Check(KytyGpuSetOption(KYTY_GPU_OPTION_CONTACT_SHADOWS, 0) == 1 && left_out(), "left out");
+	Check(!ContactShadows::LeavesOut(ContactShadows::ShaderHash + 1), "and no other pass");
+	Check(KytyGpuSetOption(KYTY_GPU_OPTION_CONTACT_SHADOWS, 1) == 1 && !left_out(), "drawn again");
+}
+
 // A start with both on, on a device that cannot run FSR.
 void DeviceWithoutFsr() {
 	using Upscale  = Libs::Graphics::Fsr::UpscaleSwitch;
@@ -257,6 +267,7 @@ int main(int argc, char** argv) {
 	FullscreenState();
 	FrameGeneration();
 	Upscaling();
+	ContactShadowPass();
 	Check(KytyGpuSetOption(999, 1) == 0 && KytyGpuOptionAvailable(999) == 0, "an option the renderer does not have");
 	std::printf("LiveOptionTests: passed\n");
 	return 0;

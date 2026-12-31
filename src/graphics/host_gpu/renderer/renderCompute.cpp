@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/contactShadows.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -197,6 +198,28 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
 	resolved_clear      = fill.value;
 	resolved_size       = size;
 	return true;
+}
+
+bool RenderExecutor::ClearContactShadows(const ShaderComputeInputInfo& input, CommandBuffer& command) {
+	const auto& images  = input.stage.program->info.images;
+	const auto  written = std::ranges::find_if(images, &ShaderRecompiler::IR::ImageResource::written);
+	if (written == images.end()) {
+		return false;
+	}
+	const auto& value      = input.stage.resources->images[static_cast<size_t>(written - images.begin())];
+	const auto  descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	if (descriptor.IsNull() || descriptor.DstSelX() != 4) {
+		return false;
+	}
+	auto&            cache   = command.GetContext().GetTextureCache();
+	const auto       binding = ResolveTexture(RecordTarget {command}, *written, value);
+	const auto&      view    = binding.desc.view_info;
+	std::scoped_lock lock {cache.m_lock};
+	vk::ClearValue   lit {};
+	lit.color = vk::ClearColorValue {std::array {1.0f, 0.0f, 0.0f, 0.0f}};
+	return cache.ClearImage(command, binding.image_id, view.format,
+	                        {vk::ImageAspectFlagBits::eColor, view.base_level, 1, view.base_layer, 1}, lit,
+	                        "contact-shadows");
 }
 
 bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
@@ -466,6 +489,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
+	if (ContactShadows::LeavesOut(program.shader_hash) && ClearContactShadows(input_info, buffer)) {
+		ResetBindings();
+		return;
+	}
 	// A recorded metadata clear consumes the dispatch unless KYTY_COMPUTE_META_CLEAR_DISPATCH keeps
 	// its guest writes (upstream 01ce97388).
 	if (UpdateComputeMetaClears(input_info, buffer) && !ComputeMetaClearDispatchEnabled()) {

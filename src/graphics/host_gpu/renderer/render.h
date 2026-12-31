@@ -1256,6 +1256,8 @@ private:
 	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
 	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
 	                                                  const CommandBuffer&          buffer);
+	// ContactShadows left out: its image cleared in place of the dispatch.
+	[[nodiscard]] bool ClearContactShadows(const ShaderComputeInputInfo& input, CommandBuffer& command);
 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
 	                                              CommandBuffer& command, uint32_t group_x,
 	                                              uint32_t group_y, uint32_t group_z, uint32_t mode);

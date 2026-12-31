@@ -793,6 +793,11 @@ struct RenderExecutorTestAccess {
     return executor.TryConsumeComputeImageClear(input, command, x, y, z, mode);
   }
 
+  static bool ClearContactShadows(RenderExecutor &executor, const ShaderComputeInputInfo &input,
+                                  CommandBuffer &command) {
+    return executor.ClearContactShadows(input, command);
+  }
+
   // Whether a metadata clear was recorded; with KYTY_COMPUTE_META_CLEAR_DISPATCH off (default)
   // a recorded clear consumes the dispatch.
   static bool UpdateComputeMetaClears(RenderExecutor &executor,
@@ -26328,6 +26333,50 @@ public:
                   std::equal(block_alias_data.begin(), block_alias_data.end(),
                              block_words + 0x10000 / sizeof(uint32_t) - 4),
               "compressed atlas aliases reloaded stale CPU bytes over GPU-written blocks");
+
+      // The game's contact shadows left out: its two-channel image reads as no shadow, not as the old one.
+      {
+        constexpr uint64_t shadows_address = base + 0x200000;
+        constexpr size_t shadows_size = 256 * 128 * 2;
+        auto *shadows = reinterpret_cast<uint8_t *>(shadows_address);
+        std::fill_n(shadows, shadows_size, uint8_t{0x5a});
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.stage = ShaderType::Compute;
+        program.info.images.resize(2);
+        for (auto &image : program.info.images) {
+          image.numeric_class = Prospero::TextureNumericClass::Float;
+          image.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+        }
+        program.info.images[0].resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        program.info.images[0].read = true;
+        program.info.images[1].resource_class = ShaderRecompiler::IR::ImageResourceClass::Storage;
+        program.info.images[1].written = true;
+        ShaderRecompiler::IR::ResourceSnapshot snapshot;
+        for (const auto address : {base + 0x210000, shadows_address}) {
+          auto &value = snapshot.images.emplace_back();
+          value.dword_count = 8;
+          value.dwords = {static_cast<uint32_t>(address >> 8u),
+                          (static_cast<uint32_t>(Prospero::BufferFormat::k8_8UNorm) << 20u) | (3u << 30u),
+                          (255u >> 2u) | (127u << 14u), 0x90900facu, 0, 0x00700000u, 0, 0};
+        }
+        ShaderComputeInputInfo input{};
+        input.stage.program = &program;
+        input.stage.resources = &snapshot;
+        Require(name, "contact shadows left out",
+                RenderExecutorTestAccess::ClearContactShadows(executor, input, scheduler.Current()),
+                "the image was not cleared");
+        const auto cleared = RenderExecutorTestAccess::ResolveTexture(executor, program.info.images[1],
+                                                                      snapshot.images[1]);
+        Require(name, "contact shadows download", DownloadOnGpuThread(context, cleared.image_id),
+                "the cleared image could not be read back");
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        bool lit = true;
+        for (size_t texel = 0; texel < shadows_size; texel += 2) {
+          lit = lit && shadows[texel] == 0xff && shadows[texel + 1] == 0;
+        }
+        Require(name, "contact shadows contents", lit, "the image holds something else than no shadow");
+      }
 
       const auto allocate_bindings =
           [&](ShaderRecompiler::IR::Program &program) {

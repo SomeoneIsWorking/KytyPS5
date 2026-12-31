@@ -14,6 +14,7 @@ extern "C" {
 #define KYTY_GPU_OPTION_FULLSCREEN       2u /* 0 or 1 */
 #define KYTY_GPU_OPTION_FRAME_GENERATION 3u /* 0 or 1; not with DLSS-G or the low latency mode, nor on a device that cannot run FSR */
 #define KYTY_GPU_OPTION_FSR_UPSCALING    4u /* 0 or 1: made ready for KytyGpuUpscaleFrom; not with DLSS, nor on such a device */
+#define KYTY_GPU_OPTION_CONTACT_SHADOWS  5u /* 0 or 1, 1 at start: the sun's fine shadows near the camera */
 
 /* Any thread. 0 for an option this renderer does not have or cannot change now, else 1. */
 __attribute__((visibility("default"))) int KytyGpuSetOption(uint32_t option, uint32_t value);

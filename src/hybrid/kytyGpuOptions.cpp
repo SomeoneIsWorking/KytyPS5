@@ -1,5 +1,6 @@
 #include "hybrid/kytyGpuOptions.h"
 
+#include "graphics/host_gpu/renderer/contactShadows.h"
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/presentation/window/fullscreen.h"
@@ -33,6 +34,7 @@ extern "C" int KytyGpuSetOption(uint32_t option, uint32_t value) {
 	switch (option) {
 		case KYTY_GPU_OPTION_MOTION_CONTROLS: Hybrid::PadMotionRelay::Enable(value != 0); return 1;
 		case KYTY_GPU_OPTION_FULLSCREEN: Libs::Graphics::Fullscreen::Request(value != 0); return 1;
+		case KYTY_GPU_OPTION_CONTACT_SHADOWS: Libs::Graphics::ContactShadows::Draw(value != 0); return 1;
 		case KYTY_GPU_OPTION_FRAME_GENERATION: return Libs::Graphics::Fsr::FrameGenSwitch::Request(value != 0) ? 1 : 0;
 #if KYTY_FFX
 		case KYTY_GPU_OPTION_FSR_UPSCALING: return Libs::Graphics::Fsr::UpscaleSwitch::Expect(value != 0) ? 1 : 0;
@@ -44,7 +46,8 @@ extern "C" int KytyGpuSetOption(uint32_t option, uint32_t value) {
 extern "C" int KytyGpuOptionAvailable(uint32_t option) {
 	switch (option) {
 		case KYTY_GPU_OPTION_MOTION_CONTROLS:
-		case KYTY_GPU_OPTION_FULLSCREEN: return 1;
+		case KYTY_GPU_OPTION_FULLSCREEN:
+		case KYTY_GPU_OPTION_CONTACT_SHADOWS: return 1;
 #if KYTY_FFX
 		case KYTY_GPU_OPTION_FRAME_GENERATION: return Libs::Graphics::Fsr::FrameGenSwitch::Available() ? 1 : 0;
 		case KYTY_GPU_OPTION_FSR_UPSCALING: return Libs::Graphics::Fsr::UpscaleSwitch::Available() ? 1 : 0;

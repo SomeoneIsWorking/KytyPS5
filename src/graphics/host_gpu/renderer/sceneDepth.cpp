@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/sceneDepth.h"
 
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +46,7 @@ constexpr uint32_t SolidTargets = 3; // colour targets of the solid objects' dra
 struct TargetsRequest {
 	std::string path;
 	uint32_t    turn = 0;
+	std::vector<uint64_t> images;
 };
 
 const TargetsRequest& Targets() {
@@ -54,6 +57,13 @@ const TargetsRequest& Targets() {
 		if (const auto comma = text.rfind(','); comma != std::string::npos) {
 			result.turn = static_cast<uint32_t>(std::strtoul(text.c_str() + comma + 1, nullptr, 10));
 			result.path = text.substr(0, comma);
+		}
+		const char* images = std::getenv("KYTY_SCENE_IMAGES");
+		for (char* end = nullptr; images != nullptr && *images != 0; images = *end == ',' ? end + 1 : end) {
+			result.images.push_back(std::strtoull(images, &end, 16));
+			if (end == images || (*end != ',' && *end != 0)) {
+				EXIT("KYTY_SCENE_IMAGES: not an address: %s\n", images);
+			}
 		}
 		return result;
 	}();
@@ -175,6 +185,10 @@ bool SceneDepth::TakeTargetsTurn() {
 	return TargetsWanted() && turns.fetch_add(1, std::memory_order_relaxed) + 1 == Targets().turn;
 }
 
+std::span<const uint64_t> SceneDepth::TargetImages() {
+	return Targets().images;
+}
+
 void SceneDepth::RecordTarget(CommandBuffer& buffer, CommandScheduler& scheduler,
                               GraphicContext& graphics, Image& image, const char* name) {
 	const bool depth = IsFloatDepth(image.backing.format);
@@ -234,6 +248,17 @@ void RenderExecutor::TakeSceneDepth(CommandBuffer& buffer, std::span<const Rende
 				                         std::to_string(slot).c_str());
 			}
 		}
+		cache.m_slot_images.ForEach([&](ImageId, Image& kept) {
+			if (std::ranges::find(SceneDepth::TargetImages(), kept.info.data.address) ==
+			        SceneDepth::TargetImages().end() ||
+			    kept.info.samples != 1 || kept.backing.state.layout == vk::ImageLayout::eUndefined) {
+				return;
+			}
+			char name[64];
+			std::snprintf(name, sizeof(name), "%" PRIx64 "-%u-%u", kept.info.data.address,
+			              static_cast<uint32_t>(kept.backing.format), kept.info.extent.width);
+			SceneDepth::RecordTarget(buffer, m_context.GetCommandScheduler(), m_context.GetGraphics(), kept, name);
+		});
 	}
 	if (SceneDepth::TakeRequest()) {
 		buffer.EndRendering();
