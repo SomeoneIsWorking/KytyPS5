@@ -163,14 +163,20 @@ private:
 void InstallHooks(GraphicContext& graphics);
 
 // Guest command scheduler only, directly after vkBeginCommandBuffer (and the KYTY_GPU_TIMING
-// start stamp), outside any rendering scope. current_tick is the tick this buffer will signal.
+// start stamp), outside any rendering scope. current_tick is the tick this buffer will signal,
+// frame the RecordedFrame() of the moment its recording began.
 void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t current_tick,
-                    uint64_t known_gpu_tick);
+                    uint64_t known_gpu_tick, uint64_t frame);
+
+// The guest's command stream reached a flip, on the thread that records it: the frame's work ends
+// here. A completed flip (OnGuestFlip) says nothing about what is being recorded.
+void OnFrameRecorded() noexcept;
+[[nodiscard]] uint64_t RecordedFrame() noexcept;
 // Guest scheduler shutdown, after every submitted tick completed: collects an open capture,
 // destroys the query pool and flushes the writer thread.
 void OnSchedulerShutdown(GraphicContext& graphics);
 
-// Once per completed guest flip (any thread): frame boundary and counter publication.
+// Once per completed guest flip (any thread): counter publication.
 void OnGuestFlip();
 
 // Barrier batcher statistics (CommandBuffer, render.h). Published per guest flip with the

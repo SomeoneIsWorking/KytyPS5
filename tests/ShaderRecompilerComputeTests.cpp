@@ -4737,21 +4737,22 @@ public:
       scheduler.Begin(registers, user_config, shaders);
       // KYTY_GPU_OP_PROFILE_GATE (set by --gpu-op-profile-only): no capture while its file is absent.
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      GpuOpProfiler::OnGuestFlip();
+      GpuOpProfiler::OnFrameRecorded();
       scheduler.Flush();
       record_work(scheduler);
-      GpuOpProfiler::OnGuestFlip();
+      GpuOpProfiler::OnFrameRecorded();
       scheduler.FlushAndWait();
       scheduler.FlushAndWait();
       std::ofstream(dir / "gate").put('\n');
       for (int capture = 0; capture < 2; capture++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5)); // the capture period
-        GpuOpProfiler::OnGuestFlip();
+        GpuOpProfiler::OnFrameRecorded();
         scheduler.Flush(); // the next command buffer starts a capture
         record_work(scheduler);
+        GpuOpProfiler::OnGuestFlip(); // an earlier frame is shown: this one is still being recorded
         scheduler.Flush(); // a second captured command buffer of the same frame
         record_work(scheduler);
-        GpuOpProfiler::OnGuestFlip();
+        GpuOpProfiler::OnFrameRecorded();
         scheduler.FlushAndWait(); // the next begin closes and collects the capture
         scheduler.FlushAndWait();
       }

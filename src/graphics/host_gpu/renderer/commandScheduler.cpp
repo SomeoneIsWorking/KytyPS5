@@ -634,7 +634,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		// The recorder begins the native buffer and stamps KYTY_GPU_TIMING / GpuOpProfiler there,
 		// with this recording's tick and start time.
 		m_recorder->Begin(m_command.m_buffer, m_master.CurrentTick(),
-		                  m_gpu_timing ? GpuTiming::NowNs() : 0);
+		                  m_gpu_timing ? GpuTiming::NowNs() : 0, GpuOpProfiler::RecordedFrame());
 		if (m_eop_timestamps) {
 			// KYTY_EOP_TIMESTAMPS=gpu: reset the slots whose results were read, as recorder
 			// packets after the recorder's Begin (no drain). Without it no slot would ever become
@@ -655,7 +655,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	}
 	if (m_gpu_ops) {
 		GpuOpProfiler::OnBeginCommand(m_graphics, m_command.m_buffer, m_master.CurrentTick(),
-		                              m_master.KnownGpuTick());
+		                              m_master.KnownGpuTick(), GpuOpProfiler::RecordedFrame());
 	}
 	return m_command;
 }

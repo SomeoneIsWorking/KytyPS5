@@ -293,7 +293,7 @@ struct CommandRecorder::NativeExecutor {
 		}
 		if (owner.m_gpu_ops) {
 			GpuOpProfiler::OnBeginCommand(owner.m_graphics, command, p.tick,
-			                              owner.m_master.KnownGpuTick());
+			                              owner.m_master.KnownGpuTick(), p.frame);
 		}
 	}
 
@@ -657,8 +657,9 @@ void CommandRecorder::AfterCommit() {
 	t_replaying = previous;
 }
 
-void CommandRecorder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns) {
-	m_encoder.Begin(command, tick, record_ns);
+void CommandRecorder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns,
+                            uint64_t frame) {
+	m_encoder.Begin(command, tick, record_ns, frame);
 }
 
 void CommandRecorder::Submit(const CommandStream::SubmitPacket& submit) {

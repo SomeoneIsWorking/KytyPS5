@@ -58,7 +58,7 @@ public:
 
 	[[nodiscard]] CommandStream::Encoder& Encoder() noexcept { return m_encoder; }
 	// Begin of a guest command buffer: the native buffer the CP picked from its pool.
-	void Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns);
+	void Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns, uint64_t frame);
 	// Hands the current command buffer to the recorder for vkEndCommandBuffer and submission.
 	void Submit(const CommandStream::SubmitPacket& submit);
 	// Waits until the recorder has executed every packet encoded so far (a direct window may then

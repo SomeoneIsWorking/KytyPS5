@@ -193,7 +193,7 @@ Counters g_counters;
 
 std::atomic<VkCommandBuffer> g_guest_cb {nullptr};   // guest scheduler's current buffer
 std::atomic<VkCommandBuffer> g_capture_cb {nullptr}; // same buffer while it is being captured
-std::atomic<uint64_t>        g_flip_seq {0};
+std::atomic<uint64_t>        g_recorded_frame {0};
 std::atomic<bool>            g_capture_window {false};
 std::atomic<uint64_t>        g_submit_calls {0};
 std::atomic<uint64_t>        g_submit_batches {0};
@@ -449,8 +449,8 @@ enum class SegmentClass : uint8_t { None, Compute, Emulator };
 struct State {
 	std::mutex                   mutex;
 	Phase                        phase      = Phase::Idle;
-	uint64_t                     seen_flip  = 0;
-	uint64_t                     start_flip = 0;
+	uint64_t                     seen_frame  = 0;
+	uint64_t                     start_frame = 0;
 	uint64_t                     next_ns    = 0;
 	uint64_t                     last_tick  = 0;
 	uint64_t                     captures   = 0;
@@ -617,7 +617,7 @@ const char* SiteName(const Site* site) {
 
 constexpr const char* kReadme = R"(KytyPS5 sampled GPU operation profile (KYTY_GPU_OP_PROFILE=<seconds>)
 
-Each capture covers the guest command buffers begun between two guest flips. An ALL_COMMANDS
+Each capture covers the guest command buffers begun between two flips of the guest command stream. An ALL_COMMANDS
 timestamp is written at the start of every guest command buffer and directly after every
 recorded operation (draw, dispatch, copy/blit/clear/fill/resolve, pipeline barrier, dynamic
 rendering begin/end, query op). Operations are hooked at the Vulkan dispatcher, so every
@@ -642,7 +642,7 @@ PASS STAMPS (KYTY_GPU_OP_PROFILE_STAMPS=passes, or alternate: every second captu
   rows have an empty delta_ns: they are timed together by the next stamped row of their command
   buffer (end_rendering: the whole pass from its begin). totals: pass_stamps=1, unstamped_ops.
 
-gpuops-<flip>.csv (one row per op; <flip> = guest flip counter at capture start)
+gpuops-<flip>.csv (one row per op; <flip> = flips recorded before the capture)
   seq                 recording order within the capture
   cb, tick            capture-local command buffer index and its scheduler tick
   kind, category      op kind (draw_indexed, barrier2, begin_rendering, ...) and category
@@ -1804,12 +1804,12 @@ void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
 	g_capture_cb.store(cb, std::memory_order_relaxed);
 }
 
-void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
+void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t frame) {
 	auto&           s = g_state;
 	std::lock_guard lock(s.mutex);
 	auto            data = std::make_unique<CaptureData>();
 	data->index      = s.captures;
-	data->flip       = flip;
+	data->flip       = frame;
 	const auto stamps = GetConfig().stamps;
 	data->pass_stamps =
 	    stamps == StampMode::Passes || (stamps == StampMode::Alternate && (s.captures & 1u) != 0);
@@ -1822,8 +1822,8 @@ void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
 	data->passes.reserve(1024);
 	s.data       = std::move(data);
 	s.next_query = 0;
-	s.start_flip = flip;
-	s.phase      = Phase::Active;
+	s.start_frame = frame;
+	s.phase       = Phase::Active;
 	g_submit_calls.store(0, std::memory_order_relaxed);
 	g_submit_batches.store(0, std::memory_order_relaxed);
 	g_submit_cbs.store(0, std::memory_order_relaxed);
@@ -1833,7 +1833,7 @@ void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
 	g_real.vkCmdResetQueryPool(cb, static_cast<VkQueryPool>(s.pool), 0, s.capacity);
 	BeginCapturedBuffer(cb, tick);
 	// Each started capture is later "written" (Writer::Write): a reader waits for that line.
-	std::printf("GPU op profiler: capture %" PRIu64 " (flip %" PRIu64 ") started\n", s.captures, flip);
+	std::printf("GPU op profiler: capture %" PRIu64 " (flip %" PRIu64 ") started\n", s.captures, frame);
 }
 
 // Stops stamping; the capture waits for its last tick.
@@ -1853,7 +1853,7 @@ void CloseCapture(uint64_t last_tick) {
 }
 
 // All captured ticks completed: read without waiting and hand off to the writer.
-void CollectCapture() {
+void CollectCapture(uint64_t frame) {
 	auto&                        s = g_state;
 	std::unique_ptr<CaptureData> data;
 	{
@@ -1876,7 +1876,7 @@ void CollectCapture() {
 		++s.captures;
 		s.phase     = Phase::Idle;
 		s.next_ns   = NowNs() + static_cast<uint64_t>(GetConfig().period_s * 1e9);
-		s.seen_flip = g_flip_seq.load(std::memory_order_acquire);
+		s.seen_frame = frame;
 	}
 	GetWriter().Push(std::move(data));
 }
@@ -1998,7 +1998,7 @@ void InstallHooks(GraphicContext& /*graphics*/) {
 }
 
 void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t current_tick,
-                    uint64_t known_gpu_tick) {
+                    uint64_t known_gpu_tick, uint64_t frame) {
 	if (!Detail::g_active) {
 		return;
 	}
@@ -2011,17 +2011,16 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
 	auto& s = g_state;
 	switch (s.phase) {
 		case Phase::Idle: {
-			const auto flip = g_flip_seq.load(std::memory_order_acquire);
-			if (flip == s.seen_flip) {
+			if (frame == s.seen_frame) {
 				return; // start only at a frame boundary
 			}
-			s.seen_flip = flip;
+			s.seen_frame = frame;
 			const auto max = GetConfig().max_captures;
 			if (NowNs() < s.next_ns || (max != 0 && s.captures >= max) || !GateOpen() ||
 			    !EnsurePool(graphics)) {
 				return;
 			}
-			StartCapture(cb, current_tick, flip);
+			StartCapture(cb, current_tick, frame);
 			return;
 		}
 		case Phase::Active: {
@@ -2029,7 +2028,7 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
 			{
 				std::lock_guard lock(s.mutex);
 				overflow = s.data != nullptr && s.data->overflow != 0;
-				if (g_flip_seq.load(std::memory_order_acquire) == s.start_flip && !overflow) {
+				if (frame == s.start_frame && !overflow) {
 					BeginCapturedBuffer(cb, current_tick);
 					return;
 				}
@@ -2043,7 +2042,7 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
 		}
 		case Phase::Pending:
 			if (known_gpu_tick >= s.last_tick) {
-				CollectCapture();
+				CollectCapture(frame);
 			}
 			return;
 	}
@@ -2063,7 +2062,7 @@ void OnSchedulerShutdown(GraphicContext& graphics) {
 	}
 	if (s.phase == Phase::Pending) {
 		// The scheduler waited for every submitted tick before calling this.
-		CollectCapture();
+		CollectCapture(s.start_frame);
 	}
 	if (s.pool != nullptr) {
 		graphics.device.destroyQueryPool(s.pool, nullptr);
@@ -2073,8 +2072,15 @@ void OnSchedulerShutdown(GraphicContext& graphics) {
 	GetWriter().Stop();
 }
 
+void OnFrameRecorded() noexcept {
+	g_recorded_frame.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t RecordedFrame() noexcept {
+	return g_recorded_frame.load(std::memory_order_relaxed);
+}
+
 void OnGuestFlip() {
-	g_flip_seq.fetch_add(1, std::memory_order_acq_rel);
 	if (!Detail::g_active || !GetConfig().counters) {
 		return;
 	}

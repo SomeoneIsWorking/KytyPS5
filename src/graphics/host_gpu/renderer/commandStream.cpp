@@ -885,11 +885,11 @@ void Encoder::Close(Writer& writer, uint64_t hash) {
 	}
 }
 
-void Encoder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns) {
+void Encoder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns, uint64_t frame) {
 	m_cb_digest  = 0;
 	m_cb_packets = 0;
 	auto w       = Open(Op::Begin, Sz<BeginPacket>(), false);
-	w.Put(BeginPacket {command, tick, record_ns});
+	w.Put(BeginPacket {command, tick, record_ns, frame});
 	Close(w, m_options.verify ? VerifyHash::Begin(command, tick) : 0);
 }
 

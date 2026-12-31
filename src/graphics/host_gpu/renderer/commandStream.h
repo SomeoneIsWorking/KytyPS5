@@ -145,6 +145,7 @@ struct BeginPacket {
 	vk::CommandBuffer command   = nullptr;
 	uint64_t          tick      = 0;
 	uint64_t          record_ns = 0;
+	uint64_t          frame     = 0; // GpuOpProfiler::RecordedFrame
 };
 struct SubmitPacket {
 	SubmitInfo submit;
@@ -665,7 +666,7 @@ public:
 	[[nodiscard]] uint64_t CommandDigest() const noexcept { return m_cb_digest; }
 	[[nodiscard]] uint64_t CommandPackets() const noexcept { return m_cb_packets; }
 
-	void Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns);
+	void Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns, uint64_t frame = 0);
 	// `submit` fields other than the digest; the encoder fills the verify digest and count.
 	void Submit(const SubmitPacket& submit);
 	// Returns the ring position just past the marker.
