@@ -18,9 +18,9 @@ namespace {
 
 using PassLead::Back;
 
-bool DepthOnly(const BindingPlan& plan) {
-	return plan.valid && plan.pipeline != nullptr && plan.targets.with_depth &&
-	       plan.targets.color_count == 0;
+bool Counted(const BindingPlan& plan) {
+	return plan.valid && plan.pipeline != nullptr &&
+	       PassLead::CountedPass(plan.targets.with_depth, plan.targets.color_count);
 }
 
 void AppendRanges(const StagePlan& stage, std::vector<PassLead::GuestRange>& ranges) {
@@ -97,7 +97,7 @@ void NoteLeadPrepared(const BindingPlan& plan, uint64_t start, LeadNote& note) {
 	note.prepare_ns = note.prepared - start;
 	note.constants.clear();
 	static thread_local std::vector<PassLead::GuestRange> ranges;
-	if (DepthOnly(plan) && ShaderRanges(plan, ranges)) {
+	if (Counted(plan) && ShaderRanges(plan, ranges)) {
 		PassLead::HashRanges(ranges, LibKernel::Memory::TryReadBackingDirect, note.constants);
 	}
 }
@@ -113,7 +113,7 @@ PassLead::DrawSample ObserveLead(const BufferCache& cache, const PreparedDraw& p
 	                .prepare_ns = note.prepare_ns};
 	sample.back  = Back::NoPlan;
 	static thread_local std::vector<PassLead::GuestRange> ranges;
-	if (DepthOnly(plan) && plan.vertex_ranges.valid && ShaderRanges(plan, ranges)) {
+	if (Counted(plan) && plan.vertex_ranges.valid && ShaderRanges(plan, ranges)) {
 		static thread_local std::vector<uint64_t> constants;
 		PassLead::HashRanges(ranges, LibKernel::Memory::TryReadBackingDirect, constants);
 		sample.constants = PassLead::CompareHashes(note.constants, constants);
@@ -146,11 +146,8 @@ PassLead::DrawSample ObserveLead(const BufferCache& cache, const PreparedDraw& p
 void FinishLead(PassLead::DrawSample& sample, bool plan_used) {
 	auto*       state = CpGaps::t_state;
 	const auto* pass  = CpGaps::CurrentDrawPassSample();
-	// Depth-only passes, and the G-buffer by its number of targets.
-	constexpr uint32_t GBufferColors = 5;
 	if (state == nullptr || pass == nullptr || pass->key.width == 0 ||
-	    (pass->key.colors != 0 && pass->key.colors != GBufferColors) ||
-	    pass->key.depth_format == 0) {
+	    !PassLead::CountedPass(pass->key.depth_format != 0, pass->key.colors)) {
 		return;
 	}
 	sample.key         = {pass->key.width, pass->key.height, pass->key.colors};

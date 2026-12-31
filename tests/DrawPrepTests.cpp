@@ -2116,6 +2116,14 @@ void TestLeadConstants() {
 	Check(CompareHashes({}, after).checked == 0, "lead: a draw without earlier hashes");
 }
 
+// The passes whose draws are looked at: the sun shadows, the prepass and the solid objects.
+void TestLeadPasses() {
+	using namespace PassLead;
+	Check(CountedPass(true, 0) && CountedPass(true, GBufferColors), "lead: the counted passes");
+	Check(!CountedPass(true, 1) && !CountedPass(false, 0) && !CountedPass(false, GBufferColors),
+	      "lead: other passes are left out");
+}
+
 double LeadField(const std::string& line, const std::string& name) {
 	const auto at = line.find(" " + name + "=");
 	return at == std::string::npos ? NAN : std::strtod(line.c_str() + at + name.size() + 2, nullptr);
@@ -2152,7 +2160,7 @@ void TestLeadAccount() {
 	ledger.EndFrame(); // a frame without the pass
 	auto lines = ledger.TakeLines();
 	std::erase_if(lines, [](const std::string& line) { return line.starts_with("CpBlock: "); });
-	Check(lines.size() == 1 && lines[0].starts_with("CpLead: 2048x2048 frames=2 draws=3.0 "),
+	Check(lines.size() == 1 && lines[0].starts_with("CpLead: 2048x2048 c0 frames=2 draws=3.0 "),
 	      "lead: one line for the pass");
 	if (lines.size() != 1) {
 		return;
@@ -2175,7 +2183,8 @@ void TestLeadAccount() {
 
 // CpBlock (passLead.h): a G-buffer of ten draws of 1 ms, 4 ms of preparation each for two threads,
 // so its block needs 20 ms. Submitted 30 ms and released 25 ms ahead it is ready; parsed as today,
-// 5 ms ahead, it is late, and half of the pass is what the command processor's own part covers.
+// 5 ms ahead, it is late, and no part of it is ready before the pass is over: the same threads
+// prepare the command processor's own part.
 void TestBlockReadiness() {
 	using namespace PassLead;
 	constexpr uint64_t ms = 1'000'000;
@@ -2186,11 +2195,12 @@ void TestBlockReadiness() {
 			ledger.Add({.key   = {1920, 1080, 5},
 			            .times = {.admitted   = start - 30 * ms,
 			                      .parsed     = start - 5 * ms,
-			                      .prepared   = start - ms,
+			                      .prepared   = i == 6 ? start + 2 * ms : start - ms,
 			                      .started    = start + i * ms,
 			                      .ended      = start + (i + 1) * ms,
 			                      .unblocked  = i < 5 ? released : again,
-			                      .prepare_ns = 4 * ms}});
+			                      .prepare_ns = 4 * ms},
+			            .constants = {.checked = 3, .changed = i == 4 ? 1u : 0u}});
 		}
 		ledger.EndFrame();
 	};
@@ -2201,22 +2211,34 @@ void TestBlockReadiness() {
 		frame(i * 100 * ms, (i * 100 - 10) * ms, (i * 100 - 2) * ms); // two of eleven frames released late
 	}
 	const auto lines = ledger.TakeLines();
-	Check(lines.size() == 1 && lines[0].starts_with("CpBlock: 1920x1080 c5 frames=11 draws=10.0 "),
-	      "block: one line for the G-buffer, none for a second thread's depth pass");
-	if (lines.size() != 1) {
+	Check(lines.size() == 2 && lines[0].starts_with("CpBlock: 1920x1080 c5 frames=11 draws=10.0 ") &&
+	          lines[1].starts_with("CpLead: 1920x1080 c5 frames=11 draws=10.0 "),
+	      "block: both lines for the G-buffer");
+	if (lines.size() != 2) {
 		return;
 	}
+	Check(LeadField(lines[1], "changed_draws") == 11 && LeadField(lines[1], "checked_ranges") == 30,
+	      "block: the solid objects' changed constants are reported");
+	Check(LeadField(lines[1], "last_prepared_after_ms") == 2,
+	      "block: the last preparation, whichever draw it is");
 	const auto has = [&](const char* text) { return lines[0].find(text) != std::string::npos; };
 	Check(has("span_ms=10.000 prepare_ms=40.000 threads=2 need_ms=20.000 waits=0/1 |"),
 	      "block: what building it takes, and the waits inside the pass");
 	Check(has("| submitted lead_ms=30.000/30.000 spare_ms=10.000/10.000 ready_pct=100/100 ready"),
 	      "block: ready from the submission");
-	Check(has("| open lead_ms=25.000/10.000 spare_ms=5.000/-10.000 ready_pct=100/67 mostly"),
+	Check(has("| open lead_ms=25.000/10.000 spare_ms=5.000/-10.000 ready_pct=100/0 mostly"),
 	      "block: the frames whose parser waited are the worst tenth");
-	Check(has("| parsed lead_ms=5.000/5.000 spare_ms=-15.000/-15.000 ready_pct=50/50 late"),
-	      "block: late as parsed today, and the part that is ready");
-	Check(ReadyPart({.lead_ns = -20, .need_ns = 5, .span_ns = 10}) == 0.0,
+	Check(has("| parsed lead_ms=5.000/5.000 spare_ms=-15.000/-15.000 ready_pct=0/0 late"),
+	      "block: late as parsed today, with nothing ready before the pass is over");
+	const auto near = [](double value, double expected) { return std::abs(value - expected) < 1e-9; };
+	Check(ReadyPart({.lead_ns = -20, .prepare_ns = 5, .span_ns = 10}) == 0.0,
 	      "block: nothing is ready that starts after the pass");
+	Check(near(ReadyPart({.lead_ns = 3, .prepare_ns = 9, .build_ns = 5, .span_ns = 10}), 0.4),
+	      "block: preparing holds a part back: 9 is reached after 6 of the pass's 10");
+	Check(near(ReadyPart({.lead_ns = 2, .prepare_ns = 2, .build_ns = 12, .span_ns = 10}), 0.5),
+	      "block: building holds a part back: 1 + 6 is ready after 5 of the pass's 10");
+	Check(ReadyPart({.lead_ns = 9, .prepare_ns = 9, .build_ns = 5, .span_ns = 10}) == 1.0,
+	      "block: ready as a whole");
 }
 
 void TestGapLedgerFlushAndOverflow() {
@@ -2306,6 +2328,7 @@ int main(int argc, char** argv) {
 	TestGapLedgerServiceKinds();
 	TestLeadRanges();
 	TestLeadConstants();
+	TestLeadPasses();
 	TestLeadAccount();
 	TestBlockReadiness();
 	TestGapLedgerFlushAndOverflow();

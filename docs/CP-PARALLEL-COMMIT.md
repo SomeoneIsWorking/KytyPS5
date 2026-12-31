@@ -105,13 +105,13 @@ chooses other units: the shared state is the list above, and the caches still ha
 `Ring::WaitPublished` is its headroom; parallel recording only pays once it nears zero.
 `KYTY_CP_GAP_STATS=1` splits the resolver's wall time by cause (cpGaps.h).
 
-`KYTY_CP_PASS_STATS=1` with it adds a `CpLead:` line for each size of depth-only pass (`drawPrep/passLead.h`, `drawLead.h`): what a
+`KYTY_CP_PASS_STATS=1` with it adds a `CpLead:` line for each depth-only pass and the G-buffer (`c5`, five targets; `drawPrep/passLead.h`, `drawLead.h`): what a
 second thread could commit of it. Reads only; the time it takes on the resolver is `own_ms`, outside the commits.
 
 - `eligible_pct`: draws whose buffers are all clean in a buffer or CPU-dirty and at most 16 KB, by the plan of the preparing thread;
   `eligible_plain_pct` leaves out those with a texture. `back:` counts the others by the first reason met.
 - `lead_prepared_ms`, `lead_parsed_ms`, `lead_admitted_ms`: from the preparation, the parsing and the game's submission of a frame's
-  first draw to its commit, with the least of the interval. `last_prepared_after_ms`: how long after that commit the last draw was prepared.
+  first draw to its commit, with the least of the interval. `last_prepared_after_ms`: how long after that commit the pass's last preparation ended.
 - `changed_draws`, `changed_ranges`: totals of the interval, draws whose shader buffers up to 16 KB hold other bytes at the commit than
   at the end of their preparation. `checked_age_ms` is the mean time between the two; a change outside it is not seen.
 - `saved_ms`: the pass's commits moved to a thread that starts each draw once it is prepared, less the wait for the last of them at the
@@ -123,12 +123,13 @@ The same switches print a `CpBlock:` line for each depth-only pass and the G-buf
 block by other threads, be ready in time.
 
 - `span_ms`: the resolver's time from the pass's first commit to its last. `prepare_ms`: the preparing threads' time for all its draws.
-  `need_ms`: that over the hot threads, or 5 us a draw for the one thread that builds them in order (an estimate), whichever is longer.
+  `need_ms`: that over all preparing threads (`threads`), or 5 us a draw for the one thread that builds them in order (an estimate), whichever is longer.
   `waits`: how often the parser waited for the resolver again after the pass's first draw, as median and worst tenth; each makes the leads look better than they are.
 - Three starting points, each with the lead to the pass's first commit, the spare time (lead less need) and `ready_pct`, as median and worst tenth:
   `submitted` by the game; `open`, once the parser's last wait for the resolver is over as well (a label, a pending write, the frame fence); `parsed`,
   as today, behind the window.
-- `ready_pct` is the largest part of the pass whose block is ready when the resolver has committed the rest. `ready` means spare time in nine of ten
+- `ready_pct` is the largest part of the pass whose block is ready when the resolver has committed the rest, which the same threads
+  prepare first: 0 where the preparing outlasts the pass. `ready` means spare time in nine of ten
   frames, `mostly` in half of them, `late` in fewer.
 
 `KYTY_CP_REPLAY_LEAVE_OUT=<colours>@<width>x<height>,...` makes a replay drop the indexed draws of whole passes at the parser

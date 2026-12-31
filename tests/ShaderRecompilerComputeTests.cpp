@@ -18711,6 +18711,27 @@ public:
     std::printf("[gpu]     %-32s ok (OpSelect %zu -> %zu)\n", name, selects_off, selects_on);
   }
 
+  // CpLead: the preparing thread hashes the constants of the solid objects (five colour targets) as
+  // well as those of depth-only passes, or their changes would go unseen.
+  void CheckLeadConstants() {
+    constexpr const char *name = "LeadConstants";
+    const auto hashed = [](bool with_depth, uint32_t colors) {
+      DrawPrep::BindingPlan plan;
+      plan.valid = true;
+      plan.pipeline = reinterpret_cast<const PipelineCache::Pipeline *>(&plan); // only compared with null
+      plan.targets.with_depth = with_depth;
+      plan.targets.color_count = colors;
+      plan.vertex.ranges_valid = true;
+      plan.vertex.ranges.push_back({.address = 0x1000, .size = 64});
+      DrawPrep::LeadNote note;
+      DrawPrep::NoteLeadPrepared(plan, 0, note);
+      return note.constants.size();
+    };
+    Require(name, "solid objects", hashed(true, 5) == 1, "their constants are not compared");
+    Require(name, "depth-only", hashed(true, 0) == 1, "their constants are not compared");
+    Require(name, "other", hashed(true, 1) == 0 && hashed(false, 5) == 0, "a pass that is not counted is hashed");
+  }
+
   void CheckDrawPrepEngineDraw() {
     constexpr const char *name = "DrawPrepEngineDraw";
     constexpr uintptr_t base = 0x0000000206200000ull;
@@ -61749,6 +61770,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-prep-engine-only") == 0) {
     VulkanHarness vulkan;
+    vulkan.CheckLeadConstants();
     vulkan.CheckDrawPrepEngineDraw();
     vulkan.CheckDrawPrepEngineTextures();
     vulkan.CheckDrawPrepDispatch();

@@ -80,9 +80,20 @@ int64_t Ledger::Saved(std::span<const Pending> draws, bool with_textures) noexce
 }
 
 double ReadyPart(const BlockFrame& frame) noexcept {
-	const auto part = static_cast<double>(frame.lead_ns + frame.span_ns) /
-	                  static_cast<double>(std::max<int64_t>(1, frame.need_ns + frame.span_ns));
-	return std::clamp(part, 0.0, 1.0);
+	// The rest is committed at lead + (1 - part) * span. The block is ready at the later of prepare
+	// and (1 - part) * prepare + part * build.
+	const auto lead    = static_cast<double>(frame.lead_ns);
+	const auto prepare = static_cast<double>(frame.prepare_ns);
+	const auto build   = static_cast<double>(frame.build_ns);
+	const auto span    = static_cast<double>(frame.span_ns);
+	const auto spare   = lead + span - prepare;
+	if (spare < 0.0) {
+		return 0.0;
+	}
+	const auto prepared = span > spare ? spare / span : 1.0;
+	const auto slope    = span + build - prepare;
+	const auto built    = slope > spare ? spare / slope : 1.0;
+	return std::min(prepared, built);
 }
 
 Ledger::Block Ledger::BlockOf(std::span<const Pending> draws) const noexcept {
@@ -97,9 +108,10 @@ Ledger::Block Ledger::BlockOf(std::span<const Pending> draws) const noexcept {
 	const auto build = static_cast<int64_t>(draws.size()) * m_threads.build_ns;
 	const auto from  = [&](uint64_t start) {
 		return BlockFrame {
-		    .lead_ns = static_cast<int64_t>(first.started) - static_cast<int64_t>(start),
-		    .need_ns = std::max(block.prepare_ns / std::max(1u, m_threads.preparing), build),
-		    .span_ns = static_cast<int64_t>(draws.back().times.ended - first.started)};
+		    .lead_ns    = static_cast<int64_t>(first.started) - static_cast<int64_t>(start),
+		    .prepare_ns = block.prepare_ns / std::max(1u, m_threads.preparing),
+		    .build_ns   = build,
+		    .span_ns    = static_cast<int64_t>(draws.back().times.ended - first.started)};
 	};
 	block.admitted = from(first.admitted);
 	block.open     = from(std::max(first.admitted, first.unblocked));
@@ -119,8 +131,11 @@ void Ledger::EndFrame() {
 		pass.prepared.Add(started - static_cast<int64_t>(first.prepared));
 		pass.parsed.Add(started - static_cast<int64_t>(first.parsed));
 		pass.admitted.Add(started - static_cast<int64_t>(first.admitted));
-		pass.tail_ns +=
-		    std::max<int64_t>(0, static_cast<int64_t>(pass.frame.back().times.prepared) - started);
+		uint64_t last = 0;
+		for (const auto& draw: pass.frame) {
+			last = std::max(last, draw.times.prepared);
+		}
+		pass.tail_ns += std::max<int64_t>(0, static_cast<int64_t>(last) - started);
 		pass.saved_ns += Saved(pass.frame, true);
 		pass.saved_plain_ns += Saved(pass.frame, false);
 		pass.blocks.push_back(BlockOf(pass.frame));
@@ -161,13 +176,13 @@ std::string Ledger::BlockLine(const Pass& pass) const {
 	                    spread([&](const Block& b) { return ms(b.open.span_ns); }).median,
 	                    spread([&](const Block& b) { return ms(b.prepare_ns); }).median,
 	                    m_threads.preparing,
-	                    spread([&](const Block& b) { return ms(b.open.need_ns); }).median,
+	                    spread([&](const Block& b) { return ms(b.open.Need()); }).median,
 	                    std::abs(waits.median), std::abs(waits.worst));
 	std::string line   = text.data();
 	const auto  append = [&](const char* name, BlockFrame Block::* from) {
 		const auto lead = spread([&](const Block& b) { return ms((b.*from).lead_ns); });
 		const auto spare =
-		    spread([&](const Block& b) { return ms((b.*from).lead_ns - (b.*from).need_ns); });
+		    spread([&](const Block& b) { return ms((b.*from).lead_ns - (b.*from).Need()); });
 		const auto part = spread([&](const Block& b) { return 100.0 * ReadyPart(b.*from); });
 		(void)std::snprintf(text.data(), text.size(),
 		                    " | %s lead_ms=%.3f/%.3f spare_ms=%.3f/%.3f ready_pct=%.0f/%.0f %s",
@@ -193,9 +208,6 @@ std::vector<std::string> Ledger::TakeLines() {
 			continue;
 		}
 		lines.push_back(BlockLine(pass));
-		if (pass.key.colors != 0) {
-			continue; // the rest is about a depth-only pass
-		}
 		const auto frames = static_cast<double>(pass.frames);
 		const auto each   = [&](uint64_t value) { return static_cast<double>(value) / frames; };
 		const auto ms     = [&](int64_t ns) { return static_cast<double>(ns) * 1e-6 / frames; };
@@ -205,13 +217,13 @@ std::vector<std::string> Ledger::TakeLines() {
 		std::array<char, 768> text {};
 		(void)std::snprintf(
 		    text.data(), text.size(),
-		    "CpLead: %ux%u frames=%" PRIu64 " draws=%.1f commit_ms=%.3f eligible_pct=%.1f "
+		    "CpLead: %ux%u c%u frames=%" PRIu64 " draws=%.1f commit_ms=%.3f eligible_pct=%.1f "
 		    "eligible_plain_pct=%.1f clean_ranges=%.1f copied_ranges=%.1f checked_ranges=%.1f "
 		    "changed_ranges=%" PRIu64 " changed_draws=%" PRIu64 " checked_age_ms=%.3f "
 		    "lead_prepared_ms=%.3f lead_prepared_least=%.3f lead_parsed_ms=%.3f "
 		    "lead_parsed_least=%.3f lead_admitted_ms=%.3f lead_admitted_least=%.3f "
 		    "last_prepared_after_ms=%.3f saved_ms=%.3f saved_plain_ms=%.3f own_ms=%.3f back:",
-		    pass.key.width, pass.key.height, pass.frames, each(pass.draws),
+		    pass.key.width, pass.key.height, pass.key.colors, pass.frames, each(pass.draws),
 		    ms(static_cast<int64_t>(pass.commit_ns)), static_cast<double>(eligible) * percent,
 		    static_cast<double>(eligible - pass.textured) * percent, each(pass.clean),
 		    each(pass.copied), each(pass.checked), pass.changed, pass.changed_draws,

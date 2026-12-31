@@ -1,12 +1,12 @@
 #include "common/prepPhases.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <algorithm>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -27,8 +27,8 @@ struct SharedSums {
 	std::atomic<uint64_t>                         bytes {0};
 	std::array<std::atomic<uint64_t>, PhaseCount> phase {};
 	std::array<std::atomic<uint64_t>, SubCount>   sub {};
-	std::atomic<uint64_t>                         textures {0}; // different ones, summed over frames
-	std::atomic<uint64_t>                         pixel_stages {0};
+	std::atomic<uint64_t> textures {0}; // different ones, summed over frames
+	std::atomic<uint64_t> pixel_stages {0};
 };
 struct Results { // of the open frame
 	std::mutex                   mutex;
@@ -74,13 +74,13 @@ void PrintGroup(SharedSums& g, Group group, double seconds, uint64_t frames, dou
 	static constexpr std::array<const char*, GroupCount> group_names = {"other", "solid", "prepass",
 	                                                                    "shadows"};
 	static constexpr std::array<const char*, PhaseCount> phase_names = {
-	    "reset", "vsprog", "psprog", "pslookup", "psmat", "psbind", "vslookup",
-	    "vsmat", "vsbind", "finish", "cert", "runkey", "plan", "complete"};
+	    "reset", "vsprog", "psprog", "pslookup", "psmat",  "psbind", "vslookup",
+	    "vsmat", "vsbind", "finish", "cert",     "runkey", "plan",   "complete"};
 	static constexpr std::array<const char*, SubCount> sub_names = {
 	    "reads", "srt", "buffers", "images", "samplers", "plantex", "planpipe", "planbuf"};
-	const double fcount = static_cast<double>(std::max<uint64_t>(1, frames));
-	const double scount = static_cast<double>(slots);
-	const double total  = static_cast<double>(g.total.exchange(0)) * per;
+	const double          fcount = static_cast<double>(std::max<uint64_t>(1, frames));
+	const double          scount = static_cast<double>(slots);
+	const double          total  = static_cast<double>(g.total.exchange(0)) * per;
 	std::array<char, 512> line {};
 	std::snprintf(line.data(), line.size(),
 	              "PrepPhases %.0fs %s: frames %" PRIu64 " slots %" PRIu64
@@ -120,7 +120,8 @@ void MaybePrint(Shared& g, bool due) {
 		}
 		return;
 	}
-	if ((!due && (FramesPerLine() != 0 || now_ns - begin < 10'000'000'000ull)) || g.printing.exchange(true)) {
+	if ((!due && (FramesPerLine() != 0 || now_ns - begin < 10'000'000'000ull)) ||
+	    g.printing.exchange(true)) {
 		return;
 	}
 	begin                = g.interval_ns.load(std::memory_order_relaxed);
@@ -207,7 +208,8 @@ void NoteFrame() {
 		auto&                  results = g.results[group];
 		const std::scoped_lock lock(results.mutex);
 		g.groups[group].textures.fetch_add(results.textures.size(), std::memory_order_relaxed);
-		g.groups[group].pixel_stages.fetch_add(results.pixel_stages.size(), std::memory_order_relaxed);
+		g.groups[group].pixel_stages.fetch_add(results.pixel_stages.size(),
+		                                       std::memory_order_relaxed);
 		results.textures.clear();
 		results.pixel_stages.clear();
 	}

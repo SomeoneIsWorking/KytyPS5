@@ -1,9 +1,9 @@
-// KYTY_CP_GAP_STATS=1 with KYTY_CP_PASS_STATS=1: whether a depth-only pass could be committed by a
-// second thread. Per target size: the draws that could go there and why the others could not, how
-// long a draw is prepared, parsed and admitted before its commit, and whether the constants it
-// reads changed between its preparation and its commit. Printed with the CpGaps line (CpLead).
-// Also whether a pass's draws, built into one block by other threads, would be ready when the
-// command processor reaches it (CpBlock), for these passes and the G-buffer.
+// KYTY_CP_GAP_STATS=1 with KYTY_CP_PASS_STATS=1: whether a depth-only pass or the G-buffer could be
+// committed by a second thread. Per target size and count: the draws that could go there and why
+// the others could not, how long a draw is prepared, parsed and admitted before its commit, and
+// whether the constants it reads changed between its preparation and its commit. Printed with the
+// CpGaps line (CpLead). Also whether a pass's draws, built into one block by other threads, would
+// be ready when the command processor reaches it (CpBlock).
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_PASSLEAD_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_PASSLEAD_H_
 
@@ -67,6 +67,12 @@ struct ConstantCheck {
 [[nodiscard]] ConstantCheck CompareHashes(std::span<const uint64_t> before,
                                           std::span<const uint64_t> after) noexcept;
 
+// Depth-only passes, and the G-buffer by its number of targets.
+inline constexpr uint32_t    GBufferColors = 5;
+[[nodiscard]] constexpr bool CountedPass(bool with_depth, uint32_t colors) noexcept {
+	return with_depth && (colors == 0 || colors == GBufferColors);
+}
+
 struct PassKey {
 	uint32_t width  = 0;
 	uint32_t height = 0;
@@ -91,18 +97,23 @@ struct Times {
 // The threads that build a block: the preparing ones side by side, then one that builds the draws
 // in order.
 struct BlockThreads {
-	uint32_t preparing = 2;
+	uint32_t preparing = 1;    // all of them, the parked ones too: a block's draws come at once
 	uint32_t build_ns  = 5000; // a draw, an estimate
 };
 // A frame's pass as one block. The lead is the time from the moment the block could be started to
 // the pass's first commit.
 struct BlockFrame {
-	int64_t lead_ns = 0;
-	int64_t need_ns = 0; // to build all draws
-	int64_t span_ns = 0; // the command processor's time from the pass's first commit to its last
+	int64_t lead_ns    = 0;
+	int64_t prepare_ns = 0; // until all draws are prepared
+	int64_t build_ns   = 0; // the one thread's time for all draws
+	int64_t span_ns    = 0; // the command processor's time from the pass's first commit to its last
+
+	[[nodiscard]] constexpr int64_t Need() const noexcept {
+		return prepare_ns > build_ns ? prepare_ns : build_ns;
+	}
 };
 // The largest part of the pass (0 to 1) whose block is ready once the command processor has
-// committed the rest of it.
+// committed the rest of it. The same threads prepare that rest, and do so first.
 [[nodiscard]] double ReadyPart(const BlockFrame& frame) noexcept;
 
 struct DrawSample {

@@ -1,4 +1,4 @@
-// The engine's side of the CpLead lines (passLead.h): what a depth-only draw's slot carries from
+// The engine's side of the CpLead lines (passLead.h): what a counted draw's slot carries from
 // its parsing to its commit, and the classification of its reads at the commit.
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_DRAWLEAD_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_DRAWLEAD_H_

@@ -1,15 +1,10 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
-#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
-#include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
-#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
-
-#include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 
 #include "common/assert.h"
-#include "common/prepPhases.h"
 #include "common/cpuPlacement.h"
 #include "common/hangWatchdog.h"
 #include "common/logging/log.h"
+#include "common/prepPhases.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
@@ -24,8 +19,12 @@
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawLead.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+#include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveCensus.h"
+#include "graphics/host_gpu/renderer/drawPrep/resolveDigest.h"
 #include "graphics/host_gpu/renderer/drawPrep/window.h"
 #include "graphics/host_gpu/renderer/drawPrep/workerGate.h"
 #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
@@ -1101,15 +1100,15 @@ Common::PrepPhases::Group PhaseGroup(const Engine::Slot& slot) {
 	    !plan.targets.with_depth) {
 		return Group::Other;
 	}
-	constexpr uint32_t GBufferColors = 5;
-	if (plan.targets.color_count == GBufferColors) {
+	if (plan.targets.color_count == PassLead::GBufferColors) {
 		return Group::Solid;
 	}
 	if (plan.targets.color_count != 0) {
 		return Group::Other;
 	}
 	// The sun shadows' maps have no stencil part.
-	return vk::Format::eD32SfloatS8Uint == plan.targets.depth_format ? Group::Prepass : Group::Shadows;
+	return vk::Format::eD32SfloatS8Uint == plan.targets.depth_format ? Group::Prepass
+	                                                                 : Group::Shadows;
 }
 
 // What the draw's pixel stage came to, for the count of different ones.
@@ -1117,9 +1116,9 @@ void NotePhaseResults(const Engine::Slot& slot, Common::PrepPhases::Group group)
 	if (group == Common::PrepPhases::Group::Other || !slot.prepared.pixel_active) {
 		return;
 	}
-	const auto& resources = slot.prepared.pixel_prep.resources;
-	const auto* program   = slot.prepared.pixel_info.stage.program;
-	auto        hash      = XXH3_64bits(&program, sizeof(program));
+	const auto& resources   = slot.prepared.pixel_prep.resources;
+	const auto* program     = slot.prepared.pixel_info.stage.program;
+	auto        hash        = XXH3_64bits(&program, sizeof(program));
 	const auto  descriptors = [&](const auto& values) {
 		for (const auto& value: values) {
 			hash = XXH3_64bits_withSeed(value.dwords.data(), sizeof(value.dwords), hash);
@@ -1258,8 +1257,8 @@ struct Engine::Workers {
 			NoteLeadPrepared(slot.plan, lead_start, slot.lead);
 		}
 		slot.worker_prepared = true;
-		const bool phases = Phases::Enabled();
-		const auto group  = phases ? PhaseGroup(slot) : Phases::Group::Other;
+		const bool phases    = Phases::Enabled();
+		const auto group     = phases ? PhaseGroup(slot) : Phases::Group::Other;
 		if (phases) [[unlikely]] {
 			Phases::SetGroup(group);
 			NotePhaseResults(slot, group); // the slot is the commit's after Complete
@@ -1947,7 +1946,8 @@ void Engine::Commit(Slot& slot) {
 		if (auto* state = CpGaps::t_state; state != nullptr) {
 			state->lead.AddOwnTime(lead->times.started - start);
 			state->lead.SetBlockThreads(
-			    {.preparing = m_workers != nullptr ? m_workers->gate.HotCount() : 1u});
+			    {.preparing =
+				     m_workers != nullptr ? static_cast<uint32_t>(m_workers->threads.size()) : 1u});
 		}
 	}
 	Profiler::ScopedFrameWait commit_time(Profiler::FrameWait::DrawPrepCommit);
