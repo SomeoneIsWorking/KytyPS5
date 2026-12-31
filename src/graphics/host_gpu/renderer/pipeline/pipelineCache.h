@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/coarseShading.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -142,7 +143,7 @@ public:
 		bool                    prewarmed             = false;
 		// The draw sets its shading rate (coarseShading.h).
 		bool                    takes_shading_rate    = false;
-		bool                    costly_surface        = false;
+		CoarseShading::Kind     shading_kind          = CoarseShading::Kind::Other;
 	};
 
 	struct GraphicsPrograms {

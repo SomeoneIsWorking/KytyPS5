@@ -4798,7 +4798,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			}
 		}
 		if (pipeline.takes_shading_rate) {
-			const auto rate = CoarseShading::DrawRate(state.depth_info, pipeline.costly_surface);
+			const auto rate = CoarseShading::DrawRate(state.depth_info, pipeline.shading_kind,
+			                                          {rendering.width, rendering.height});
 			if (!DynamicStateShadowEnabled() || m_dynamic_state.shading_rate != rate) {
 				vk_buffer.setFragmentShadingRateKHR(rate);
 				m_dynamic_state.shading_rate = rate;

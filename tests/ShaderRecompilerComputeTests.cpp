@@ -67,6 +67,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/drawResolve.h"
 #include "graphics/host_gpu/syncEpoch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/window/windowPixels.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
 #include "graphics/shader/recompiler/BvhReference.h"
@@ -19466,6 +19467,7 @@ public:
   // a memo run, and so is every view when KYTY_DRAW_SEQUENCE_FAST leaves textures to it.
   // KYTY_COARSE_TRANSPARENTS=1: a blended draw that leaves its depth target unwritten is shaded once
   // per 2x2 pixels, and one that writes depth once per pixel unless it is a costly surface.
+  // KYTY_COARSE_OUTPUT=1: so is the game's output pass, in a window that shows it at half size.
   void CheckCoarseTransparents() {
     constexpr const char *name = "CoarseTransparents";
     constexpr uintptr_t base = 0x0000000209000000ull;
@@ -19501,7 +19503,8 @@ public:
 
     EnsureRuntimeContext();
     Require(name, "shading rate", m_runtime_context.fragment_shading_rate_enabled,
-            "run with KYTY_COARSE_TRANSPARENTS=1 on a device with pipeline shading rates");
+            "run with KYTY_COARSE_TRANSPARENTS=1 and KYTY_COARSE_OUTPUT=1 on a device with pipeline "
+            "shading rates");
     int64_t direct_offset = -1;
     Require(name, "direct allocation",
             Libs::LibKernel::Memory::KernelAllocateDirectMemory(
@@ -19624,8 +19627,8 @@ public:
                         {.type = Prospero::ShaderBinaryType::kPs,
                          .user_data = user_data,
                          .code_size_bytes = static_cast<uint32_t>(costly_code.size() * sizeof(u32))});
-      CoarseShading::AddCostlySurface(
-          XXH3_64bits(costly_code.data(), costly_code.size() * sizeof(u32)));
+      CoarseShading::AddShader(XXH3_64bits(costly_code.data(), costly_code.size() * sizeof(u32)),
+                               CoarseShading::Kind::CostlySurface);
       shaders.SetPsShaderBase(costly_address);
       blend.enable = false;
       registers.SetBlendControl(0, blend);
@@ -19633,6 +19636,34 @@ public:
       std::printf("[gpu]     %-32s costly surface with depth written, once per 2x2: %u of %u pixels\n",
                   name, costly, all);
       Require(name, "costly surface", costly == all, "not shaded once per 2x2 pixels");
+      // And once more as the game's output pass: no depth target, no blending, a window of any size.
+      auto output_code = costly_code;
+      output_code.insert(output_code.begin(), 0xbf800000u); // s_nop
+      const auto output_address = pixel_address + 0x800;
+      std::memcpy(memory + pixel_offset + 0x800, output_code.data(),
+                  output_code.size() * sizeof(u32));
+      ShaderMapUserData(output_address,
+                        {.type = Prospero::ShaderBinaryType::kPs,
+                         .user_data = user_data,
+                         .code_size_bytes = static_cast<uint32_t>(output_code.size() * sizeof(u32))});
+      CoarseShading::AddShader(XXH3_64bits(output_code.data(), output_code.size() * sizeof(u32)),
+                               CoarseShading::Kind::OutputPass);
+      shaders.SetPsShaderBase(output_address);
+      registers.SetDepthRenderTarget({});
+      const auto shown_in = [&](WindowPixels::Size window, u32 block) {
+        WindowPixels::Set(window);
+        return shaded_by(false, block) == all;
+      };
+      Require(name, "output pass, no window", shown_in({0, 0}, 1), "not shaded once per pixel");
+      Require(name, "output pass, window of its size", shown_in({extent, extent}, 1),
+              "not shaded once per pixel");
+      Require(name, "output pass, window over half its size",
+              shown_in({extent / 2 + 1, extent / 2 + 1}, 1), "not shaded once per pixel");
+      Require(name, "output pass, window of half its size", shown_in({extent / 2, extent / 2}, 2),
+              "not shaded once per 2x2 pixels");
+      Require(name, "output pass, wide window that shows it at half size",
+              shown_in({extent, extent / 2}, 2), "not shaded once per 2x2 pixels");
+      std::printf("[gpu]     %-32s output pass: once per 2x2 in a window of half its size\n", name);
       std::printf("[gpu]     %-32s once per 2x2: %u of %u pixels; with depth written, once per "
                   "pixel: %u and %u\n",
                   name, transparent, all, before, after);
