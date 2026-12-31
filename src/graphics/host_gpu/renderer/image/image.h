@@ -318,6 +318,7 @@ public:
 	// False until the first refresh (upload, or overwrite of the initial guest contents).
 	[[nodiscard]] bool     WasEverUploaded() const noexcept { return m_uploads != 0 || m_refreshed; }
 	void                   NoteUpload() noexcept { m_uploads++; }
+	[[nodiscard]] uint32_t Uploads() const noexcept { return m_uploads; }
 	[[nodiscard]] bool     DirtyFromEdgeHash() const noexcept { return m_dirty_from_hash; }
 
 	[[nodiscard]] bool IsCpuDirty() const { return m_cpu_dirty || m_maybe_cpu_dirty; }

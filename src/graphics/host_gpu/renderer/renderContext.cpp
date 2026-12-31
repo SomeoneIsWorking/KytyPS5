@@ -475,7 +475,12 @@ void RenderContext::RunGarbageCollector() {
 	const CpGaps::Scope gap(CpGaps::Cat::Gc);
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
-		m_buffer_cache.ProcessFaultBuffer();
+		// A copy: the search may wait for the GPU and run its completions.
+		const auto mapped = [this] {
+			std::shared_lock lock(m_mapped_ranges_mutex);
+			return m_mapped_ranges;
+		}();
+		m_buffer_cache.ProcessFaultBuffer(mapped);
 	}
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();

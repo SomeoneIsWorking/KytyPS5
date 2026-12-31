@@ -1,16 +1,19 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
 #include "common/assert.h"
+#include "common/liveSwitch.h"
 #include "common/logging/log.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "gpu_tiler_shaders/bda_write_pages_process_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 
+#include <algorithm>
 #include <bit>
 #include <cinttypes>
 #include <cstring>
@@ -30,6 +33,15 @@ constexpr size_t BdaPagesAreaSize = MaxBdaWritePages * sizeof(uint64_t);
 // KYTY_BDA_STORE_LOG: the copy of the store log (its count, then its entries) follows the counter.
 constexpr size_t BdaStoreLogOffset = BdaPagesAreaSize + 16;
 constexpr size_t BdaDownloadSize   = BdaStoreLogOffset + BufferCache::BDA_STORE_LOG_PREFIX_BYTES;
+
+// KYTY_FAULT_SEARCH_MAPPED=0 (default on): the bits of the whole address space are searched, 8 MB,
+// not those of the mapped memory, to measure what that costs.
+Live::Switch g_search_mapped("KYTY_FAULT_SEARCH_MAPPED", Live::ParseDefaultOn);
+
+constexpr uint32_t SearchGroupWords = 64; // words of the bitmap a workgroup of the parser reads
+constexpr uint64_t SearchGroupBytes =
+    SearchGroupWords * 32 * BufferCache::CACHING_PAGESIZE; // of memory
+constexpr uint64_t SearchGroups = BufferCache::FAULT_BITMAP_WORDS / SearchGroupWords;
 
 bool StoreLogEnabled() {
 	return ShaderRecompiler::GetCodegenOptions().bda_store_log;
@@ -77,6 +89,7 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
 	vk::ComputePipelineCreateInfo pipeline_info {};
 	pipeline_info.stage  = stage;
 	pipeline_info.layout = m_fault_process_pipeline_layout;
+	pipeline_info.flags  = vk::PipelineCreateFlagBits::eDispatchBase;
 	const auto result = m_graphics.device.createComputePipelines(
 	    nullptr, 1, &pipeline_info, nullptr, &m_fault_process_pipeline);
 	m_graphics.device.destroyShaderModule(module, nullptr);
@@ -93,7 +106,7 @@ FaultManager::~FaultManager() {
 	m_graphics.device.destroyDescriptorSetLayout(m_fault_process_desc_layout, nullptr);
 }
 
-void FaultManager::ProcessFaultBuffer() {
+void FaultManager::ProcessFaultBuffer(const RangeSet& mapped_ranges) {
 	KYTY_GPU_OP_SITE("fault.process");
 	if (const auto wait_tick = m_fault_areas[m_current_area]; wait_tick != 0) {
 		m_scheduler.Wait(wait_tick);
@@ -142,9 +155,22 @@ void FaultManager::ProcessFaultBuffer() {
 	m_scheduler.Current().PushDescriptors(vk::PipelineBindPoint::eCompute,
 	                             m_fault_process_pipeline_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());
-	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 32;
-	const auto num_workgroups = (num_threads + 63) / 64;
-	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
+	RangeSet groups;
+	if (g_search_mapped.On()) {
+		mapped_ranges.ForEach([&groups](uint64_t begin, uint64_t end) {
+			const auto first = begin / SearchGroupBytes;
+			const auto last  = std::min((end - 1) / SearchGroupBytes + 1, SearchGroups);
+			if (first < last) {
+				groups.Add(first, last - first);
+			}
+		});
+	} else {
+		groups.Add(0, SearchGroups);
+	}
+	groups.ForEach([&command](uint64_t first, uint64_t last) {
+		command.dispatchBase(static_cast<uint32_t>(first), 0, 0,
+		                     static_cast<uint32_t>(last - first), 1, 1);
+	});
 	dependency.pBufferMemoryBarriers = &post_barrier;
 	command.pipelineBarrier2(dependency);
 

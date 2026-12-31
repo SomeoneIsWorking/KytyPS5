@@ -1,27 +1,45 @@
 #version 460
-#extension GL_EXT_samplerless_texture_functions : require
 // The least and the greatest depth of each 8x8 pixels (renderer/sceneDepthCells.h), row by row from
 // the top. Cells at the right and bottom edges may hold fewer pixels.
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0) uniform texture2D depth;
+layout(constant_id = 0) const bool GATHERED = true;
+layout(set = 0, binding = 0) uniform sampler2D depth;
 layout(set = 0, binding = 1, std430) writeonly buffer Out { vec2 cells[]; } slot;
 layout(push_constant) uniform Push {
 	uvec2 size; // pixels
 	uint  columns;
 };
 
-void main() {
-	const uvec2 first = gl_GlobalInvocationID.xy * 8u;
-	if (any(greaterThanEqual(first, size))) {
-		return;
+vec2 Gathered(uvec2 first, uvec2 end) {
+	vec2 reach = vec2(1.0, 0.0);
+	for (uint y = first.y; y < end.y; y += 2u) {
+		for (uint x = first.x; x < end.x; x += 2u) {
+			// The corner the four pixels share. Beyond the edge the sampler repeats the last of them.
+			const vec4 four = textureGather(depth, vec2(x + 1u, y + 1u) / vec2(size));
+			reach.x = min(reach.x, min(min(four.x, four.y), min(four.z, four.w)));
+			reach.y = max(reach.y, max(max(four.x, four.y), max(four.z, four.w)));
+		}
 	}
-	const uvec2 end   = min(first + 8u, size);
-	vec2        reach = vec2(texelFetch(depth, ivec2(first), 0).x);
+	return reach;
+}
+
+vec2 Fetched(uvec2 first, uvec2 end) {
+	vec2 reach = vec2(1.0, 0.0);
 	for (uint y = first.y; y < end.y; y++) {
 		for (uint x = first.x; x < end.x; x++) {
 			const float value = texelFetch(depth, ivec2(x, y), 0).x;
 			reach             = vec2(min(reach.x, value), max(reach.y, value));
 		}
 	}
-	slot.cells[gl_GlobalInvocationID.y * columns + gl_GlobalInvocationID.x] = reach;
+	return reach;
+}
+
+void main() {
+	const uvec2 first = gl_GlobalInvocationID.xy * 8u;
+	if (any(greaterThanEqual(first, size))) {
+		return;
+	}
+	const uvec2 end = min(first + 8u, size);
+	slot.cells[gl_GlobalInvocationID.y * columns + gl_GlobalInvocationID.x] =
+	    GATHERED ? Gathered(first, end) : Fetched(first, end);
 }

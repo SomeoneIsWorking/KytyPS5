@@ -30,6 +30,7 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/coarseShading.h"
+#include "graphics/host_gpu/renderer/wholeWrites.h"
 #include "graphics/host_gpu/renderer/sceneDepthCells.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -19839,6 +19840,15 @@ public:
         }
       };
       check_cells("cells' depths");
+      const auto gathered = cells;
+      const auto read_as = [&](const char *setting) {
+        Live::Testing::StageText(setting);
+        Live::OnCpFlip();
+        return reads_after(5, 2.0f);
+      };
+      Require(name, "read pixel by pixel", read_as("KYTY_SCENE_DEPTH_GATHER=0") == 1 && cells == gathered,
+              "other cells than four pixels at a time");
+      Require(name, "four pixels at a time again", read_as("KYTY_SCENE_DEPTH_GATHER=") == 1, "not read");
       Require(name, "layer after them", reads_after(3, 3.0f) == 0, "its depth was read");
       std::printf("[gpu]     %-32s read once, after the solid objects; %u cells exact\n", name,
                   columns * rows);
@@ -19846,6 +19856,169 @@ public:
       context.UnmapMemory(base, allocation_size);
     });
     LibKernel::Memory::InstallGpuResources(nullptr);
+  }
+
+  // The search for memory the GPU read without a buffer: pages of a mapping get one wherever they lie
+  // in it, each once, and one that nothing maps gets none.
+  void CheckFaultSearch() {
+    constexpr const char *name = "FaultSearch";
+    // Over the end of what one workgroup of the search reads, 32 MiB of memory.
+    constexpr uintptr_t base = 0x0000000209f80000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t page_size = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t unmapped = 0x0000000280000000ull;
+    constexpr std::array faulting{base, base + 0x80000 - page_size, base + 0x80000,
+                                  base + allocation_size - page_size};
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
+      GraphicsInitJmpTables();
+      CommandProcessor processor(context, 0);
+      processor.Reset();
+      processor.BufferInit();
+      context.MapMemory(base, allocation_size);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      // As a shader marks a page (RecordBdaFault).
+      const auto mark = [&](uint64_t address, u32 pages) {
+        cache.GetFaultBuffer()->Fill(address / page_size / 32 * sizeof(u32), sizeof(u32), pages);
+      };
+      mark(faulting[0], 1u | 1u << 31);
+      mark(faulting[2], 1u | 1u << 31);
+      mark(unmapped, 1u);
+      const auto registered = [&] {
+        return std::ranges::count_if(faulting, [&](uint64_t address) {
+          return cache.IsRegionRegistered(address, page_size);
+        });
+      };
+      Require(name, "before", registered() == 0, "a page has a buffer already");
+      context.PrepareBda();
+      context.RunGarbageCollector();
+      scheduler.Finish();
+      Require(name, "pages of a mapping", registered() == std::ssize(faulting), "a page got no buffer");
+      Require(name, "page that nothing maps", !cache.IsRegionRegistered(unmapped, page_size),
+              "it got a buffer");
+      std::printf("[gpu]     %-32s %zu pages at the ends of a mapping and of a workgroup found\n", name,
+                  faulting.size());
+      context.UnmapMemory(base, allocation_size);
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+  }
+
+  // An image whose memory the GPU changed is not loaded before a dispatch known to write all of it, and is
+  // before one that leaves a column; both leave the right picture.
+  void CheckWholeWrites() {
+    constexpr const char *name = "WholeWrites";
+    constexpr uintptr_t base = 0x0000000207000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr u32 width = 64, height = 32, bytes = width * height * sizeof(u32);
+    // Each invocation of 8x8 stores y << 16 | x at its own texel.
+    const std::vector<u32> code{0xd7460000u, 0x04010608u, 0xd7460001u, 0x04050609u, 0xd7460002u, 0x04012101u,
+                                0xf0200108u, 0x00000200u, 0xbf810000u};
+    const auto code_bytes = code.size() * sizeof(u32);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<uint32_t>(code_bytes)});
+    WholeWrites::AddShader(XXH3_64bits(code.data(), code_bytes), 8);
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, allocation_size, 0,
+                &direct_offset) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10, direct_offset,
+                                                           allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, allocation_size);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &textures = context.GetTextureCache();
+      auto &shaders = processor.GetShCtx();
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 8, .num_thread_y = 8, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true, .tgid_y_en = true,
+                           .tidig_comp_cnt = 1});
+      const std::array<u32, 8> image{
+          static_cast<u32>(base >> 8u),
+          static_cast<u32>(base >> 40u) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u) |
+              ((width - 1u) & 3u) << 30u,
+          (width - 1u) >> 2u | (height - 1u) << 14u,
+          DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+              (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u)};
+      for (u32 i = 0; i < image.size(); i++) {
+        shaders.SetCsUserSgpr(i, image[i], HW::UserSgprType::Unknown);
+      }
+      auto readback = CreateHostBuffer(name, bytes, vk::BufferUsageFlagBits::eTransferDst, {});
+      // Fills the memory on the GPU, writes the first columns of eight; how often that loaded the image.
+      const auto loads = [&](u32 filled, u32 columns) {
+        const auto [memory, offset] =
+            context.GetBufferCache().ObtainBuffer(scheduler.CommitterTarget(), base, bytes, true, true);
+        textures.InvalidateMemoryFromGPU(base, bytes);
+        memory->Fill(offset, bytes, filled);
+        const auto before_id = textures.FindImageFromRange(base, bytes, false);
+        const auto before = before_id ? textures.GetImage(before_id).Uploads() : 0u;
+        processor.DispatchDirect(columns, height / 8, 1, 0x41u);
+        const auto id = textures.FindImageFromRange(base, bytes, false);
+        Require(name, "image", static_cast<bool>(id), "the dispatch made no image");
+        auto &written = textures.GetImage(id);
+        const auto count = written.Uploads() - before;
+        const vk::BufferImageCopy copy{0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {}, {width, height, 1}};
+        written.Download(std::span(&copy, 1), readback.buffer, 0, bytes);
+        scheduler.Finish();
+        const auto pixels = ReadBuffer(name, readback, width * height);
+        for (u32 y = 0; y < height; y++) {
+          for (u32 x = 0; x < width; x++) {
+            const auto expected = x < columns * 8 ? y << 16u | x : filled;
+            Require(name, "picture", pixels[y * width + x] == expected,
+                    "texel " + std::to_string(x) + "," + std::to_string(y) + " is " +
+                        Hex(pixels[y * width + x]) + ", not " + Hex(expected));
+          }
+        }
+        return count;
+      };
+      (void)loads(0x11111111u, width / 8); // the image is made
+      Require(name, "whole", loads(0x22222222u, width / 8) == 0, "loaded only to be overwritten");
+      Require(name, "one column left", loads(0x33333333u, width / 8 - 1) == 1, "its rest was not loaded");
+      Live::Testing::StageText("KYTY_SKIP_OVERWRITTEN_LOADS=0");
+      Live::OnCpFlip();
+      Require(name, "switched off", loads(0x44444444u, width / 8) == 1, "not loaded");
+      Live::Testing::StageText("KYTY_SKIP_OVERWRITTEN_LOADS=");
+      Live::OnCpFlip();
+      DestroyBuffer(&readback);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    std::printf("[gpu]     %-32s no load before a whole write, one before a partial write\n", name);
   }
 
   // Native indirect indexed draws of one rendering instance share one clamp dispatch, a record written
@@ -61589,6 +61762,16 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--scene-depth-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckSceneDepth();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--whole-writes-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckWholeWrites();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--fault-search-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFaultSearch();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-run-only") == 0) {

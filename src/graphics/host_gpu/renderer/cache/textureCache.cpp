@@ -4058,6 +4058,14 @@ void TextureCache::RefreshImage(ImageId id, RefreshIntent intent) {
 	if (!cpu_dirty) {
 		return;
 	}
+	// The caller's CommitGpuWrite settles the image. Bytes the CPU wrote go the usual way, which
+	// also uploads them to the buffer.
+	if (intent == RefreshIntent::Overwrite && !image.IsDefinitelyCpuDirty() &&
+	    image.info.samples == 1 && image.info.resources.levels == 1 &&
+	    image.info.resources.layers == 1 && image.info.extent.depth == 1 && image.FullyResident()) {
+		image.ClearDirtySpan();
+		return;
+	}
 	InitializeImage(id, intent);
 }
 
@@ -4593,7 +4601,7 @@ ImageId TextureCache::FindImageFromRangeLocked(uint64_t address, uint64_t size, 
 	return selected;
 }
 
-vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool overwritten) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
@@ -4610,8 +4618,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		MarkImageGpuModified(image);
 	}
 	if (!image.info.data.Empty()) {
-		RefreshImage(id, desc.type == BindingType::Storage ? RefreshIntent::Write
-		                                                   : RefreshIntent::Read);
+		RefreshImage(id, desc.type != BindingType::Storage ? RefreshIntent::Read
+		                 : overwritten                     ? RefreshIntent::Overwrite
+		                                                   : RefreshIntent::Write);
 		if (image.info.HasStencil() &&
 		    desc.info.data.address >= image.info.stencil.address &&
 		    desc.info.data.End() <= image.info.stencil.End()) {

@@ -50,7 +50,9 @@ private:
 	RenderContext&                m_context;
 	vk::DescriptorSetLayout       m_descriptors = nullptr;
 	vk::PipelineLayout            m_layout      = nullptr;
-	vk::Pipeline                  m_pipeline    = nullptr;
+	// Reading the depth pixel by pixel, and four pixels at a time.
+	std::array<vk::Pipeline, 2>   m_pipelines {};
+	vk::Sampler                   m_sampler = nullptr;
 	std::unique_ptr<StreamBuffer> m_ring;
 };
 

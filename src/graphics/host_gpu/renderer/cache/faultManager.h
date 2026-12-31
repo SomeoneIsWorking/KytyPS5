@@ -12,6 +12,7 @@
 namespace Libs::Graphics {
 
 class BufferCache;
+class RangeSet;
 
 class FaultManager {
 	static constexpr size_t MaxPendingFaults = 8;
@@ -22,7 +23,10 @@ public:
 	KYTY_CLASS_NO_COPY(FaultManager);
 
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return &m_fault_buffer; }
-	void                  ProcessFaultBuffer();
+	// Finds the pages the GPU read without a buffer since the last call and makes them one, once
+	// the recording has completed. Only mapped memory can have a buffer, so only its pages are
+	// searched.
+	void ProcessFaultBuffer(const RangeSet& mapped_ranges);
 
 	// KYTY_BDA_WRITES. Before a dispatch that writes through BDA: clears the written-page bitmap and
 	// the dropped-write counter the first time (the fault buffer's second half, see BufferCache).

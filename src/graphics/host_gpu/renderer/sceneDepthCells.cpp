@@ -26,6 +26,10 @@ constexpr int32_t ReadsLast = 8;
 // KYTY_SCENE_DEPTH_UNASKED=1 (default off): reduced without a reader, for replays, which have no game to ask.
 Live::Switch g_unasked("KYTY_SCENE_DEPTH_UNASKED", Live::ParseDefaultOff);
 
+// KYTY_SCENE_DEPTH_GATHER=0 (default on): the depth is read pixel by pixel, not four at a time, to
+// measure what that costs. The cells are the same.
+Live::Switch g_gather("KYTY_SCENE_DEPTH_GATHER", Live::ParseDefaultOn);
+
 struct Published {
 	std::atomic<int32_t>   wanted {0};
 	std::mutex             mutex; // guards the rest
@@ -85,18 +89,26 @@ SceneDepthCells::SceneDepthCells(RenderContext& context): m_context(context) {}
 SceneDepthCells::~SceneDepthCells() {
 	// RenderContext shuts its scheduler down, which runs the completions, before members die.
 	auto device = m_context.GetGraphics().device;
-	if (m_pipeline) device.destroyPipeline(m_pipeline);
+	for (const auto pipeline: m_pipelines) {
+		if (pipeline) device.destroyPipeline(pipeline);
+	}
 	if (m_layout) device.destroyPipelineLayout(m_layout);
 	if (m_descriptors) device.destroyDescriptorSetLayout(m_descriptors);
+	if (m_sampler) device.destroySampler(m_sampler);
 }
 
 void SceneDepthCells::Initialize() {
-	if (m_pipeline) {
+	if (m_sampler) {
 		return;
 	}
-	auto&                                               graphics = m_context.GetGraphics();
+	auto&                 graphics = m_context.GetGraphics();
+	vk::SamplerCreateInfo sampler {};
+	sampler.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+	sampler.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+	RequireVulkanSuccess(graphics.device.createSampler(&sampler, nullptr, &m_sampler),
+	                     "create scene depth sampler");
 	const std::array<vk::DescriptorSetLayoutBinding, 2> bindings {{
-	    {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+	    {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
 	    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
 	}};
 	vk::DescriptorSetLayoutCreateInfo                   descriptor {};
@@ -114,16 +126,24 @@ void SceneDepthCells::Initialize() {
 	layout.pPushConstantRanges    = &push;
 	RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout, nullptr, &m_layout),
 	                     "create scene depth layout");
-	const auto                    module = CompileSPV(GPU_SCENE_DEPTH_CELLS_SPV, graphics.device);
-	vk::ComputePipelineCreateInfo pipeline {};
-	pipeline.layout       = m_layout;
-	pipeline.stage.stage  = vk::ShaderStageFlagBits::eCompute;
-	pipeline.stage.module = module;
-	pipeline.stage.pName  = "main";
+	const auto module = CompileSPV(GPU_SCENE_DEPTH_CELLS_SPV, graphics.device);
+	const vk::SpecializationMapEntry             entry {0, 0, sizeof(vk::Bool32)};
+	const std::array<vk::Bool32, 2>              gathered {VK_FALSE, VK_TRUE};
+	std::array<vk::SpecializationInfo, 2>        constants {};
+	std::array<vk::ComputePipelineCreateInfo, 2> pipelines {};
+	for (size_t index = 0; index < pipelines.size(); index++) {
+		constants[index] = vk::SpecializationInfo {1, &entry, sizeof(vk::Bool32), &gathered[index]};
+		pipelines[index].layout                    = m_layout;
+		pipelines[index].stage.stage               = vk::ShaderStageFlagBits::eCompute;
+		pipelines[index].stage.module              = module;
+		pipelines[index].stage.pName               = "main";
+		pipelines[index].stage.pSpecializationInfo = &constants[index];
+	}
 	const auto result =
-	    graphics.device.createComputePipelines(nullptr, 1, &pipeline, nullptr, &m_pipeline);
+	    graphics.device.createComputePipelines(nullptr, static_cast<uint32_t>(pipelines.size()),
+		                                       pipelines.data(), nullptr, m_pipelines.data());
 	graphics.device.destroyShaderModule(module);
-	RequireVulkanSuccess(result, "create scene depth pipeline");
+	RequireVulkanSuccess(result, "create scene depth pipelines");
 	m_ring = std::make_unique<StreamBuffer>(graphics, m_context.GetCommandScheduler(),
 	                                        MemoryUsage::Download, RingSize, false);
 	SetVulkanObjectNameF(graphics.device, m_ring->Handle(), "Kyty.SceneDepthCells");
@@ -153,18 +173,18 @@ void SceneDepthCells::Record(CommandBuffer& buffer, Image& depth,
 	depth.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {},
 	              RecordTarget {buffer});
 	const auto                    view = DepthView(graphics.device, depth);
-	const vk::DescriptorImageInfo image {nullptr, view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	const vk::DescriptorImageInfo image {m_sampler, view, vk::ImageLayout::eShaderReadOnlyOptimal};
 	const vk::DescriptorBufferInfo        slot {m_ring->Handle(), offset, bytes};
 	std::array<vk::WriteDescriptorSet, 2> writes {};
 	writes[0].dstBinding      = 0;
 	writes[0].descriptorCount = 1;
-	writes[0].descriptorType  = vk::DescriptorType::eSampledImage;
+	writes[0].descriptorType  = vk::DescriptorType::eCombinedImageSampler;
 	writes[0].pImageInfo      = &image;
 	writes[1].dstBinding      = 1;
 	writes[1].descriptorCount = 1;
 	writes[1].descriptorType  = vk::DescriptorType::eStorageBuffer;
 	writes[1].pBufferInfo     = &slot;
-	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_pipelines[g_gather.On() ? 1 : 0]);
 	(void)buffer.PushDescriptors(vk::PipelineBindPoint::eCompute, m_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());
 	const PushData push {width, height, columns};

@@ -5761,8 +5761,8 @@ void BufferCache::ReportVram() {
 	                static_cast<unsigned long long>(m_idle_freed));
 }
 
-void BufferCache::ProcessFaultBuffer() {
-	m_fault_manager.ProcessFaultBuffer();
+void BufferCache::ProcessFaultBuffer(const RangeSet& mapped_ranges) {
+	m_fault_manager.ProcessFaultBuffer(mapped_ranges);
 }
 
 void BufferCache::InvalidateBdaSynchronization(GuestRange added) noexcept {

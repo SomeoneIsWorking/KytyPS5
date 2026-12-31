@@ -43,6 +43,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/wholeWrites.h"
 #include "graphics/host_gpu/syncEpoch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -2651,6 +2652,23 @@ void RenderExecutor::RebindImages(RecordTarget record_target, PreparedBindings& 
 		ResolveTexture(record_target, program.info.images[i], snapshot.images[i], images[i]);
 		BindImage(images[i].image_id, images[i].desc.type == TextureCache::BindingType::Storage);
 	};
+	// A dispatch of a known shader over the whole of an image that only its storage bindings name.
+	const auto overwritten = [&](uint32_t i) {
+		const auto& binding = images[i];
+		if (program.stage != ShaderType::Compute ||
+		    binding.desc.type != TextureCache::BindingType::Storage ||
+		    !prepared.has_dispatch_groups || prepared.partial_groups) {
+			return false;
+		}
+		const auto extent = binding.desc.info.extent;
+		return WholeWrites::Covers(program.shader_hash, prepared.dispatch_groups,
+		                           {extent.width, extent.height}) &&
+		       extent == texture_cache.GetImage(binding.image_id).info.extent &&
+		       std::ranges::none_of(images, [&](const TextureBinding& other) {
+			       return other.image_id == binding.image_id &&
+				          other.desc.type != TextureCache::BindingType::Storage;
+		       });
+	};
 	const auto acquire_view = [&](uint32_t i) {
 		auto& binding = images[i];
 		binding.mip_views.clear();
@@ -2669,7 +2687,8 @@ void RenderExecutor::RebindImages(RecordTarget record_target, PreparedBindings& 
 			}
 			binding.image_view = binding.mip_views.front();
 		} else if (!m_texture_memo.TryAcquireView(texture_cache, binding)) {
-			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			binding.image_view =
+			    texture_cache.FindTexture(binding.image_id, binding.desc, overwritten(i));
 			m_texture_memo.RecordView(binding, binding.image_view);
 		}
 		auto&      image   = texture_cache.GetImage(binding.image_id);

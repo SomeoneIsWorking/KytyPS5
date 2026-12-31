@@ -154,7 +154,9 @@ public:
 	[[nodiscard]] ImageId       FindImageFromRangeLocked(uint64_t address, uint64_t size,
 	                                                     uint64_t query_size, bool ensure_valid,
 	                                                     bool buffer_sync);
-	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
+	// overwritten: a storage binding whose shader writes every texel of the image and reads none.
+	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc,
+	                                        bool overwritten = false);
 	// written: the draw's scissor (framebuffer pixels, unclamped); the target then owns only the
 	// 64 KiB blocks under it (KYTY_ALIAS_BYTES). nullptr: the whole image may be written.
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc,
@@ -241,7 +243,8 @@ private:
 	// binding that writes it (render, depth and storage targets). With KYTY_ALIAS_BYTES a read
 	// rebuild first moves bytes other images own into the buffer; a write binding's does not
 	// (the write usually covers them; it costs a tile pass per aliased target and frame).
-	enum class RefreshIntent : uint8_t { Read, Write };
+	// Overwrite: the write covers every texel, so bytes the GPU changed are not loaded.
+	enum class RefreshIntent : uint8_t { Read, Write, Overwrite };
 	// The bytes a GPU write may write (KYTY_ALIAS_BYTES): ranges == nullptr means the whole
 	// image; rect is the level-0 texel rectangle behind bounded render-target claims.
 	struct WriteClaim {
