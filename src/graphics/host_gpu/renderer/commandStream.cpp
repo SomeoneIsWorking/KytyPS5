@@ -217,6 +217,7 @@ const char* OpName(Op op) noexcept {
 	    "SetFragmentShadingRate",
 	    "Draw",
 	    "DrawIndexed",
+	    "DrawIndexedRanges",
 	    "DrawMeshTasks",
 	    "DrawMeshTasksIndirect",
 	    "DrawMeshTasksIndirectCount",
@@ -614,6 +615,19 @@ uint64_t Floats(Op op, const float* values, uint32_t count) {
 	h.Add(count);
 	for (uint32_t i = 0; i < count; i++) {
 		h.AddFloat(values[i]);
+	}
+	return h.Value();
+}
+
+uint64_t DrawIndexedRanges(uint32_t count, const vk::DrawIndexedIndirectCommand* draws) {
+	Hasher h(Op::DrawIndexedRanges);
+	h.Add(count);
+	for (const auto& draw: std::span(draws, count)) {
+		h.Add(draw.indexCount);
+		h.Add(draw.instanceCount);
+		h.Add(draw.firstIndex);
+		h.Add(static_cast<uint32_t>(draw.vertexOffset));
+		h.Add(draw.firstInstance);
 	}
 	return h.Value();
 }
@@ -1273,6 +1287,15 @@ void Encoder::drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_
 	             ? VerifyHash::Value(Op::DrawIndexed, index_count, instance_count, first_index,
 	                                 static_cast<uint32_t>(vertex_offset), first_instance)
 	             : 0);
+}
+
+void Encoder::drawIndexedRanges(uint32_t count, const vk::DrawIndexedIndirectCommand* draws) {
+	auto w =
+	    Open(Op::DrawIndexedRanges,
+		     Sz<DrawIndexedRangesPacket>() + Arr<vk::DrawIndexedIndirectCommand>(count), false);
+	w.Put(DrawIndexedRangesPacket {count});
+	w.PutArray(draws, count);
+	Close(w, m_options.verify ? VerifyHash::DrawIndexedRanges(count, draws) : 0);
 }
 
 void Encoder::drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) {

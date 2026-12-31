@@ -20351,18 +20351,32 @@ public:
       m_rows.insert(m_rows.end(), vertex.begin(), vertex.end());
       m_rows.insert(m_rows.end(), pixel.begin(), pixel.end());
     }
+    // The number of the first of them in the packet's table.
+    u32 AddRanges(std::span<const KytyGpuDrawRange> ranges) {
+      m_group.version = KYTY_GPU_DRAW_GROUP_VERSION_RANGES;
+      const auto first = m_ranges.size();
+      m_ranges.insert(m_ranges.end(), ranges.begin(), ranges.end());
+      return static_cast<u32>(first);
+    }
     void AppendTo(std::vector<u32> &stream) const {
       std::array<u32, sizeof(m_group) / sizeof(u32)> words{};
       std::memcpy(words.data(), &m_group, sizeof(m_group));
-      stream.push_back(KYTY_PM4(1u + words.size() + m_rows.size(), Pm4::IT_NOP, Pm4::R_ZERO));
+      stream.push_back(KYTY_PM4(1u + words.size() + m_rows.size() + m_ranges.size() * 5u, Pm4::IT_NOP, Pm4::R_ZERO));
       stream.insert(stream.end(), words.begin(), words.end());
       stream.insert(stream.end(), m_rows.begin(), m_rows.end());
+      for (const auto &range: m_ranges) {
+        stream.insert(stream.end(), {range.first_index, range.index_count, static_cast<u32>(range.base_vertex),
+                                     range.first_instance, range.instances});
+      }
     }
 
   private:
     KytyGpuDrawGroup m_group{};
     std::vector<u32> m_rows;
+    std::vector<KytyGpuDrawRange> m_ranges;
   };
+
+#include "DrawRangesTests.inc"
 
   // KYTY_DRAW_RUN with vertex input that changes inside one run: draws of one structure (programs,
   // registers, no T# or S#) whose vertex tables, passed in user SGPRs, give each draw another
@@ -61209,7 +61223,14 @@ int main(int argc, char **argv) {
     vulkan.CheckDrawRun(false, true);
     vulkan.CheckDrawRun(true, true);
     vulkan.CheckDrawRunVertexInput();
+    vulkan.CheckDrawRanges(false);
     vulkan.CheckDepthFeedbackKeep();
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--draw-ranges-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-ranges-price") == 0)) {
+    VulkanHarness vulkan;
+    vulkan.CheckDrawRanges(std::strcmp(argv[1], "--draw-ranges-price") == 0);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-run-vertex-input-only") == 0) {

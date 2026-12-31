@@ -13048,6 +13048,35 @@ void TestNewShaderRecompilerVertexStartInstanceSgpr() {
         "start instance SGPR does not read gl_BaseInstance");
 }
 
+// A draw of index ranges: the instance ID counts on from the range's start instance. Every other
+// draw's counts from 0.
+void TestNewShaderRecompilerVertexStartInstanceInId() {
+  using StageInputKind = ShaderRecompiler::IR::StageInputKind;
+
+  const uint32_t shader[] = {
+      EncodeVop1(0x01, 0, 256 + 8), // v_mov_b32 v0, v8
+      EncodeExp0(0x0c, 0xf),
+      EncodeExp1(0, 0, 0, 0), // POS0
+      0xbf810000u,
+  };
+
+  for (const bool in_id : {false, true}) {
+    ShaderVertexInputInfo vertex{};
+    if (in_id) {
+      vertex.start_instance_sgpr = ShaderVertexInputInfo::StartInstanceInId;
+    }
+    auto options = MakeCompileOptions(ShaderType::Vertex);
+    options.input_info.vertex = &vertex;
+    const auto result = RecompileForTest(shader, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    Check(ProgramHasInput(result.program, StageInputKind::InstanceIndex),
+          "vertex shader missing InstanceIndex input");
+    Check(ProgramHasInput(result.program, StageInputKind::BaseInstance) != in_id,
+          "the start instance is taken from an instance ID that counts on from it, or not from one "
+          "that counts from 0");
+  }
+}
+
 void TestNewShaderRecompilerVertexExportUsesInvocationExecMask() {
   const uint32_t shader[] = {
       EncodeSop1(0x04, 126, 129), // s_mov_b64 exec, 1
@@ -15964,6 +15993,12 @@ int main(int argc, char **argv) {
     std::printf("shader_cfg --mesh-indirect-only: ok\n");
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--start-instance-only") == 0) {
+    TestNewShaderRecompilerVertexStartInstanceSgpr();
+    TestNewShaderRecompilerVertexStartInstanceInId();
+    std::printf("shader_cfg --start-instance-only: ok\n");
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--wave-reduction-only") == 0) {
     TestWaveRowReduction();
     std::printf("shader_cfg --wave-reduction-only: ok\n");
@@ -16148,6 +16183,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerZeroInitialRegisterState();
   TestNewShaderRecompilerVertexSystemInputsWithoutMirrors();
   TestNewShaderRecompilerVertexStartInstanceSgpr();
+  TestNewShaderRecompilerVertexStartInstanceInId();
   TestNewShaderRecompilerVertexExportUsesInvocationExecMask();
   TestNewShaderRecompilerPerInvocationMasksWithoutMirrors();
   TestNewShaderRecompilerPerInvocationU64Complement();

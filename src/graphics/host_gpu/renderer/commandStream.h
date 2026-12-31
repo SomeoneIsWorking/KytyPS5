@@ -77,6 +77,7 @@ enum class Op : uint16_t {
 	SetFragmentShadingRate,
 	Draw,
 	DrawIndexed,
+	DrawIndexedRanges,
 	DrawMeshTasks,
 	DrawMeshTasksIndirect,
 	DrawMeshTasksIndirectCount,
@@ -314,6 +315,9 @@ struct DrawIndexedPacket {
 	int32_t  vertex_offset  = 0;
 	uint32_t first_instance = 0;
 };
+struct DrawIndexedRangesPacket { // count vk::DrawIndexedIndirectCommand follow
+	uint32_t count = 0;
+};
 struct Groups3Packet {
 	uint32_t x = 0;
 	uint32_t y = 0;
@@ -483,6 +487,7 @@ uint64_t Scissors(uint32_t count, const vk::Rect2D* scissors);
 uint64_t Value(Op op, uint64_t a, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0, uint64_t e = 0,
                uint64_t f = 0);
 uint64_t Floats(Op op, const float* values, uint32_t count);
+uint64_t DrawIndexedRanges(uint32_t count, const vk::DrawIndexedIndirectCommand* draws);
 uint64_t ColorWriteEnable(uint32_t count, const vk::Bool32* enables);
 uint64_t ClearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue& color,
                          uint32_t count, const vk::ImageSubresourceRange* ranges);
@@ -633,6 +638,7 @@ public:
 			case Op::DrainMarker:
 			case Op::Draw:
 			case Op::DrawIndexed:
+			case Op::DrawIndexedRanges:
 			case Op::DrawMeshTasks:
 			case Op::DrawMeshTasksIndirect:
 			case Op::DrawMeshTasksIndirectCount:
@@ -724,6 +730,8 @@ public:
 	          uint32_t first_instance);
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
 	                 int32_t vertex_offset, uint32_t first_instance);
+	// A vkCmdDrawIndexed for each, as one packet.
+	void drawIndexedRanges(uint32_t count, const vk::DrawIndexedIndirectCommand* draws);
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z);
 	void drawMeshTasksIndirectEXT(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                              uint32_t stride);

@@ -411,6 +411,13 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
 			                 p.first_instance);
 			break;
 		}
+		case Op::DrawIndexedRanges: {
+			const auto& p     = reader.Get<DrawIndexedRangesPacket>();
+			const auto* draws = reader.GetArray<vk::DrawIndexedIndirectCommand>(p.count);
+			check(VerifyHash::DrawIndexedRanges(p.count, draws));
+			exec.drawIndexedRanges(p.count, draws);
+			break;
+		}
 		case Op::DrawMeshTasks: {
 			const auto& p = reader.Get<Groups3Packet>();
 			check(VerifyHash::Value(op, p.x, p.y, p.z));

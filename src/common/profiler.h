@@ -193,6 +193,9 @@ enum class FrameEvent : uint32_t {
 	DrawIndirectFallback,
 	// Later draws that inherited a native indirect draw's instance count and read it back.
 	DrawIndirectInstanceReads,
+	// Index ranges of joined draws (DrawIndexRanges), each such draw being one of DrawIndex.
+	DrawIndexRanges,
+	DrawIndexRangesLeftOut,
 	// Compute dispatches and draws that ran a program with IMAGE_BVH*_INTERSECT_RAY translated
 	// by KYTY_RT_STUB (every ray misses).
 	RtStubDispatches,

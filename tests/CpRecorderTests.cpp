@@ -215,6 +215,9 @@ struct LogExecutor {
 		Push(Op::DrawIndexed,
 		     VerifyHash::Value(Op::DrawIndexed, a, b, c, static_cast<uint32_t>(d), e));
 	}
+	void drawIndexedRanges(uint32_t n, const vk::DrawIndexedIndirectCommand* d) {
+		Push(Op::DrawIndexedRanges, VerifyHash::DrawIndexedRanges(n, d));
+	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) {
 		Push(Op::DrawMeshTasks, VerifyHash::Value(Op::DrawMeshTasks, x, y, z));
 	}
@@ -730,6 +733,16 @@ public:
 				const auto     v = static_cast<int32_t>(U32());
 				e.drawIndexed(a, b, c, v, d);
 				expected.push_back({op, VerifyHash::Value(op, a, b, c, static_cast<uint32_t>(v), d)});
+				break;
+			}
+			case Op::DrawIndexedRanges: {
+				std::vector<vk::DrawIndexedIndirectCommand> draws(n);
+				for (auto& draw: draws) {
+					draw = vk::DrawIndexedIndirectCommand {U32(), U32(), U32(),
+					                                       static_cast<int32_t>(U32()), U32()};
+				}
+				e.drawIndexedRanges(n, draws.data());
+				expected.push_back({op, VerifyHash::DrawIndexedRanges(n, draws.data())});
 				break;
 			}
 			case Op::DrawMeshTasks:

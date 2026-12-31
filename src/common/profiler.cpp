@@ -127,6 +127,8 @@ constexpr std::array<const char*, kFrameEventCount> kFrameEventNames {
     "FrameEvent.DrawIndirectNative.Cumulative",
     "FrameEvent.DrawIndirectFallback.Cumulative",
     "FrameEvent.DrawIndirectInstanceReads.Cumulative",
+    "FrameEvent.DrawIndexRanges.Cumulative",
+    "FrameEvent.DrawIndexRangesLeftOut.Cumulative",
     "FrameEvent.RtStubDispatches.Cumulative",
     "FrameEvent.RtStubDraws.Cumulative",
     "FrameEvent.GpuTimingDropped.Cumulative",

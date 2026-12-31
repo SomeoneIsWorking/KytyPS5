@@ -1252,6 +1252,19 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		                                               : IR::U32(IR::Value(0u));
 		entry_ir.SetExecLo(initial_lo);
 		entry_ir.SetExecHi(initial_hi);
+		// StartInstanceInId: the host's start instance is the range's behind that of the user data,
+		// from which the instance ID counts.
+		const bool start_instance_in_id =
+		    options.input_info.vertex != nullptr &&
+		    (options.stage == ShaderType::Vertex || options.stage == ShaderType::Mesh) &&
+		    options.input_info.vertex->start_instance_sgpr ==
+		        ShaderVertexInputInfo::StartInstanceInId;
+		const auto guest_start = [&] {
+			return result.info.instance_offset_sgpr >= 0
+			           ? entry_ir.GetScalarReg(
+			                 static_cast<IR::ScalarReg>(result.info.instance_offset_sgpr))
+					   : IR::U32(IR::Value(0u));
+		};
 		if (options.stage == ShaderType::Compute) {
 			const auto* cs = options.input_info.compute;
 			const auto  thread_ids =
@@ -1383,8 +1396,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 			                      entry_ir.IAdd(draw(1), entry_ir.Select(indexed, index, input_vertex)));
 			// The instance ID counts from 0; the start instance is the draw's.
-			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
-			                      builtin(IR::StageInputKind::WorkgroupId, 1));
+			const auto instance = builtin(IR::StageInputKind::WorkgroupId, 1);
+			entry_ir.SetVectorReg(
+			    static_cast<IR::VectorReg>(8),
+			    start_instance_in_id
+			        ? entry_ir.ISub(entry_ir.IAdd(instance, draw(2)), guest_start())
+					: instance);
 			if (options.input_info.vertex != nullptr && options.input_info.vertex->start_instance_sgpr >= 0) {
 				entry_ir.SetScalarReg(
 				    static_cast<IR::ScalarReg>(options.input_info.vertex->start_instance_sgpr), draw(2));
@@ -1487,7 +1504,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 			                      builtin(IR::StageInputKind::VertexIndex));
 			// The instance ID counts from 0; the start instance is Vulkan's base instance.
-			const auto base_instance = builtin(IR::StageInputKind::BaseInstance);
+			const auto base_instance =
+			    start_instance_in_id ? guest_start() : builtin(IR::StageInputKind::BaseInstance);
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
 			                      entry_ir.ISub(builtin(IR::StageInputKind::InstanceIndex), base_instance));
 			if (options.input_info.vertex != nullptr && options.input_info.vertex->start_instance_sgpr >= 0) {

@@ -1296,7 +1296,10 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	// The GS user SGPRs start at s8: one the shader receives may hold the draw's start instance.
 	const auto start_instance = regs.start_instance_user_sgpr;
 	const int32_t start_instance_sgpr =
-	    start_instance >= 0 && static_cast<uint32_t>(start_instance) < regs.gs_regs.rsrc2.user_sgpr
+	    start_instance == HW::VertexShaderInfo::StartInstanceInId
+	        ? ShaderVertexInputInfo::StartInstanceInId
+	    : start_instance >= 0 &&
+	            static_cast<uint32_t>(start_instance) < regs.gs_regs.rsrc2.user_sgpr
 	        ? 8 + start_instance
 	        : -1;
 	if (!merged && !native_ngg) {

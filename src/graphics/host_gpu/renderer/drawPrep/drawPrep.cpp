@@ -1003,6 +1003,7 @@ struct Engine::Slot {
 	DrawKind         kind      = DrawKind::Index;
 	uint64_t         submit_id = 0;
 	DrawIndexArgs    index_args {};
+	std::vector<KytyGpuDrawRange> index_ranges; // those of index_args
 	DrawAutoArgs     auto_args {};
 	DispatchArgs     dispatch_args {}; // DrawKind::Dispatch (KYTY_DRAW_PREP_DISPATCH)
 	RegisterSnapshot registers;
@@ -1326,6 +1327,10 @@ void Engine::FillSlot(Slot& slot, uint64_t submit_id, const DrawIndexArgs* index
 	if (index_args != nullptr) {
 		slot.kind       = DrawKind::Index;
 		slot.index_args = *index_args;
+		if (!index_args->ranges.empty()) {
+			slot.index_ranges.assign(index_args->ranges.begin(), index_args->ranges.end());
+			slot.index_args.ranges = slot.index_ranges;
+		}
 		count           = index_args->index_count;
 		instances       = index_args->instance_count;
 	} else {

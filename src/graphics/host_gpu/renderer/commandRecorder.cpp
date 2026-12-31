@@ -537,6 +537,12 @@ struct CommandRecorder::NativeExecutor {
 		command.drawIndexed(index_count, instance_count, first_index, vertex_offset,
 		                    first_instance);
 	}
+	void drawIndexedRanges(uint32_t count, const vk::DrawIndexedIndirectCommand* draws) {
+		for (const auto& draw: std::span(draws, count)) {
+			command.drawIndexed(draw.indexCount, draw.instanceCount, draw.firstIndex,
+			                    draw.vertexOffset, draw.firstInstance);
+		}
+	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) { command.drawMeshTasksEXT(x, y, z); }
 	void drawMeshTasksIndirectEXT(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                              uint32_t stride) {

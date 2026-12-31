@@ -1768,11 +1768,21 @@ void TestDrawGroupClassification() {
 	Check(classify([](Group& group) { group.flags = KYTY_GPU_DRAW_GROUP_INDIRECT; }) ==
 	          PacketClass::Fence,
 	      "a group of indirect draws is a fence");
+	// What is left of the packet after one row is no whole number of ranges, after two it is none.
+	Check(classify([](Group& group) { group.version = KYTY_GPU_DRAW_GROUP_VERSION_RANGES; }) ==
+	          PacketClass::Draw,
+	      "a draw group with a table of ranges is a draw");
 	const auto skipped = [&](auto&& change, const char* what, uint32_t missing = 0) {
 		Check(classify(change, missing) == PacketClass::WindowSafe, what);
 	};
 	skipped([](Group& group) { group.magic++; }, "another NOP is skipped");
-	skipped([](Group& group) { group.version++; }, "a group of another version is skipped");
+	skipped([](Group& group) { group.version = KYTY_GPU_DRAW_GROUP_VERSION_RANGES + 1; }, "a group of another version is skipped");
+	skipped(
+	    [](Group& group) {
+		    group.version = KYTY_GPU_DRAW_GROUP_VERSION_RANGES;
+		    group.draws   = 1;
+	    },
+	    "a group with a part of a range is skipped");
 	skipped([](Group& group) { group.draws = 3; }, "a group longer than its packet is skipped");
 	skipped([](Group& group) { group.stages = 5; }, "a group of too many stages is skipped");
 	skipped([](Group& group) { group.stage[0].first_register = Pm4::SPI_SHADER_USER_DATA_GS_31; },

@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "hybrid/kytyGpuDrawPacket.h"
 
 #include <atomic>
 #include <cstdint>
@@ -172,7 +173,10 @@ public:
 	}
 	void SetNumInstances(uint32_t num_instances);
 	void DrawIndex(DrawIndexArgs args);
+	[[nodiscard]] uint64_t IndexBytes() const;
 	void DrawIndexOffset(uint32_t index_offset, uint32_t index_count);
+	// One draw of `count` KytyGpuDrawRange, which begin at `words`.
+	void DrawIndexRanges(const uint32_t* words, uint32_t count);
 	void DrawIndexAuto(DrawAutoArgs args);
 	// GET_LOD_STATS: the packet's 4 body dwords (the report, or its KYTY_LOD_STATS_MODE fallback).
 	void GetLodStats(const uint32_t* body);
@@ -342,8 +346,8 @@ private:
 	// Speculative front: the op's CP write is noted (bytes the parse must not read before it
 	// executes); a lockstep op stops the parse (suspended).
 	CpSeq::Result SubmitPrefetch(CpSeq::OpKind kind, const void* payload);
-	template <typename Op>
-	void               PrefetchDraw(const Op& op);
+	template <typename Op, typename Args>
+	void               PrefetchDraw(const Op& op, Args args);
 	[[nodiscard]] bool CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cursor);
 	[[nodiscard]] bool ReadGuestForPrefetch(uint64_t address, uint64_t size, void* dst);
 	[[nodiscard]] bool PrefetchOverlaps(uint64_t begin, uint64_t end) const;
@@ -354,7 +358,8 @@ private:
 	CpSeq::Result ExecLockstepRead(const CpSeq::LockstepReadOp& op);
 	// The back: executes one op with today's code (the direct path's bodies).
 	CpSeq::Result ExecuteOp(CpSeq::OpKind kind, const void* payload, const void* data);
-	void          ExecDrawIndex(const CpSeq::DrawIndexOp& op);
+	// `ranges`: the op's inline data.
+	void          ExecDrawIndex(const CpSeq::DrawIndexOp& op, const void* ranges = nullptr);
 	void          ExecDrawAuto(const CpSeq::DrawAutoOp& op);
 	void          ExecDrawIndirect(const CpSeq::DrawIndirectOp& op);
 	void          ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op);
@@ -462,6 +467,7 @@ private:
 	HW::UserSgprType m_user_data_marker                 = HW::UserSgprType::Unknown;
 	uint32_t         m_index_type_and_size              = 0;
 	uint32_t         m_index_buffer_size                = 0;
+	std::vector<KytyGpuDrawRange> m_draw_ranges; // DrawIndexRanges
 	uint64_t         m_index_base_addr                  = 0;
 	uint64_t         m_draw_indirect_args_base_addr     = 0;
 	// Draw SET_BASE packets parsed and the stream of the last one, for IndirectDrawOp's fatal.

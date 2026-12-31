@@ -92,6 +92,9 @@ struct MeshDrawSegment {
 	uint32_t first;
 	uint32_t count;
 	uint32_t groups;
+	int32_t  vertex_offset;
+	uint32_t first_instance;
+	uint32_t instances;
 };
 
 // Instances one mesh dispatch of `groups` workgroups per instance can carry: instances go in Y,
@@ -119,14 +122,15 @@ static void SplitMeshRestartIndices(uint64_t address, uint32_t count, uint32_t e
                                     uint32_t marker, const ShaderMeshInputInfo& mesh,
                                     std::vector<MeshDrawSegment>& segments) {
 	EXIT_IF(address == 0 || (element_size != 1 && element_size != 2 && element_size != 4));
-	segments.clear();
+	const auto                added_from = segments.size();
 	std::array<uint8_t, 4096> bytes;
 	uint32_t start = 0;
 	uint64_t markers = 0;
 	const auto add = [&](uint32_t end) {
 		const auto primitives = mesh.InputPrimitiveCount(end - start);
-		if (primitives != 0) segments.push_back({start, end - start,
-		    (primitives - 1u) / mesh.primitives_per_group + 1u});
+		if (primitives != 0)
+			segments.push_back(
+			    {start, end - start, (primitives - 1u) / mesh.primitives_per_group + 1u, 0, 0, 0});
 	};
 	for (uint32_t base = 0; base < count;) {
 		const auto chunk = std::min<uint32_t>(count - base, bytes.size() / element_size);
@@ -149,7 +153,8 @@ static void SplitMeshRestartIndices(uint64_t address, uint32_t count, uint32_t e
 	}
 	add(count);
 	Profiler::CountFrameEvent(Profiler::FrameEvent::MeshRestartMarkers, markers);
-	Profiler::CountFrameEvent(Profiler::FrameEvent::MeshRestartSegments, segments.size());
+	Profiler::CountFrameEvent(Profiler::FrameEvent::MeshRestartSegments,
+	                          segments.size() - added_from);
 }
 std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 	                                           const ShaderVertexInputInfo& vs_input_info) {
@@ -1291,6 +1296,8 @@ struct DrawEmitInfo {
 	int32_t  vertex_offset = 0;
 	uint32_t first_vertex  = 0;
 	uint32_t first_instance = 0;
+	// Not empty: the draw draws these, and what else is here is in them.
+	std::span<const vk::DrawIndexedIndirectCommand> ranges {};
 	// Non-null: counts and offsets are GPU data in these records, emitted with
 	// vkCmdDraw*Indirect*; the fields above are unused.
 	const DrawIndirectSource* indirect = nullptr;
@@ -3606,7 +3613,10 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, const CommandSink& vk
 		case Prospero::PrimitiveType::kPolygon:
 		case Prospero::PrimitiveType::kRectListLegacy:
 		case Prospero::PrimitiveType::kPatch:
-			if (draw.IsIndexed()) {
+			if (!emit.ranges.empty()) {
+				vk_buffer.drawIndexedRanges(static_cast<uint32_t>(emit.ranges.size()),
+				                            emit.ranges.data());
+			} else if (draw.IsIndexed()) {
 				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, emit.vertex_offset,
 				                      emit.first_instance);
 			} else {
@@ -3615,6 +3625,16 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, const CommandSink& vk
 			}
 			break;
 		case Prospero::PrimitiveType::kQuadListLegacy:
+			if (!emit.ranges.empty()) {
+				for (const auto& range: emit.ranges) {
+					EXIT_NOT_IMPLEMENTED((range.indexCount & 0x3u) != 0);
+					for (uint32_t i = 0; i < range.indexCount; i += 4) {
+						vk_buffer.drawIndexed(4, range.instanceCount, range.firstIndex + i,
+						                      range.vertexOffset, range.firstInstance);
+					}
+				}
+				break;
+			}
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
 			for (uint32_t i = 0; i < draw.index_count; i += 4) {
 				if (draw.IsIndexed()) {
@@ -3994,6 +4014,11 @@ static CommitStats::DrawShape MakeCommitShape(
 	words.Add(static_cast<uint32_t>(emit.vertex_offset));
 	words.Add(emit.first_vertex);
 	words.Add(emit.first_instance);
+	for (const auto& range: emit.ranges) {
+		words.Add(range.firstIndex);
+		words.Add(range.indexCount);
+		words.Add(static_cast<uint32_t>(range.vertexOffset));
+	}
 	words.Add(index_source.address);
 	shape.bind_input = words.Finish();
 	words.Add(shape.pipeline);
@@ -4118,7 +4143,6 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    state.programs);
 	}
 	const bool mesh_active = state.vertex_info[0].stage.program->stage == ShaderType::Mesh;
-	uint32_t   mesh_groups = 0;
 	// Reused per thread (draws run on the GPU thread under the render mutex).
 	static thread_local std::vector<MeshDrawSegment> mesh_segments;
 	mesh_segments.clear();
@@ -4141,19 +4165,44 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (mesh_active && !mesh_indirect) {
 		const auto& mesh = state.vertex_info[0].mesh;
-		const auto primitives = mesh.InputPrimitiveCount(draw.index_count);
-		if (primitives == 0 || draw.instance_count == 0) {
+		if (draw.instance_count == 0) {
 			return;
 		}
-		mesh_groups        = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (primitive_restart_enable && draw.IsIndexed() && MeshRestartEnabled()) {
-			const auto mask = UINT32_MAX >> ((4u - index_source.guest_element_size) * 8u);
-			SplitMeshRestartIndices(index_source.address, draw.index_count,
-			    index_source.guest_element_size, buffer.GetRegisters().GetPrimitiveResetIndex() & mask, mesh,
-			    mesh_segments);
-			if (mesh_segments.empty()) return;
-		} else {
-			mesh_segments.push_back({0, draw.index_count, mesh_groups});
+		const auto add_segments = [&](uint32_t first, uint32_t count, int32_t vertex_offset,
+		                              uint32_t first_instance, uint32_t instances) {
+			const auto primitives = mesh.InputPrimitiveCount(count);
+			if (primitives == 0) {
+				return;
+			}
+			if (primitive_restart_enable && draw.IsIndexed() && MeshRestartEnabled()) {
+				const auto mask  = UINT32_MAX >> ((4u - index_source.guest_element_size) * 8u);
+				const auto added = mesh_segments.size();
+				SplitMeshRestartIndices(
+				    index_source.address + uint64_t {first} * index_source.guest_element_size,
+				    count, index_source.guest_element_size,
+				    buffer.GetRegisters().GetPrimitiveResetIndex() & mask, mesh, mesh_segments);
+				for (auto& segment: std::span(mesh_segments).subspan(added)) {
+					segment.first += first;
+					segment.vertex_offset  = vertex_offset;
+					segment.first_instance = first_instance;
+					segment.instances      = instances;
+				}
+			} else {
+				mesh_segments.push_back({first, count,
+				                         (primitives - 1u) / mesh.primitives_per_group + 1u,
+				                         vertex_offset, first_instance, instances});
+			}
+		};
+		if (emit.ranges.empty()) {
+			add_segments(0, draw.index_count, emit.vertex_offset, emit.first_instance,
+			             draw.instance_count);
+		}
+		for (const auto& range: emit.ranges) {
+			add_segments(range.firstIndex, range.indexCount, range.vertexOffset,
+			             range.firstInstance, range.instanceCount);
+		}
+		if (mesh_segments.empty()) {
+			return;
 		}
 		const auto& limits = m_context.GetGraphics().mesh_shader_properties;
 		uint64_t total_groups = 0;
@@ -4868,21 +4917,23 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			     first_group += groups_per_dispatch) {
 				const auto groups = std::min(groups_per_dispatch, segment.groups - first_group);
 				const auto instances_per_dispatch = MeshInstancesPerDispatch(groups, limits);
-				for (uint32_t base = 0; base < draw.instance_count; base += instances_per_dispatch) {
-					const uint32_t draw_data[] {
-					    segment.count,
-					    draw.IsIndexed() ? static_cast<uint32_t>(emit.vertex_offset) : emit.first_vertex,
-					    emit.first_instance + base, index_source.guest_element_size,
-					    static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32u),
-					    first_group};
+				for (uint32_t base = 0; base < segment.instances; base += instances_per_dispatch) {
+					const uint32_t draw_data[] {segment.count,
+					                            draw.IsIndexed()
+					                                ? static_cast<uint32_t>(segment.vertex_offset)
+													: emit.first_vertex,
+					                            segment.first_instance + base,
+					                            index_source.guest_element_size,
+					                            static_cast<uint32_t>(address),
+					                            static_cast<uint32_t>(address >> 32u),
+					                            first_group};
 					static_assert(std::size(draw_data) ==
 					              ShaderRecompiler::IR::PushData::MeshDrawDwords(true));
 					vk_buffer.pushConstants(pipeline.pipeline_layout,
 					    vk::ShaderStageFlagBits::eMeshEXT | vk::ShaderStageFlagBits::eFragment,
 					    0, mesh_draw_dwords * sizeof(uint32_t), draw_data);
-					vk_buffer.drawMeshTasksEXT(groups,
-					                           std::min(instances_per_dispatch, draw.instance_count - base),
-					                           1);
+					vk_buffer.drawMeshTasksEXT(
+					    groups, std::min(instances_per_dispatch, segment.instances - base), 1);
 				}
 			}
 		}
@@ -5184,7 +5235,10 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	BeginDrawRun();
 	CommitStats::StepMark(CommitStats::Step::BeginRun);
 	if (args.index_count == 0 || args.instance_count == 0 ||
-	    IsAbsurdDraw(args.index_count, args.instance_count, "DrawIndex")) {
+	    (args.ranges.empty() && IsAbsurdDraw(args.index_count, args.instance_count, "DrawIndex")) ||
+	    std::ranges::any_of(args.ranges, [](const auto& range) {
+		    return IsAbsurdDraw(range.index_count, range.instances, "range of DrawIndex");
+	    })) {
 		return;
 	}
 
@@ -5286,6 +5340,15 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	DrawEmitInfo emit {};
 	emit.vertex_offset  = vertex_offset + args.base_vertex;
 	emit.first_instance = instance_offset;
+	if (!args.ranges.empty()) {
+		m_draw_ranges.clear();
+		for (const auto& range: args.ranges) {
+			m_draw_ranges.emplace_back(range.index_count, range.instances, range.first_index,
+			                           emit.vertex_offset + range.base_vertex,
+			                           emit.first_instance + range.first_instance);
+		}
+		emit.ranges = m_draw_ranges;
+	}
 
 	CommitStats::StepMark(CommitStats::Step::Restart);
 	ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source,

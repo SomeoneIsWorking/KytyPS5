@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/pipeline/textureSetCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "hybrid/kytyGpuDrawPacket.h"
 
 #include <array>
 #include <memory>
@@ -95,6 +96,9 @@ struct DrawIndexArgs {
 	uint32_t         first_instance             = 0;
 	DrawOffsetSource offset_source              = DrawOffsetSource::DrawState;
 	uint32_t         render_target_slice_offset = 0;
+	// Draws these parts of the indices in one draw, not all of them; first_index counts from
+	// index_addr. instance_count is that of the last instance any of them draws.
+	std::span<const KytyGpuDrawRange> ranges {};
 };
 
 // GPU-resident draw arguments for vkCmdDraw*Indirect*. Guest DrawIndexedIndirect (20 bytes) and
@@ -879,6 +883,16 @@ public:
 			                              first_instance);
 		}
 	}
+	void drawIndexedRanges(uint32_t count, const vk::DrawIndexedIndirectCommand* draws) const {
+		if (m_owner->Encoding()) {
+			m_owner->m_encoder->drawIndexedRanges(count, draws);
+			return;
+		}
+		for (const auto& draw: std::span(draws, count)) {
+			m_owner->m_buffer.drawIndexed(draw.indexCount, draw.instanceCount, draw.firstIndex,
+			                              draw.vertexOffset, draw.firstInstance);
+		}
+	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->drawMeshTasksEXT(x, y, z);
@@ -1255,6 +1269,7 @@ private:
 
 	RenderContext&                        m_context;
 	GraphicsBindings                     m_graphics_bindings;
+	std::vector<vk::DrawIndexedIndirectCommand> m_draw_ranges; // DrawEmitInfo::ranges of this draw
 	PreparedBindings                     m_compute_bindings;
 	// Reused by every draw (all draws hold the render mutex); DrawRenderState::Reset restores
 	// only what the previous draw changed. Owns the draw's per-stage program preparation.

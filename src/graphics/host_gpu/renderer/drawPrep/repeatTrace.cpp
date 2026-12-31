@@ -988,6 +988,13 @@ void HashDraw(const DrawPrep::RegisterSnapshot& registers, const DrawIndexArgs* 
 			w.U64(record.index_addr);
 			w.U32(static_cast<uint32_t>(index_args->base_vertex));
 			w.U32(index_args->first_instance);
+			for (const auto& range: index_args->ranges) {
+				w.U32(range.first_index);
+				w.U32(range.index_count);
+				w.U32(static_cast<uint32_t>(range.base_vertex));
+				w.U32(range.first_instance);
+				w.U32(range.instances);
+			}
 		} else if (auto_args != nullptr) {
 			w.U32(auto_args->first_vertex);
 			w.U32(auto_args->first_instance);

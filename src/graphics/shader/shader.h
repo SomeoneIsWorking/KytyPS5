@@ -171,6 +171,8 @@ struct ShaderVertexInputInfo {
 	// The user SGPR (s8 + GS user data index) holding the draw's start instance, which an indirect draw
 	// has the CP write; -1: the user data value.
 	int32_t                 start_instance_sgpr = -1;
+	// In its place: the draws' instance IDs count on from the start instance.
+	static constexpr int32_t StartInstanceInId = -2;
 	// PS flat/smooth groups may relocate a shared parameter to a spare location.
 	// Only mask-selected source entries are meaningful (including in cache keys).
 	// Last: journals and pipeline lists store the fields before them (ShaderStoredInputInfoSize).

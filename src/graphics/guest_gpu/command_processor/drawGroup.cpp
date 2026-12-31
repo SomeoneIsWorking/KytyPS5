@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/command_processor/drawGroup.h"
 
+#include "common/logging/log.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 
@@ -39,6 +40,18 @@ void DrawGroup::Draw(CommandProcessor& cp) const {
 		if ((row.sets & KYTY_GPU_DRAW_ARGUMENTS) != 0) {
 			cp.SetDrawIndirectArgsBaseAddress(row.arguments[0] |
 			                                  (static_cast<uint64_t>(row.arguments[1]) << 32u));
+		}
+		if ((row.sets & KYTY_GPU_DRAW_RANGES) != 0) {
+			const uint32_t first = row.draw[1];
+			const uint32_t count = row.draw[2];
+			if (Indirect() || first > m_range_count || count > m_range_count - first) {
+				LOGF_COLOR(Log::Color::Red, "DrawGroup: ranges %u+%u of %u, the draw is left out\n",
+				           first, count, m_range_count);
+				continue;
+			}
+			cp.GetShCtx().SetStartInstanceUserSgpr(HW::VertexShaderInfo::StartInstanceInId);
+			cp.DrawIndexRanges(m_ranges + size_t {first} * RangeWords, count);
+			continue;
 		}
 		constexpr uint32_t length = 5;
 		(void)g_cp_op_func[opcode](cp, KYTY_PM4(length, opcode, 0u), row.draw, length, length);

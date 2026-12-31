@@ -615,6 +615,8 @@ struct VertexShaderInfo {
 	// The GS user SGPR the CP writes the draw's start instance into: an indirect draw's
 	// START_INST_LOC (-1: none).
 	int32_t start_instance_user_sgpr = -1;
+	// In its place: the instance ID itself counts on from the start instance (KytyGpuDrawRange).
+	static constexpr int32_t StartInstanceInId = -2;
 };
 
 struct PixelShaderInfo {

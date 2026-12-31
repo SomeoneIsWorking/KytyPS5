@@ -281,6 +281,19 @@ whose rows each set their registers and go through the handler of the draw packe
 registers, as with any draw, so it keeps, continues and falls back by the rules above. A packet of direct draws is a draw to the
 preparation window, one of indirect draws a fence; one of another version is skipped as a NOP.
 
+A row of a version 2 packet may be one draw of many ranges of the index buffer (`KYTY_GPU_DRAW_RANGES`), each with a base vertex and
+instances of its own. It is resolved, prepared and counted as one draw (`FrameEvent.DrawIndexRanges` counts its ranges) whose indices are
+the part of the buffer that holds them all, and recorded as one packet with a `vkCmdDrawIndexed` for each range. A range past the end of
+the index buffer is left out and logged, the others are drawn. The sender asks `KytyGpuDrawPacketNewestVersion` first; a renderer
+without it reads version 1 only.
+
+The vertex shader of such a draw finds a range's own data by its instance ID, which counts on from the range's first instance
+(`ShaderVertexInputInfo::StartInstanceInId`, a variant of the shader for these draws only). The instance ID of every other draw counts from
+0. A start instance other than 0 reaches a shader in two ways, both unchanged: an indirect draw's goes into the user register its packet
+names (`start_instance_sgpr`), and a shader with its fetch shader built in may take one from its user data (`instance_offset_sgpr`).
+
+- Test: `shader_recompiler_compute_tests --draw-ranges-only`; `--draw-ranges-price` prints what a range costs beside a draw.
+
 - The "DrawResolve adoption" line counts the reads kept.
 - `KYTY_DRAW_RESOLVE_VERIFY=1|exit` looks every kept read up again and compares. Two copies into the stream ring may differ and
   count as raced.

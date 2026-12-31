@@ -17,6 +17,9 @@ extern "C" {
 
 #define KYTY_GPU_DRAW_GROUP_MAGIC   0x47524441u /* "ADRG" */
 #define KYTY_GPU_DRAW_GROUP_VERSION 1u
+/* As version 1, with a table of KytyGpuDrawRange after the rows; its length is what the packet has
+ * left. */
+#define KYTY_GPU_DRAW_GROUP_VERSION_RANGES 2u
 #define KYTY_GPU_DRAW_GROUP_STAGES  4u
 #define KYTY_GPU_DRAW_NO_TABLE      0xffu
 
@@ -60,7 +63,20 @@ enum { /* registers a row sets; the field of one that it does not set is 0 */
 	KYTY_GPU_DRAW_INDEX_COUNT  = 8u,
 	KYTY_GPU_DRAW_INDEX_TYPE   = 16u,
 	KYTY_GPU_DRAW_ARGUMENTS    = 32u,
+	/* Not a register: the draw is of draw[2] ranges, from number draw[1] of the table on. */
+	KYTY_GPU_DRAW_RANGES       = 64u,
 };
+
+/* A part of the index buffer bound to the draw. One that reaches past the buffer is not drawn. */
+typedef struct KytyGpuDrawRange {
+	uint32_t first_index;
+	uint32_t index_count;
+	int32_t  base_vertex; /* added to first_vertex */
+	/* The instances it draws, in place of the row's. The vertex shader counts them from
+	 * first_instance, not from 0. */
+	uint32_t first_instance;
+	uint32_t instances;
+} KytyGpuDrawRange;
 
 /* The user data of the stages follows, in their order. */
 typedef struct KytyGpuDrawRow {
@@ -77,6 +93,10 @@ typedef struct KytyGpuDrawRow {
 /* The packet version the renderer reads. A renderer without this function reads none: the draws have
  * to be written as register packets. */
 __attribute__((visibility("default"))) uint32_t KytyGpuDrawPacketVersion(void);
+
+/* The newest packet version the renderer reads beside that one. A renderer without this function reads
+ * no ranges. */
+__attribute__((visibility("default"))) uint32_t KytyGpuDrawPacketNewestVersion(void);
 
 #ifdef __cplusplus
 }

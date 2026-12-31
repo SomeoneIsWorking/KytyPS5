@@ -2554,7 +2554,7 @@ CpSeq::Result CommandProcessor::ExecPredication(const CpSeq::PredicationOp& payl
 }
 
 // The DrawIndexArgs / DrawAutoArgs of a draw op (what the direct path passes to the executor).
-static DrawIndexArgs DrawArgsOf(const CpSeq::DrawIndexOp& op) {
+static DrawIndexArgs DrawArgsOf(const CpSeq::DrawIndexOp& op, const void* ranges) {
 	DrawIndexArgs args;
 	args.index_count                = op.index_count;
 	args.index_addr                 = reinterpret_cast<const void*>(op.index_addr);
@@ -2564,6 +2564,7 @@ static DrawIndexArgs DrawArgsOf(const CpSeq::DrawIndexOp& op) {
 	args.first_instance             = op.first_instance;
 	args.offset_source              = static_cast<DrawOffsetSource>(op.offset_source);
 	args.render_target_slice_offset = op.render_target_slice_offset;
+	args.ranges = {static_cast<const KytyGpuDrawRange*>(ranges), op.range_count};
 	return args;
 }
 
@@ -2617,6 +2618,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	op.first_instance             = args.first_instance;
 	op.render_target_slice_offset = args.render_target_slice_offset;
 	op.offset_source              = static_cast<uint32_t>(args.offset_source);
+	op.range_count                = static_cast<uint32_t>(args.ranges.size());
 	if (args.instance_count == 0) {
 		if (m_front_mode != FrontMode::Direct && m_front_instances_known) {
 			op.instance_count = m_front_num_instances;
@@ -2625,7 +2627,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		}
 	}
 	if (m_front_mode == FrontMode::Prefetch) {
-		PrefetchDraw(op);
+		PrefetchDraw(op, DrawArgsOf(op, args.ranges.data()));
 		return;
 	}
 	if (m_front_mode == FrontMode::Thread) {
@@ -2634,7 +2636,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		const auto draw_op = m_ops->Emitted();
 		if (!adopted) {
 			AttachDrawRegisters(
-			    op, DrawArgsOf(op), m_draw_prep.get(), m_ctx, m_ucfg, m_sh_ctx,
+			    op, DrawArgsOf(op, args.ranges.data()), m_draw_prep.get(), m_ctx, m_ucfg, m_sh_ctx,
 			    [this] { return WaitForWindowSpace(); }, [this] { return TakeSnapshot(); });
 		}
 		if ((op.flags & CpSeq::DrawFlagPublished) != 0) {
@@ -2644,11 +2646,11 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 			}
 		}
 	}
-	(void)Submit(op);
+	(void)Submit(op, args.ranges.data(), static_cast<uint32_t>(args.ranges.size_bytes()));
 }
 
-void CommandProcessor::ExecDrawIndex(const CpSeq::DrawIndexOp& op) {
-	auto args = DrawArgsOf(op);
+void CommandProcessor::ExecDrawIndex(const CpSeq::DrawIndexOp& op, const void* ranges) {
+	auto args = DrawArgsOf(op, ranges);
 	if ((op.flags & CpSeq::DrawFlagInheritInstances) != 0) {
 		if (!m_pending_num_instances.empty()) {
 			// The inherited count may be GPU data an earlier (pending) draw writes.
@@ -2688,19 +2690,66 @@ void CommandProcessor::ExecDrawIndex(const CpSeq::DrawIndexOp& op) {
 	MaybeYieldSlice();
 }
 
-void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_count) {
-	uint64_t index_size = 0;
+uint64_t CommandProcessor::IndexBytes() const {
 	switch (m_index_type_and_size) {
-		case 0: index_size = 2; break;
-		case 1: index_size = 4; break;
-		case 2: index_size = 1; break;
+		case 0: return 2;
+		case 1: return 4;
+		case 2: return 1;
 		default: EXIT("unknown index_type_and_size: %u\n", m_index_type_and_size);
 	}
+	return 0;
+}
 
+void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_count) {
 	auto* index_addr = reinterpret_cast<const void*>(
-	    m_index_base_addr + static_cast<uint64_t>(index_offset) * index_size);
+	    m_index_base_addr + static_cast<uint64_t>(index_offset) * IndexBytes());
 
 	DrawIndex({.index_count = index_count, .index_addr = index_addr});
+}
+
+void CommandProcessor::DrawIndexRanges(const uint32_t* words, uint32_t count) {
+	// The draw's indices are the part of the buffer that holds all ranges, which count from there.
+	uint32_t begin = UINT32_MAX;
+	uint32_t end   = 0;
+	m_draw_ranges.resize(count);
+	std::memcpy(m_draw_ranges.data(), words, size_t {count} * sizeof(KytyGpuDrawRange));
+	uint32_t instances = 0;
+	uint64_t left_out  = 0;
+	std::erase_if(m_draw_ranges, [&](const KytyGpuDrawRange& range) {
+		if (range.first_index > m_index_buffer_size ||
+		    range.index_count > m_index_buffer_size - range.first_index) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+				LOGF_COLOR(Log::Color::Red,
+				           "DrawIndexRanges: %u+%u of %u indices, the range is left out\n",
+				           range.first_index, range.index_count, m_index_buffer_size);
+			}
+			left_out++;
+			return true;
+		}
+		if (range.index_count == 0 || range.instances == 0) {
+			return true;
+		}
+		begin     = std::min(begin, range.first_index);
+		end       = std::max(end, range.first_index + range.index_count);
+		instances = std::max(instances, range.first_instance + range.instances);
+		return false;
+	});
+	if (left_out != 0) {
+		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndexRangesLeftOut, left_out);
+	}
+	if (m_draw_ranges.empty()) {
+		return;
+	}
+	for (auto& range: m_draw_ranges) {
+		range.first_index -= begin;
+	}
+	Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndexRanges, m_draw_ranges.size());
+	DrawIndex({.index_count    = end - begin,
+	           .index_addr     = reinterpret_cast<const void*>(m_index_base_addr +
+	                                                           uint64_t {begin} * IndexBytes()),
+	           .instance_count = instances,
+	           .ranges         = m_draw_ranges});
 }
 
 uint32_t CommandProcessor::NumInstances() {
@@ -3305,7 +3354,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 		}
 	}
 	if (m_front_mode == FrontMode::Prefetch) {
-		PrefetchDraw(op);
+		PrefetchDraw(op, DrawArgsOf(op));
 		return;
 	}
 	if (m_front_mode == FrontMode::Thread) {
@@ -4787,7 +4836,9 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 	}
 	CommitStats::StepMark(CommitStats::Step::GapOpHead);
 	switch (kind) {
-		case OpKind::DrawIndex: ExecDrawIndex(*static_cast<const CpSeq::DrawIndexOp*>(payload)); break;
+		case OpKind::DrawIndex:
+			ExecDrawIndex(*static_cast<const CpSeq::DrawIndexOp*>(payload), data);
+			break;
 		case OpKind::DrawAuto: ExecDrawAuto(*static_cast<const CpSeq::DrawAutoOp*>(payload)); break;
 		case OpKind::DrawIndirect:
 			ExecDrawIndirect(*static_cast<const CpSeq::DrawIndirectOp*>(payload));
@@ -5806,8 +5857,8 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
 	return true;
 }
 
-template <typename Op>
-void CommandProcessor::PrefetchDraw(const Op& op) {
+template <typename Op, typename Args>
+void CommandProcessor::PrefetchDraw(const Op& op, Args args) {
 	auto* owner  = m_prefetch_owner;
 	auto* engine = owner != nullptr ? owner->m_draw_prep.get() : nullptr;
 	EXIT_IF(engine == nullptr || !engine->Parallel());
@@ -5819,7 +5870,6 @@ void CommandProcessor::PrefetchDraw(const Op& op) {
 		return;
 	}
 	// The arguments the real parse's publish passes (AttachDrawRegisters).
-	auto args = DrawArgsOf(op);
 	if ((op.flags & CpSeq::DrawFlagInheritInstances) != 0) {
 		args.instance_count = 1;
 	}
@@ -5847,7 +5897,7 @@ void CommandProcessor::PrefetchDraw(const Op& op) {
 #endif
 	}
 	bool published = false;
-	if constexpr (std::is_same_v<decltype(args), DrawIndexArgs>) {
+	if constexpr (std::is_same_v<Args, DrawIndexArgs>) {
 		published = engine->PublishSpeculative(&args, nullptr, m_ctx, m_ucfg, m_sh_ctx,
 		                                       m_adopt_packets, key);
 	} else {

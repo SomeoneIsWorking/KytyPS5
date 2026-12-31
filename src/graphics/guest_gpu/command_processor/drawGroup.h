@@ -31,7 +31,8 @@ public:
 		DrawGroup found;
 		std::memcpy(&found.m_group, body, sizeof(found.m_group));
 		const auto& group = found.m_group;
-		if (group.version != KYTY_GPU_DRAW_GROUP_VERSION || group.draws == 0 ||
+		const bool  ranges = group.version == KYTY_GPU_DRAW_GROUP_VERSION_RANGES;
+		if ((group.version != KYTY_GPU_DRAW_GROUP_VERSION && !ranges) || group.draws == 0 ||
 		    group.stages > KYTY_GPU_DRAW_GROUP_STAGES) {
 			return {};
 		}
@@ -42,11 +43,14 @@ public:
 			}
 			row_words += stage.words;
 		}
-		if (group.row_words != row_words ||
-		    length != 1u + GroupWords + uint32_t {group.draws} * row_words) {
+		const uint32_t rows_end = 1u + GroupWords + uint32_t {group.draws} * row_words;
+		if (group.row_words != row_words || length < rows_end ||
+		    (ranges ? (length - rows_end) % RangeWords != 0 : length != rows_end)) {
 			return {};
 		}
-		found.m_rows = body + GroupWords;
+		found.m_rows        = body + GroupWords;
+		found.m_ranges      = body + rows_end - 1u;
+		found.m_range_count = (length - rows_end) / RangeWords;
 		return found;
 	}
 
@@ -59,6 +63,7 @@ public:
 private:
 	static constexpr uint32_t GroupWords = sizeof(KytyGpuDrawGroup) / sizeof(uint32_t);
 	static constexpr uint32_t RowWords   = sizeof(KytyGpuDrawRow) / sizeof(uint32_t);
+	static constexpr uint32_t RangeWords = sizeof(KytyGpuDrawRange) / sizeof(uint32_t);
 
 	[[nodiscard]] static constexpr bool IsUserData(uint32_t first, uint32_t words) {
 		const auto within = [&](uint32_t begin, uint32_t end) {
@@ -73,7 +78,9 @@ private:
 	}
 
 	KytyGpuDrawGroup m_group {};
-	const uint32_t*  m_rows = nullptr;
+	const uint32_t*  m_rows        = nullptr;
+	const uint32_t*  m_ranges      = nullptr;
+	uint32_t         m_range_count = 0;
 };
 
 } // namespace Libs::Graphics
