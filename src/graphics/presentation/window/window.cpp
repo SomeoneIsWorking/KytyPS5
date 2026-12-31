@@ -19,6 +19,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/fullscreen.h"
+#include "graphics/presentation/window/windowPixels.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowFit.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -432,6 +433,7 @@ void WindowContext::Resize(int new_width, int new_height) {
 	Common::LockGuard lock(mutex);
 	graphic_ctx.screen_width  = static_cast<uint32_t>(new_width);
 	graphic_ctx.screen_height = static_cast<uint32_t>(new_height);
+	WindowPixels::Set({graphic_ctx.screen_width, graphic_ctx.screen_height});
 	minimized.store(false, std::memory_order_release);
 }
 
@@ -1090,6 +1092,7 @@ static void WindowCreate(WindowContext& context) {
 		context.graphic_ctx.screen_width  = static_cast<uint32_t>(pixel_width);
 		context.graphic_ctx.screen_height = static_cast<uint32_t>(pixel_height);
 	}
+	WindowPixels::Set({context.graphic_ctx.screen_width, context.graphic_ctx.screen_height});
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();

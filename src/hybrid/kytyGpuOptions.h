@@ -28,6 +28,10 @@ __attribute__((visibility("default"))) int KytyGpuOptionAvailable(uint32_t optio
  * of that pass; told before the commands of that frame are submitted. 0 when this renderer cannot. */
 __attribute__((visibility("default"))) int KytyGpuUpscaleFrom(uint32_t frame, uint32_t on);
 
+/* Any thread. The window's size in the screen's pixels, whatever the desktop's scaling. 0, and nothing
+ * written, before there is a window. */
+__attribute__((visibility("default"))) int KytyGpuWindowSize(uint32_t* width, uint32_t* height);
+
 /* Called on the window's thread when the player changes an option past KytyGpuSetOption (F11, Alt+Enter,
  * the desktop). One listener; NULL for none. */
 typedef void (*KytyGpuOptionListener)(uint32_t option, uint32_t value);

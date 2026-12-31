@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
 #include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/presentation/window/fullscreen.h"
+#include "graphics/presentation/window/windowPixels.h"
 #include "hybrid/padMotionRelay.h"
 
 #include <atomic>
@@ -64,6 +65,16 @@ extern "C" int KytyGpuUpscaleFrom(uint32_t frame, uint32_t on) {
 	(void)on;
 	return 0;
 #endif
+}
+
+extern "C" int KytyGpuWindowSize(uint32_t* width, uint32_t* height) {
+	const auto size = Libs::Graphics::WindowPixels::Get();
+	if (size.width == 0) {
+		return 0;
+	}
+	*width  = size.width;
+	*height = size.height;
+	return 1;
 }
 
 extern "C" void KytyGpuListenOptions(KytyGpuOptionListener listener) {
