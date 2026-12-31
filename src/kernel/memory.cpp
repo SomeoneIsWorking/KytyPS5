@@ -1459,8 +1459,9 @@ static bool ReadForDrawPrep(Graphics::DrawPrep::Recorder& recorder, uint64_t vad
 
 // KYTY_DRAW_PREP_DIRECT_READS (live, default 1; workers only, the exact predicate path is
 // unchanged): a draw-prep worker's read whose whole 4 KiB page passed the workers' read hint
-// earlier in the same preparation copies straight from the page's host backing bytes, found once
-// per page through the thread's backing mapping records, and checks the backing map generation
+// earlier in the same preparation (a few such pages are remembered) copies straight from the page's
+// host backing bytes, found through the thread's backing mapping records, and checks the backing
+// map generation
 // afterwards (a map change in between redoes the read the usual way). The hint is only a hint:
 // the commit's certificate (logged transitions, then the exact clean predicate or the bytes)
 // decides, as for every worker read, so checking it once per page instead of once per read
@@ -1485,10 +1486,7 @@ static bool DrawPrepHintClean(uint64_t vaddr, uint64_t size) {
 
 static void VerifyDirectRead(uint64_t vaddr, const void* data, uint64_t size) {
 	const auto checks = g_direct_read_checks.fetch_add(1, std::memory_order_relaxed) + 1;
-	std::array<uint8_t, 64> reference {};
-	if (size > reference.size()) {
-		return;
-	}
+	std::array<uint8_t, 4096> reference; // NOLINT(cppcoreguidelines-pro-type-member-init)
 	const auto differs = [&] {
 		return TryReadBacking(vaddr, reference.data(), size) &&
 		       std::memcmp(reference.data(), data, static_cast<size_t>(size)) != 0;
@@ -1514,29 +1512,28 @@ static bool TryReadForDrawPrep(Graphics::DrawPrep::Recorder& recorder, uint64_t 
                                uint64_t size, uint64_t caller) {
 	constexpr uint64_t PageMask = 4095u;
 	const bool direct = !recorder.exact && g_guest_address_space != nullptr && Graphics::DrawPrep::DirectReadsMode() != 0;
-	if (direct && (vaddr >> 12u) == recorder.direct_page && size <= 64u &&
-	    (vaddr & PageMask) + size <= 4096u && !recorder.reads->Failed()) {
-		std::memcpy(data, recorder.direct_host + (vaddr & PageMask), static_cast<size_t>(size));
+	const bool inside = direct && size <= 4096u && (vaddr & PageMask) + size <= 4096u;
+	auto&      known  = recorder.Direct(vaddr >> 12u);
+	if (inside && (vaddr >> 12u) == known.page && !recorder.reads->Failed()) {
+		std::memcpy(data, known.host + (vaddr & PageMask), static_cast<size_t>(size));
 		std::atomic_thread_fence(std::memory_order_acquire);
-		if (GuestAddressSpace::BackingMappingTag(vaddr) == recorder.direct_generation) {
+		if (GuestAddressSpace::BackingMappingTag(vaddr) == known.generation) {
 			if (Graphics::DrawPrep::DirectReadsMode() >= 2) [[unlikely]] {
 				VerifyDirectRead(vaddr, data, size);
 			}
 			return recorder.reads->Record(vaddr, data, size);
 		}
-		recorder.direct_page = UINT64_MAX; // the backing map changed: find the page again
+		known.page = UINT64_MAX; // the backing map changed: find the page again
 	}
 	if (!ReadForDrawPrep(recorder, vaddr, data, size, caller)) {
 		return false;
 	}
-	if (direct && (vaddr & PageMask) + size <= 4096u && (vaddr >> 12u) != recorder.direct_page) {
+	if (inside && (vaddr >> 12u) != known.page) {
 		const auto page       = vaddr & ~PageMask;
 		uint64_t   generation = 0;
 		const auto* host      = g_guest_address_space->BackingAliasCached(page, 4096u, generation);
 		if (host != nullptr && DrawPrepHintClean(page, 4096u)) {
-			recorder.direct_page       = vaddr >> 12u;
-			recorder.direct_host       = host;
-			recorder.direct_generation = generation;
+			known = {vaddr >> 12u, host, generation};
 		}
 	}
 	return recorder.reads->Record(vaddr, data, size);

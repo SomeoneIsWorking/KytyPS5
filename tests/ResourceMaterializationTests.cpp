@@ -4,6 +4,7 @@
 
 #include "common/liveSwitch.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -752,6 +753,142 @@ void TestTraceReplayMatchesWalk() {
   Check(g_probe_memory.strict_failures == 0, "traced refreshes reported failed reads");
 }
 
+// An argument table as the game's shaders load it: several loads through separate handles of the
+// same address, a load from another table in between, words nobody loads (4 to 7), and a constant
+// buffer. User data: 0 and 1 the table, 2 and 3 the other table, 4 to 7 the buffer.
+Libs::Graphics::ShaderRecompiler::IR::ResourcePlan ArgumentTablePlan() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &block = AddValueBlock(program);
+  program.memory_info.push_back({.kind = ResourceKind::ScalarAddress, .planning_only = true});
+  program.memory_info.push_back({.kind = ResourceKind::ScalarBuffer, .planning_only = true});
+
+  auto &srt = block.AppendNewInst(ValueOpcode::GetSrtResource);
+  std::vector<Value> flat;
+  const auto user = [&](uint32_t index) {
+    return Value(
+        &block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(index))}));
+  };
+  const auto load = [&](uint32_t reg, bool buffer, uint32_t first, uint32_t words) {
+    auto &handle =
+        buffer ? block.AppendNewInst(ValueOpcode::GetBufferResource,
+                                     {user(reg), user(reg + 1), user(reg + 2), user(reg + 3)})
+               : block.AppendNewInst(ValueOpcode::GetAddressResource, {user(reg), user(reg + 1)});
+    for (uint32_t i = first; i < first + words; i++) {
+      auto &raw =
+          buffer
+              ? block.AppendNewInst(ValueOpcode::ReadConstBuffer, {Value(&handle), Value(i * 4u)})
+              : block.AppendNewInst(ValueOpcode::LoadAddressU32,
+                                    {Value(&handle), Value(i * 4u), Value(0u), Value(true)});
+      const auto slot = static_cast<uint32_t>(flat.size());
+      raw.SetFlags(MemoryFlags{.index = buffer ? 1u : 0u, .pc = 0x40 + slot * 4u});
+      program.srt_reads.push_back({Value(&raw), slot});
+      flat.push_back(
+          Value(&block.AppendNewInst(ValueOpcode::ReadConst, {Value(&srt), Value(slot)})));
+    }
+  };
+  load(0, false, 20, 16);
+  load(2, false, 0, 4);
+  load(0, false, 0, 4);
+  load(4, true, 0, 6);
+  load(0, false, 8, 12);
+  DescriptorSource source;
+  source.dwords[0] = user(0);
+  source.dwords[1] = source.dwords[2] = source.dwords[3] = Value(0u);
+  source.dword_count = 4;
+  program.descriptor_sources.push_back(source);
+  program.info.buffers.push_back({.source = 0});
+  return ExtractResourcePlan(program);
+}
+
+struct ProbedReads {
+  uint32_t calls = 0;
+  std::vector<uint64_t> words;
+};
+
+bool CountingProbe(void *userdata, uint64_t address, std::span<uint32_t> values) {
+  auto &probed = *static_cast<ProbedReads *>(userdata);
+  probed.calls++;
+  for (size_t i = 0; i < values.size(); i++) {
+    probed.words.push_back(address + i * sizeof(uint32_t));
+  }
+  return CleanProbe(nullptr, address, values);
+}
+
+// A replay takes neighbouring words of a table with one read, gets what the walk gets (also where
+// the table crosses a page and where the buffer ends before its last word), and reads no word the
+// walk does not read: a word between the loads may belong to the GPU and would refuse the draw.
+void TestTraceReadsNeighboursOnce() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  alignas(4096) static std::array<uint32_t, 3072> pages{};
+  for (uint32_t i = 0; i < pages.size(); i++) {
+    pages[i] = i * 2654435761u;
+  }
+  const auto plan = ArgumentTablePlan();
+  struct Case {
+    uint32_t table; // in words
+    uint32_t bytes; // of the constant buffer, whose shader loads 24
+  };
+  constexpr std::array<Case, 4> cases{{{0, 24}, {1000, 24}, {64, 20}, {1016, 20}}};
+  struct Result {
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    ProbedReads probed;
+  };
+  const auto run = [&](const Case &c, Result &result) {
+    const auto low = [&](uint32_t word) {
+      return static_cast<uint32_t>(reinterpret_cast<uint64_t>(&pages[word]));
+    };
+    const auto high = static_cast<uint32_t>(reinterpret_cast<uint64_t>(pages.data()) >> 32u);
+    const std::array<uint32_t, 8> user_data{low(c.table), high, low(2100), high,
+                                            low(2200),    high, c.bytes,   0u};
+    result.probed = {};
+    const SrtRuntime speculative{.user_data = user_data,
+                                 .read_memory = CountingProbe,
+                                 .userdata = &result.probed,
+                                 .read_specialization_memory = CountingProbe,
+                                 .try_read_clean_backing = CountingProbe,
+                                 .share_clean_values = false};
+    Check(MaterializeResources(plan, speculative, result.snapshot, result.specialization),
+          "argument table materialization failed");
+    auto &words = result.probed.words;
+    std::ranges::sort(words);
+    words.erase(std::unique(words.begin(), words.end()), words.end());
+  };
+  g_probe_memory = {};
+  Live::Testing::StageText("KYTY_SRT_TRACE=0\n");
+  Live::OnCpFlip();
+  std::array<Result, cases.size()> walked;
+  for (size_t i = 0; i < cases.size(); i++) {
+    run(cases[i], walked[i]);
+  }
+  Check(walked[2].snapshot.flattened_srt[29] == 0u && walked[0].snapshot.flattened_srt[29] != 0u,
+        "a word past the constant buffer's end did not read 0");
+  Live::Testing::StageText("KYTY_SRT_TRACE=1\n");
+  Live::OnCpFlip();
+  for (uint32_t round = 0; round < 3; round++) {
+    for (size_t i = 0; i < cases.size(); i++) {
+      Result replayed;
+      for (uint32_t repeat = 0; repeat < 4; repeat++) {
+        run(cases[i], replayed);
+        Check(replayed.snapshot.flattened_srt == walked[i].snapshot.flattened_srt &&
+                  replayed.snapshot.buffers == walked[i].snapshot.buffers &&
+                  replayed.specialization == walked[i].specialization,
+              "an argument table read in blocks differs from the walk");
+        Check(replayed.probed.words == walked[i].probed.words,
+              "an argument table read in blocks read other words than the walk");
+      }
+      Check(replayed.probed.calls < walked[i].probed.calls,
+            "neighbouring words of an argument table were not read together");
+    }
+  }
+  Live::Testing::StageText("KYTY_SRT_TRACE=0\n");
+  Live::OnCpFlip();
+}
+
 } // namespace
 
 namespace Common {
@@ -781,6 +918,7 @@ int main() {
   TestSpeculativeRuntimeMatchesSerial();
   TestRecordedPreparationCertifies();
   TestTraceReplayMatchesWalk();
+  TestTraceReadsNeighboursOnce();
   }
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;

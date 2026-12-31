@@ -90,6 +90,7 @@ SrtRuntime CleanRuntime(SrtRuntime runtime);
 
 class SrtWalker;
 struct SrtTrace;
+struct SrtTraceBlock;
 struct SrtTraceCall;
 
 // KYTY_SRT_TRACE (live, 0 | 1 | verify | exit; default 1): replay traces of a plan's resource
@@ -108,8 +109,10 @@ struct SrtTraceCall;
 // refreshes without a failed evaluation are recorded), a select must take the recorded arm, every
 // condition of the active-source walk must have the recorded truth, and the refresh must make the
 // same requests in the same order. A flat read run is replayed as its words, which must lie in the
-// buffer; how the walk batches them (by page ends) does not matter. A guard that does not hold
-// abandons the trace for the rest of the refresh: the walkers' memo was never touched, so
+// buffer; how the walk batches them (by page ends) does not matter. Reads of neighbouring words
+// through the same handle, inside the entries of one request, are replayed as one block
+// (SrtTrace::Compile); a block that cannot be read whole falls back to its entries. A guard that
+// does not hold abandons the trace for the rest of the refresh: the walkers' memo was never touched, so
 // evaluation just continues through them from scratch (reads the replay already made are made
 // again, which only adds identical ranges to a read certificate). A plan keeps up to eight traces
 // (variants, most recently served first): when the first request does not match one, the next is
@@ -151,6 +154,7 @@ public:
 
 private:
 	friend class SrtWalker;
+	friend struct SrtTrace;
 	enum class State : uint8_t { Off, Record, Serve, Passthrough };
 	// Requests: one value (Wide, Operand), or a whole walker operation (FlatBuffer: every flat
 	// slot; Descriptor: one descriptor's dwords; Active: the active sources). Inside a whole
@@ -197,7 +201,9 @@ private:
 	bool EndCoarse(uint32_t expected);
 	const SrtTraceCall* NextCall(const CallId& id);
 	[[nodiscard]] uint64_t Result(int32_t ref) const;
-	bool RunOps(uint32_t end);
+	bool RunSteps(uint32_t end);
+	bool RunOp(uint32_t index);
+	bool RunBlock(const SrtTraceBlock& block);
 	bool SelectVariant(uint32_t from);
 	bool Retry(const char* reason);
 	void Abandon(const char* reason);
@@ -221,9 +227,8 @@ private:
 	uint32_t            m_variant = 0;
 	const char*         m_fail    = nullptr;
 	uint64_t*           m_values  = nullptr;
-	uint32_t*           m_stash   = nullptr;
 	uint32_t            m_cursor  = 0;
-	uint32_t            m_next_op = 0;
+	uint32_t            m_next_step = 0;
 };
 
 // One memoized evaluation session shared by the entire shader resource refresh.

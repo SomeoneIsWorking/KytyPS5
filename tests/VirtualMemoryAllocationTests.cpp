@@ -4,6 +4,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -738,6 +739,85 @@ void TestBackingInPlaceInspection() {
 	CheckOk(test, Memory::KernelReleaseDirectMemory(first, SceKernelPageSize),
 	        "KernelReleaseDirectMemory(first)");
 	std::printf("[host]    %-48s ok\n", test);
+}
+
+// KYTY_DRAW_PREP_DIRECT_READS: a draw's preparation goes back and forth between a few pages and
+// remembers where their bytes are. It must read what is there now, also when two pages share a
+// place in its memory and when a page is mapped to other memory while it runs.
+void TestPreparationRemembersPages() {
+  namespace Memory = Libs::LibKernel::Memory;
+  namespace DrawPrep = Libs::Graphics::DrawPrep;
+  const char *test = "PreparationRemembersPages";
+  constexpr uint64_t size = SceKernelPageSize * 3;
+  const auto end = Memory::KernelGetDirectMemorySize();
+  std::array<int64_t, 2> backing{};
+  for (auto &offset : backing) {
+    CheckOk(test,
+            Memory::KernelAllocateDirectMemory(0, end, size, SceKernelPageSize, SceKernelMtypeC,
+                                               &offset),
+            "KernelAllocateDirectMemory");
+  }
+  void *addr = nullptr;
+  CheckOk(test, Memory::KernelReserveVirtualRange(&addr, size, 0, SceKernelPageSize),
+          "KernelReserveVirtualRange");
+  const auto base = reinterpret_cast<uint64_t>(addr);
+  const auto map = [&](int64_t offset, uint8_t fill) {
+    void *at = addr;
+    CheckOk(test,
+            Memory::KernelMapNamedDirectMemory(&at, size, SceKernelProtCpuRw, SceKernelMapFixed,
+                                               offset, SceKernelPageSize, "prepared_pages"),
+            "KernelMapNamedDirectMemory");
+    Check(test, at == addr, "fixed mapping moved");
+    auto *bytes = static_cast<uint8_t *>(addr);
+    for (uint64_t i = 0; i < size; i++) {
+      bytes[i] = static_cast<uint8_t>(fill + i / 4096u);
+    }
+  };
+  map(backing[0], 0x10);
+  // A page is remembered through this thread's record of its mapping, which this makes with any
+  // KYTY_FAST_BACKING_TRANSFERS.
+  uint64_t digest = 0;
+  Check(test, Memory::HashGpuCleanBacking(base, size, digest), "the mapping could not be read");
+
+  DrawPrep::ReadSet reads;
+  DrawPrep::Recorder recorder{&reads, false};
+  const auto expect = [&](uint64_t page, uint8_t value) {
+    std::array<uint8_t, 512> bytes{};
+    const auto address = base + page * 4096u + 0x80;
+    bool read = false;
+    {
+      const DrawPrep::RecordScope scope(recorder);
+      read = Memory::TryReadGpuCleanBacking(address, bytes.data(), bytes.size());
+    }
+    Check(test, read, "a preparation could not read a mapped page");
+    Check(test,
+          std::ranges::all_of(bytes,
+                              [&](uint8_t byte) {
+                                return byte == value;
+                              }),
+          "a preparation read other bytes than the page holds");
+  };
+  for (uint32_t round = 0; round < 3; round++) {
+    for (const uint64_t page : {0u, 5u, 1u, 8u}) { // 0 and 8 share a place
+      expect(page, static_cast<uint8_t>(0x10 + page));
+    }
+  }
+  Check(test,
+        recorder.Direct((base >> 12u) + 1).page == (base >> 12u) + 1 &&
+            recorder.Direct((base >> 12u) + 5).page == (base >> 12u) + 5,
+        "a preparation did not remember two pages at once");
+
+  CheckOk(test, Memory::KernelMunmap(base, size), "KernelMunmap");
+  map(backing[1], 0x40);
+  expect(5, 0x45);
+  expect(1, 0x41);
+  Check(test, !reads.Finish(), "a preparation that saw a page change was certified");
+
+  CheckOk(test, Memory::KernelMunmap(base, size), "KernelMunmap(second)");
+  for (const auto offset : backing) {
+    CheckOk(test, Memory::KernelReleaseDirectMemory(offset, size), "KernelReleaseDirectMemory");
+  }
+  std::printf("[host]    %-48s ok\n", test);
 }
 
 void TestSparseBackingReadPreservesResidency() {
@@ -5194,7 +5274,8 @@ int main(int argc, char** argv) {
 	RunTest(TestGuestAddressSpaceOwnsReservationsBeforeBacking);
 	RunTest(TestSparseBackingReadPreservesResidency);
 	RunTest(TestBackingInPlaceInspection);
-	RunTest(TestCopySparseMemoryMappings);
+        RunTest(TestPreparationRemembersPages);
+        RunTest(TestCopySparseMemoryMappings);
 	RunTest(TestSparseReadDuringDirectCommit);
 	RunTest(TestConcurrentBackingReads);
 	RunTest(TestBackingReadExcludesWritesAndUnmap);

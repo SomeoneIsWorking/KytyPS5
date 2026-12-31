@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/coherenceLog.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -365,12 +366,20 @@ private:
 struct Recorder {
 	ReadSet* reads = nullptr;
 	bool     exact = false;
-	// KYTY_DRAW_PREP_DIRECT_READS (kernel/memory.cpp): the last guest page this preparation read
-	// whole-page clean by the workers' hint, its host backing bytes and the backing map generation
-	// they were found under. Reads inside it copy from there (and are recorded as usual).
-	uint64_t       direct_page       = UINT64_MAX;
-	const uint8_t* direct_host       = nullptr;
-	uint64_t       direct_generation = 0;
+	// KYTY_DRAW_PREP_DIRECT_READS (kernel/memory.cpp): guest pages this preparation read whole-page
+	// clean by the workers' hint, their host backing bytes and the backing map generation they were
+	// found under. Reads inside one copy from there (and are recorded as usual).
+	struct DirectPage {
+		uint64_t       page       = UINT64_MAX;
+		const uint8_t* host       = nullptr;
+		uint64_t       generation = 0;
+	};
+	std::array<DirectPage, 8> direct_pages {};
+
+	// The one place a page (address >> 12) can be remembered in.
+	[[nodiscard]] DirectPage& Direct(uint64_t page) noexcept {
+		return direct_pages[page % direct_pages.size()];
+	}
 };
 
 inline thread_local Recorder* t_recorder = nullptr;
