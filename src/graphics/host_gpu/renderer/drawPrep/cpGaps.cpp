@@ -58,7 +58,9 @@ const char* CatName(Cat cat) noexcept {
 	    "prog.key",    "prog.materialize", "prog.permutation", "disp.pipeline",
 	    "disp.bind",   "disp.bda",    "disp.rebind", "disp.emit", "disp.other",   "eop",
 	    "eventwrite",  "writedata",   "dma",       "wait",       "flip",         "otherop",
-	    "resolver",    "starved",     "service",   "slice",      "flush",        "gc",
+	    "resolver",    "starved",     "service",   "service.label", "service.gds-eop",
+	    "service.interrupt", "service.eager-note", "service.fault", "service.unmap",
+	    "service.harness", "interrupt", "slice",      "flush",        "gc",
 	    "gpuwait.drain", "gpuwait.occlusion", "gpuwait.other", "recorder", "submitwait",
 	    "texupload",   "protect",     "fault",     "idle",       "blocked"};
 	static_assert(sizeof(names) / sizeof(names[0]) == CatCount, "one name per category");

@@ -2042,6 +2042,26 @@ void TestGapLedgerPhasesAndNested() {
 	Check(commit.Ticks(Cat::DrawOp) == 1 + 2, "gap ledger: draw op around head and commit");
 }
 
+// A label's write and the interrupt it raises are told apart, and each kind prints under its own name.
+void TestGapLedgerServiceKinds() {
+	using CpGaps::Cat;
+	CpGaps::Ledger ledger;
+	ledger.Enter(Cat::Service, 0);
+	ledger.Enter(CpGaps::ServiceCat(ServiceKind::DeferredLabel), 2);
+	ledger.Enter(Cat::Interrupt, 5);
+	ledger.Exit(25);
+	ledger.Exit(26);
+	ledger.Exit(27);
+	Check(ledger.Ticks(Cat::Service) == 3 && ledger.Ticks(Cat::ServiceLabel) == 4 &&
+	          ledger.Ticks(Cat::Interrupt) == 20,
+	      "gap ledger: a service command's queue, own work and interrupt");
+	for (size_t i = 0; i < static_cast<size_t>(ServiceKind::Count); i++) {
+		Check(std::string("service.") + ServiceKindNames[i] ==
+		          CpGaps::CatName(CpGaps::ServiceCat(static_cast<ServiceKind>(i))),
+		      "gap ledger: a service kind's name");
+	}
+}
+
 void TestGapLedgerFlushAndOverflow() {
 	using CpGaps::Cat;
 	CpGaps::Ledger ledger;
@@ -2126,6 +2146,7 @@ int main(int argc, char** argv) {
 	TestStealStress();
 	TestGapLedgerExclusive();
 	TestGapLedgerPhasesAndNested();
+	TestGapLedgerServiceKinds();
 	TestGapLedgerFlushAndOverflow();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "DrawPrepTests: %d failure(s)\n", g_failures);

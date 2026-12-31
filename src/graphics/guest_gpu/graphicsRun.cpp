@@ -322,7 +322,8 @@ uint32_t GuestGpu::ProcessCommands() {
 	EXIT_IF(!IsGpuThread());
 	uint32_t kinds = 0;
 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
-		ServiceCommand command;
+		const CpGaps::Scope gap(CpGaps::Cat::Service);
+		ServiceCommand      command;
 		{
 			Common::LockGuard lock(m_queue_mutex);
 			EXIT_IF(m_commands.empty());
@@ -335,7 +336,7 @@ uint32_t GuestGpu::ProcessCommands() {
 		}
 		kinds |= 1u << static_cast<uint32_t>(command.kind);
 		{
-			const CpGaps::Scope gap(CpGaps::Cat::Service);
+			const CpGaps::Scope kind_gap(CpGaps::ServiceCat(command.kind));
 			command.run();
 		}
 		// Service commands (mapping changes, readbacks, deferred label writes) change guest
@@ -1790,7 +1791,10 @@ void GuestGpu::ThreadRun(void* data) {
 			HangWatchdog::Scope service("cp-service-execute", reinterpret_cast<uint64_t>(gpu));
 			const CpGaps::Scope gap(CpGaps::Cat::Service);
 			CpSeq::UnitCensus::NoteServiceBetween(command.kind);
-			command.run();
+			{
+				const CpGaps::Scope kind_gap(CpGaps::ServiceCat(command.kind));
+				command.run();
+			}
 			SyncEpoch::Advance();
 			// KYTY_DRAW_RUN: a service command is other command-processor work.
 			if (DrawRun::Enabled()) {

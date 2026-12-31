@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_CPGAPS_H_
 
 #include "common/onceValue.h"
+#include "graphics/guest_gpu/serviceKind.h"
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -33,8 +34,11 @@
 //    the BDA settle) and the rest; end-of-pipe/release-mem, event writes, WRITE_DATA, DMA_DATA,
 //    waits, flips and other ops;
 //  - the resolver's own loop (KYTY_CP_SEQ=1), its starvation (the sequencer has not parsed the
-//    next op yet), service commands, other queues' slices, command-buffer flushes, the garbage
-//    collector;
+//    next op yet), other queues' slices, command-buffer flushes, the garbage collector;
+//  - service commands (serviceKind.h): each kind has its own category (service.label, ...), and
+//    "service" is taking them from the queue and what follows each;
+//  - interrupt: raising an event for the game's threads (RenderContext::TriggerInterrupt), nested
+//    in the service command or end-of-pipe op that raises it;
 //  - nested anywhere: GPU waits (MasterSemaphore::Wait, by ScopedGpuWaitReason: drains = readbacks,
 //    occlusion publication, other), CP recorder drains and ring-space waits, submit-dependency
 //    waits, texture uploads, protection calls and write faults on this thread (FaultCost);
@@ -74,6 +78,14 @@ enum class Cat : uint8_t {
 	Resolver,
 	Starved,
 	Service,
+	ServiceLabel, // one per ServiceKind, in its order (ServiceCat)
+	ServiceGdsEop,
+	ServiceInterrupt,
+	ServiceEagerNote,
+	ServiceFault,
+	ServiceUnmap,
+	ServiceHarness,
+	Interrupt,
 	Slice,
 	Flush,
 	Gc,
@@ -93,6 +105,12 @@ enum class Cat : uint8_t {
 constexpr size_t CatCount = static_cast<size_t>(Cat::Count);
 
 [[nodiscard]] const char* CatName(Cat cat) noexcept;
+
+[[nodiscard]] constexpr Cat ServiceCat(ServiceKind kind) noexcept {
+	return static_cast<Cat>(static_cast<uint8_t>(Cat::ServiceLabel) + static_cast<uint8_t>(kind));
+}
+static_assert(ServiceCat(ServiceKind::OrderedInterrupt) == Cat::ServiceInterrupt);
+static_assert(ServiceCat(ServiceKind::Count) == Cat::Interrupt, "one category per service kind");
 
 // The accounting itself (one thread; the clock is passed in, so tests drive it).
 class Ledger {
