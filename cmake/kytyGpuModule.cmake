@@ -1,9 +1,12 @@
 # kyty_gpu: the renderer as a shared module for a relinked PS5 executable (Linux, ELF).
 # The game imports each graphics NID by name; NIDs are not C identifiers, so each one is an
 # assembler forwarder to the bridge's kyty_gpu_nid_<index>, and a version script exports only
-# those, the two bridge entry points and the AgcDriver host calls.
+# those, the two bridge entry points, what the public headers declare and the AgcDriver host calls.
 
 enable_language(ASM)
+
+# Headers whose default-visibility functions native code finds by name (dlsym).
+set(KYTY_GPU_PUBLIC_HEADERS kytyGpuCpReplay.h kytyGpuDrawPacket.h kytyGpuOptions.h kytyGpuSceneDepth.h)
 
 # libSceAgcDriver NIDs the games import that forward to bridge host calls.
 set(KYTY_GPU_HOST_NIDS "doCCHPPfxkI=KytyGpuAstroHdr" "KMphJjTcNgk=KytyGpuAstroToneMapPeak")
@@ -11,7 +14,18 @@ set(KYTY_GPU_HOST_NIDS "doCCHPPfxkI=KytyGpuAstroHdr" "KMphJjTcNgk=KytyGpuAstroTo
 function(kyty_gpu_module_exports nids_file out_asm out_map)
 	file(STRINGS "${nids_file}" rows REGEX "^KYTY_GPU_NID\\(")
 	set(asm ".text\n")
-	set(map "{\n  global:\n    KytyGpuGetApi;\n    KytyGpuGetNid;\n    KytyGpuCpReplay;\n    KytyGpuSceneDepth;\n    KytyGpuDrawPacketVersion;\n    KytyGpuSetOption;\n    KytyGpuListenOptions;\n")
+	set(map "{\n  global:\n    KytyGpuGetApi;\n    KytyGpuGetNid;\n")
+	foreach(header IN LISTS KYTY_GPU_PUBLIC_HEADERS)
+		set(header "${KYTY_SOURCE_DIR}/hybrid/${header}")
+		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
+		file(STRINGS "${header}" declarations REGEX "visibility\\(\"default\"\\)")
+		foreach(declaration IN LISTS declarations)
+			if(NOT declaration MATCHES "(KytyGpu[A-Za-z0-9]+)\\(")
+				message(FATAL_ERROR "kyty_gpu: no function name in ${header}: ${declaration}")
+			endif()
+			string(APPEND map "    ${CMAKE_MATCH_1};\n")
+		endforeach()
+	endforeach()
 	foreach(row IN LISTS rows)
 		if(NOT row MATCHES "^KYTY_GPU_NID\\(([0-9]+), \"([^\"]+)\", \"([^\"]+)\"")
 			message(FATAL_ERROR "kyty_gpu: unreadable NID row: ${row}")
