@@ -144,6 +144,7 @@ public:
 		}
 		if (result != FFX_API_RETURN_OK) {
 			failed       = true;
+			FrameGenSwitch::SetUp(false);
 			next.context = nullptr;
 			current      = next;
 			Log::WriteToConsoleAndLog(fmt::sprintf(
@@ -154,6 +155,7 @@ public:
 			return false;
 		}
 		failed              = false;
+		FrameGenSwitch::SetUp(true);
 		current             = next;
 		descriptor_failures = Ffx::DeviceFunctions::DescriptorFailures();
 		Log::WriteToConsoleAndLog(fmt::sprintf(

@@ -18,6 +18,11 @@ extern "C" {
 /* Any thread. 0 for an option this renderer does not have or cannot change now, else 1. */
 __attribute__((visibility("default"))) int KytyGpuSetOption(uint32_t option, uint32_t value);
 
+/* Any thread. Whether the option can be chosen: 0 while FSR cannot run, for want of a device feature or
+ * after its setup failed, and while DLSS or the low latency mode has its place. It may change while the
+ * game runs. */
+__attribute__((visibility("default"))) int KytyGpuOptionAvailable(uint32_t option);
+
 /* FSR in place of the game's temporal upscale from the game's frame `frame` on, the number in the constants
  * of that pass; told before the commands of that frame are submitted. 0 when this renderer cannot. */
 __attribute__((visibility("default"))) int KytyGpuUpscaleFrom(uint32_t frame, uint32_t on);

@@ -41,6 +41,18 @@ extern "C" int KytyGpuSetOption(uint32_t option, uint32_t value) {
 	}
 }
 
+extern "C" int KytyGpuOptionAvailable(uint32_t option) {
+	switch (option) {
+		case KYTY_GPU_OPTION_MOTION_CONTROLS:
+		case KYTY_GPU_OPTION_FULLSCREEN: return 1;
+#if KYTY_FFX
+		case KYTY_GPU_OPTION_FRAME_GENERATION: return Libs::Graphics::Fsr::FrameGenSwitch::Available() ? 1 : 0;
+		case KYTY_GPU_OPTION_FSR_UPSCALING: return Libs::Graphics::Fsr::UpscaleSwitch::Available() ? 1 : 0;
+#endif
+		default: return 0;
+	}
+}
+
 extern "C" int KytyGpuUpscaleFrom(uint32_t frame, uint32_t on) {
 #if KYTY_FFX
 	return Libs::Graphics::Fsr::UpscaleSwitch::From(frame, on != 0) ? 1 : 0;

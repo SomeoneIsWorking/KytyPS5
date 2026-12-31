@@ -24,6 +24,12 @@ public:
 		TakenOver();
 		s_requested.store(false, std::memory_order_release);
 	}
+	// Any thread. False while another feature has the presents or frames cannot be made (Fail, SetUp).
+	[[nodiscard]] static bool Available() {
+		return !s_taken_over.load(std::memory_order_acquire) && !s_failed.load(std::memory_order_acquire);
+	}
+	// Present thread: whether FSR could be set up for the display there is now.
+	static void               SetUp(bool ready) { s_failed.store(!ready, std::memory_order_release); }
 	[[nodiscard]] static bool Requested() { return s_requested.load(std::memory_order_acquire); }
 	[[nodiscard]] static bool Active() { return s_active.load(std::memory_order_acquire); }
 
@@ -41,12 +47,16 @@ public:
 		if (!change(on)) {
 			Fail(on);
 		} else if (on) {
+			SetUp(true);
 			s_active.store(true, std::memory_order_release);
 		}
 		return true;
 	}
 	// Frames can no longer be made: off until it is asked for again.
 	static void Fail(bool asked = true) {
+		if (asked) {
+			SetUp(false);
+		}
 		s_active.store(false, std::memory_order_release);
 		(void)s_requested.compare_exchange_strong(asked, false);
 	}
@@ -55,6 +65,7 @@ private:
 	inline static constinit std::atomic<bool> s_requested {false};
 	inline static constinit std::atomic<bool> s_active {false};
 	inline static constinit std::atomic<bool> s_taken_over {false};
+	inline static constinit std::atomic<bool> s_failed {false};
 };
 
 } // namespace Libs::Graphics::Fsr

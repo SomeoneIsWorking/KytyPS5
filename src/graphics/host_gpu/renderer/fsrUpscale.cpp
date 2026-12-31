@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/ffxCamera.h"
 #include "graphics/host_gpu/renderer/ffxDevice.h"
 #include "graphics/host_gpu/renderer/ffxDeviceFunctions.h"
+#include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -113,6 +114,7 @@ public:
 
 	static void Fail(const std::string& reason) {
 		failed = true;
+		UpscaleSwitch::Refuse();
 		Log::WriteToConsoleAndLog(fmt::sprintf("FSR: %s: the game's pass runs from now on\n", reason));
 	}
 

@@ -149,6 +149,8 @@ void FrameGeneration() {
 		return Switch::Active();
 	};
 	Check(!frame() && changes.empty(), "off at start");
+	const auto available = [] { return KytyGpuOptionAvailable(KYTY_GPU_OPTION_FRAME_GENERATION) == 1; };
+	Check(available(), "the menu offers it");
 	Check(request(1) && !Switch::Active(), "a frame being shown is left alone");
 	Check(frame() && frame() && changes == std::vector<bool> {true}, "on from the next, set up once");
 	(void)request(0);
@@ -161,11 +163,20 @@ void FrameGeneration() {
 	(void)frame();
 	Switch::Fail();
 	Check(!frame() && !Switch::Requested(), "failed, it stays off");
+	Check(!available(), "and the menu says so");
 	can_generate = false;
 	(void)request(1);
-	Check(!frame() && !Switch::Requested(), "so does one that cannot be set up");
+	Check(!frame() && !Switch::Requested() && !available(), "so does one that cannot be set up");
+	can_generate = true;
+	(void)request(1);
+	Check(frame() && available(), "set up after all, it is offered again");
+	Switch::SetUp(false);
+	Check(frame() && !available(), "a display it cannot be set up for");
+	Switch::SetUp(true);
+	(void)request(0);
+	Check(!frame() && available(), "does not stand in the way of the next");
 	Switch::TakenOver();
-	Check(!request(1) && !Switch::Requested(), "DLSS-G keeps its presents");
+	Check(!request(1) && !Switch::Requested() && !available(), "DLSS-G keeps its presents");
 }
 
 // The game is up to three frames ahead of the renderer: each frame is drawn as the game made it,
@@ -204,7 +215,9 @@ void Upscaling() {
 	Check(KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 0) == 1 && !Switch::Wanted(), "off again");
 	Switch::Start(true);
 	Check(Switch::Wanted() && Switch::On(5), "on from the first frame");
+	Check(KytyGpuOptionAvailable(KYTY_GPU_OPTION_FSR_UPSCALING) == 1, "the menu offers it");
 	Switch::TakenOver();
+	Check(KytyGpuOptionAvailable(KYTY_GPU_OPTION_FSR_UPSCALING) == 0, "not beside DLSS");
 	Check(KytyGpuUpscaleFrom(6, 0) == 0 && KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 0) == 0 && Switch::On(6), "DLSS keeps the pass");
 }
 
@@ -221,6 +234,9 @@ void DeviceWithoutFsr() {
 		Check(!Generate::Follow([](bool) { return true; }) && !Generate::Active(), "and no frame is generated");
 	};
 	off();
+	Check(KytyGpuOptionAvailable(KYTY_GPU_OPTION_FSR_UPSCALING) == 0 &&
+	          KytyGpuOptionAvailable(KYTY_GPU_OPTION_FRAME_GENERATION) == 0,
+	      "the menu offers neither");
 	Check(KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 1) == 0 && KytyGpuUpscaleFrom(400, 1) == 0 &&
 	          KytyGpuSetOption(KYTY_GPU_OPTION_FRAME_GENERATION, 1) == 0,
 	      "the menu is told that it cannot");
@@ -241,7 +257,7 @@ int main(int argc, char** argv) {
 	FullscreenState();
 	FrameGeneration();
 	Upscaling();
-	Check(KytyGpuSetOption(999, 1) == 0, "an option the renderer does not have");
+	Check(KytyGpuSetOption(999, 1) == 0 && KytyGpuOptionAvailable(999) == 0, "an option the renderer does not have");
 	std::printf("LiveOptionTests: passed\n");
 	return 0;
 }
