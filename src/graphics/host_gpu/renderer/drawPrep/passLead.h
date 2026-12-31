@@ -2,6 +2,8 @@
 // second thread. Per target size: the draws that could go there and why the others could not, how
 // long a draw is prepared, parsed and admitted before its commit, and whether the constants it
 // reads changed between its preparation and its commit. Printed with the CpGaps line (CpLead).
+// Also whether a pass's draws, built into one block by other threads, would be ready when the
+// command processor reaches it (CpBlock), for these passes and the G-buffer.
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_PASSLEAD_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_PASSLEAD_H_
 
@@ -68,6 +70,7 @@ struct ConstantCheck {
 struct PassKey {
 	uint32_t width  = 0;
 	uint32_t height = 0;
+	uint32_t colors = 0;
 
 	bool operator==(const PassKey&) const = default;
 };
@@ -79,7 +82,28 @@ struct Times {
 	uint64_t prepared = 0; // the preparation is done: the first moment a commit could start
 	uint64_t started  = 0; // the commit
 	uint64_t ended    = 0;
+	// The end of the parser's last wait for the command processor before the draw: a parser no
+	// window holds up gets here no earlier.
+	uint64_t unblocked  = 0;
+	uint64_t prepare_ns = 0; // the preparing thread's time
 };
+
+// The threads that build a block: the preparing ones side by side, then one that builds the draws
+// in order.
+struct BlockThreads {
+	uint32_t preparing = 2;
+	uint32_t build_ns  = 5000; // a draw, an estimate
+};
+// A frame's pass as one block. The lead is the time from the moment the block could be started to
+// the pass's first commit.
+struct BlockFrame {
+	int64_t lead_ns = 0;
+	int64_t need_ns = 0; // to build all draws
+	int64_t span_ns = 0; // the command processor's time from the pass's first commit to its last
+};
+// The largest part of the pass (0 to 1) whose block is ready once the command processor has
+// committed the rest of it.
+[[nodiscard]] double ReadyPart(const BlockFrame& frame) noexcept;
 
 struct DrawSample {
 	PassKey       key;
@@ -97,6 +121,7 @@ public:
 	void Add(const DrawSample& sample);
 	void AddOwnTime(uint64_t ns) noexcept { m_own_ns += ns; }
 	void EndFrame();
+	void SetBlockThreads(const BlockThreads& threads) noexcept { m_threads = threads; }
 	// One line per pass since the last call, which it forgets.
 	[[nodiscard]] std::vector<std::string> TakeLines();
 
@@ -105,6 +130,14 @@ private:
 		Times times;
 		Back  back     = Back::None;
 		bool  textured = false;
+	};
+	// Per frame, for CpBlock.
+	struct Block {
+		BlockFrame admitted; // from the game's submission
+		BlockFrame open;     // from the last wait of the parser or the submission
+		BlockFrame parsed;   // from the parsing of the first draw as it is today
+		int64_t    prepare_ns = 0;
+		uint32_t   waits      = 0; // of the parser for the command processor, after the first draw
 	};
 	struct Lead {
 		int64_t sum   = 0;
@@ -135,6 +168,7 @@ private:
 		int64_t                         tail_ns        = 0; // first commit to the last preparation
 		int64_t                         saved_ns       = 0;
 		int64_t                         saved_plain_ns = 0;
+		std::vector<Block>              blocks;
 	};
 	static constexpr size_t MaxPasses = 8;
 
@@ -142,10 +176,13 @@ private:
 	// thread: that thread starts a draw once it is prepared, and the command processor waits at
 	// the pass's first draw until the last one is committed.
 	[[nodiscard]] static int64_t Saved(std::span<const Pending> draws, bool with_textures) noexcept;
+	[[nodiscard]] Block          BlockOf(std::span<const Pending> draws) const noexcept;
+	[[nodiscard]] std::string    BlockLine(const Pass& pass) const;
 
 	std::vector<Pass> m_passes;
 	uint64_t          m_own_ns = 0; // the counter's own time on this thread
 	uint64_t          m_frames = 0;
+	BlockThreads      m_threads;
 };
 
 } // namespace Libs::Graphics::PassLead

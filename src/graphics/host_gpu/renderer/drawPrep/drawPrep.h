@@ -313,6 +313,8 @@ public:
 	}
 	// Sequencer: it parses a submission the game handed over at `admitted_ns` (CpLead, 0: not known).
 	void NoteSubmission(uint64_t admitted_ns) noexcept { m_admitted_ns = admitted_ns; }
+	// Sequencer: it had to wait for the resolver, which let it go now (CpBlock).
+	void NoteReleased() noexcept;
 	// Resolver: commits the draw at window position `position` (the head), recorded with
 	// `submit_id` and, unless UINT32_MAX, `instance_count` (resolved in order).
 	void CommitPublished(uint64_t position, uint64_t submit_id, uint32_t instance_count);
@@ -406,6 +408,7 @@ private:
 	// to the window's tail are speculative.
 	uint64_t                 m_real_tail = 0;
 	uint64_t                 m_admitted_ns = 0; // sequencer only (NoteSubmission)
+	uint64_t                 m_released_ns = 0; // sequencer only (NoteReleased)
 };
 
 } // namespace DrawPrep

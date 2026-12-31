@@ -19272,7 +19272,18 @@ public:
           }
           registers.SetRenderTargetMask(0xf);
           processor.BufferInit();
-          Require(name, "depth-only lead", lines.size() == 1, "the depth-only draws gave no line");
+          Require(name, "depth-only lead",
+                  lines.size() == 2 && lines[0].starts_with("CpBlock: "),
+                  "the depth-only draws gave no pair of lines");
+          {
+            const auto need = lines[0].find(" prepare_ms=");
+            Require(name, "block of the depth-only draws",
+                    need != std::string::npos &&
+                        std::strtod(lines[0].c_str() + need + 12, nullptr) > 0.0 &&
+                        lines[0].find("| parsed lead_ms=") != std::string::npos,
+                    lines[0]);
+          }
+          lines.erase(lines.begin());
           const auto field = [&](const std::string &key) {
             const auto at = lines[0].find(" " + key + "=");
             return at == std::string::npos

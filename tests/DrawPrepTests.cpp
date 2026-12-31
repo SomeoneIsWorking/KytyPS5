@@ -2150,7 +2150,8 @@ void TestLeadAccount() {
 	add(42 * ms, 42 * ms, Back::None, false, 0);
 	ledger.EndFrame();
 	ledger.EndFrame(); // a frame without the pass
-	const auto lines = ledger.TakeLines();
+	auto lines = ledger.TakeLines();
+	std::erase_if(lines, [](const std::string& line) { return line.starts_with("CpBlock: "); });
 	Check(lines.size() == 1 && lines[0].starts_with("CpLead: 2048x2048 frames=2 draws=3.0 "),
 	      "lead: one line for the pass");
 	if (lines.size() != 1) {
@@ -2170,6 +2171,52 @@ void TestLeadAccount() {
 	// First frame: 2 ms moved, done at 22 ms, before 24 ms. Second: 3 ms moved, done 3 ms late.
 	Check(is("saved_ms", 1) && is("saved_plain_ms", 0.5), "lead: what a second thread would save");
 	Check(ledger.TakeLines().empty(), "lead: a printed interval is forgotten");
+}
+
+// CpBlock (passLead.h): a G-buffer of ten draws of 1 ms, 4 ms of preparation each for two threads,
+// so its block needs 20 ms. Submitted 30 ms and released 25 ms ahead it is ready; parsed as today,
+// 5 ms ahead, it is late, and half of the pass is what the command processor's own part covers.
+void TestBlockReadiness() {
+	using namespace PassLead;
+	constexpr uint64_t ms = 1'000'000;
+	Ledger             ledger;
+	ledger.SetBlockThreads({.preparing = 2, .build_ns = 1'000'000});
+	const auto frame = [&](uint64_t start, uint64_t released, uint64_t again) {
+		for (uint64_t i = 0; i < 10; i++) {
+			ledger.Add({.key   = {1920, 1080, 5},
+			            .times = {.admitted   = start - 30 * ms,
+			                      .parsed     = start - 5 * ms,
+			                      .prepared   = start - ms,
+			                      .started    = start + i * ms,
+			                      .ended      = start + (i + 1) * ms,
+			                      .unblocked  = i < 5 ? released : again,
+			                      .prepare_ns = 4 * ms}});
+		}
+		ledger.EndFrame();
+	};
+	for (uint64_t i = 1; i <= 9; i++) {
+		frame(i * 100 * ms, (i * 100 - 25) * ms, (i * 100 - 25) * ms);
+	}
+	for (uint64_t i = 10; i <= 11; i++) {
+		frame(i * 100 * ms, (i * 100 - 10) * ms, (i * 100 - 2) * ms); // two of eleven frames released late
+	}
+	const auto lines = ledger.TakeLines();
+	Check(lines.size() == 1 && lines[0].starts_with("CpBlock: 1920x1080 c5 frames=11 draws=10.0 "),
+	      "block: one line for the G-buffer, none for a second thread's depth pass");
+	if (lines.size() != 1) {
+		return;
+	}
+	const auto has = [&](const char* text) { return lines[0].find(text) != std::string::npos; };
+	Check(has("span_ms=10.000 prepare_ms=40.000 threads=2 need_ms=20.000 waits=0/1 |"),
+	      "block: what building it takes, and the waits inside the pass");
+	Check(has("| submitted lead_ms=30.000/30.000 spare_ms=10.000/10.000 ready_pct=100/100 ready"),
+	      "block: ready from the submission");
+	Check(has("| open lead_ms=25.000/10.000 spare_ms=5.000/-10.000 ready_pct=100/67 mostly"),
+	      "block: the frames whose parser waited are the worst tenth");
+	Check(has("| parsed lead_ms=5.000/5.000 spare_ms=-15.000/-15.000 ready_pct=50/50 late"),
+	      "block: late as parsed today, and the part that is ready");
+	Check(ReadyPart({.lead_ns = -20, .need_ns = 5, .span_ns = 10}) == 0.0,
+	      "block: nothing is ready that starts after the pass");
 }
 
 void TestGapLedgerFlushAndOverflow() {
@@ -2260,6 +2307,7 @@ int main(int argc, char** argv) {
 	TestLeadRanges();
 	TestLeadConstants();
 	TestLeadAccount();
+	TestBlockReadiness();
 	TestGapLedgerFlushAndOverflow();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "DrawPrepTests: %d failure(s)\n", g_failures);

@@ -92,8 +92,9 @@ uint64_t LeadNow() noexcept {
 	return CpGaps::SteadyNs();
 }
 
-void NoteLeadPrepared(const BindingPlan& plan, LeadNote& note) {
-	note.prepared = LeadNow();
+void NoteLeadPrepared(const BindingPlan& plan, uint64_t start, LeadNote& note) {
+	note.prepared   = LeadNow();
+	note.prepare_ns = note.prepared - start;
 	note.constants.clear();
 	static thread_local std::vector<PassLead::GuestRange> ranges;
 	if (DepthOnly(plan) && ShaderRanges(plan, ranges)) {
@@ -105,7 +106,11 @@ PassLead::DrawSample ObserveLead(const BufferCache& cache, const PreparedDraw& p
                                  const BindingPlan& plan, const DrawIndexArgs* indices,
                                  const LeadNote& note) {
 	PassLead::DrawSample sample;
-	sample.times = {.admitted = note.admitted, .parsed = note.parsed, .prepared = note.prepared};
+	sample.times = {.admitted   = note.admitted,
+	                .parsed     = note.parsed,
+	                .prepared   = note.prepared,
+	                .unblocked  = note.unblocked,
+	                .prepare_ns = note.prepare_ns};
 	sample.back  = Back::NoPlan;
 	static thread_local std::vector<PassLead::GuestRange> ranges;
 	if (DepthOnly(plan) && plan.vertex_ranges.valid && ShaderRanges(plan, ranges)) {
@@ -141,11 +146,14 @@ PassLead::DrawSample ObserveLead(const BufferCache& cache, const PreparedDraw& p
 void FinishLead(PassLead::DrawSample& sample, bool plan_used) {
 	auto*       state = CpGaps::t_state;
 	const auto* pass  = CpGaps::CurrentDrawPassSample();
-	if (state == nullptr || pass == nullptr || pass->key.width == 0 || pass->key.colors != 0 ||
+	// Depth-only passes, and the G-buffer by its number of targets.
+	constexpr uint32_t GBufferColors = 5;
+	if (state == nullptr || pass == nullptr || pass->key.width == 0 ||
+	    (pass->key.colors != 0 && pass->key.colors != GBufferColors) ||
 	    pass->key.depth_format == 0) {
 		return;
 	}
-	sample.key         = {pass->key.width, pass->key.height};
+	sample.key         = {pass->key.width, pass->key.height, pass->key.colors};
 	sample.times.ended = LeadNow();
 	if (sample.back != Back::Indirect && sample.back != Back::NoPlan && !plan_used) {
 		sample.back = Back::Rejected;

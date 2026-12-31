@@ -119,6 +119,18 @@ second thread could commit of it. Reads only; the time it takes on the resolver 
 - A capture's replay shows the cost and the eligible draws only. Its feed hands a submission over late and writes the guest's memory with it, so
   the times, the changes and `saved_ms` need the live game.
 
+The same switches print a `CpBlock:` line for each depth-only pass and the G-buffer (five targets): would the pass's draws, built into one
+block by other threads, be ready in time.
+
+- `span_ms`: the resolver's time from the pass's first commit to its last. `prepare_ms`: the preparing threads' time for all its draws.
+  `need_ms`: that over the hot threads, or 5 us a draw for the one thread that builds them in order (an estimate), whichever is longer.
+  `waits`: how often the parser waited for the resolver again after the pass's first draw, as median and worst tenth; each makes the leads look better than they are.
+- Three starting points, each with the lead to the pass's first commit, the spare time (lead less need) and `ready_pct`, as median and worst tenth:
+  `submitted` by the game; `open`, once the parser's last wait for the resolver is over as well (a label, a pending write, the frame fence); `parsed`,
+  as today, behind the window.
+- `ready_pct` is the largest part of the pass whose block is ready when the resolver has committed the rest. `ready` means spare time in nine of ten
+  frames, `mostly` in half of them, `late` in fewer.
+
 `KYTY_CP_REPLAY_LEAVE_OUT=<colours>@<width>x<height>,...` makes a replay drop the indexed draws of whole passes at the parser
 (`capture/drawLeaveOut.h`): the most those passes can cost the resolver. A pass is named by its written colour targets and its depth size.
 

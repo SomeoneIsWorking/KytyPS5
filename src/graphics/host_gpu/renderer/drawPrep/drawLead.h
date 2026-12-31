@@ -19,17 +19,19 @@ struct PreparedDraw;
 
 // Written by the thread that owns the slot at the time.
 struct LeadNote {
-	uint64_t              admitted = 0;
-	uint64_t              parsed   = 0;
-	uint64_t              prepared = 0;
+	uint64_t              admitted   = 0;
+	uint64_t              parsed     = 0;
+	uint64_t              prepared   = 0;
+	uint64_t              unblocked  = 0; // the parser's last wait for the GPU thread ended
+	uint64_t              prepare_ns = 0;
 	std::vector<uint64_t> constants; // per shader buffer (vertex, then pixel stage)
 };
 
 [[nodiscard]] bool     LeadEnabled() noexcept;
 [[nodiscard]] uint64_t LeadNow() noexcept;
 
-// The preparing thread, once the slot's plan is complete.
-void NoteLeadPrepared(const BindingPlan& plan, LeadNote& note);
+// The preparing thread, once the slot's plan is complete; it began at `start`.
+void NoteLeadPrepared(const BindingPlan& plan, uint64_t start, LeadNote& note);
 
 // GPU thread, before the commit: reads the tracker, the page table and guest memory only.
 // `indices` is null for a draw without an index buffer.

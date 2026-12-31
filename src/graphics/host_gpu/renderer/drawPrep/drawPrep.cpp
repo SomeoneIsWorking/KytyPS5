@@ -1201,13 +1201,14 @@ struct Engine::Workers {
 		// KYTY_DRAW_PREP_PHASES (common/prepPhases.h): the split of this preparation.
 		namespace Phases = Common::PrepPhases;
 		Phases::Begin();
+		const auto lead_start = LeadEnabled() ? LeadNow() : 0;
 		PrepareSlot(pipeline_cache, slot, false);
 		HashForRepeatTrace(slot);
 		Phases::Mark(Phases::Phase::RunKey);
 		PlanBindings(slot, plan_context, t_worker_number != 0);
 		Phases::Mark(Phases::Phase::Plan);
 		if (LeadEnabled()) [[unlikely]] {
-			NoteLeadPrepared(slot.plan, slot.lead);
+			NoteLeadPrepared(slot.plan, lead_start, slot.lead);
 		}
 		slot.worker_prepared = true;
 		window.Complete(seq);
@@ -1353,8 +1354,9 @@ void Engine::FillSlot(Slot& slot, uint64_t submit_id, const DrawIndexArgs* index
 	slot.speculative     = false;
 	slot.repeat_packet   = RepeatTrace::Enabled() ? RepeatTrace::TakeDrawPacket() : 0;
 	if (LeadEnabled()) [[unlikely]] {
-		slot.lead.parsed   = LeadNow();
-		slot.lead.admitted = m_admitted_ns != 0 ? m_admitted_ns : slot.lead.parsed;
+		slot.lead.parsed    = LeadNow();
+		slot.lead.admitted  = m_admitted_ns != 0 ? m_admitted_ns : slot.lead.parsed;
+		slot.lead.unblocked = m_released_ns;
 	}
 }
 
@@ -1549,12 +1551,14 @@ Engine::Slot& Engine::ReadyHead() {
 	if (head_result == Window<Slot>::HeadResult::SelfClaimed) {
 		// No worker has started it: prepare it here, with the exact clean predicate.
 		const CpGaps::Scope gap(CpGaps::Cat::HeadSelf);
+		const auto          lead_start = LeadEnabled() ? LeadNow() : 0;
 		PrepareSlot(m_renderer.GetPipelineCache(), slot, true);
 		HashForRepeatTrace(slot);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepSelfPrepared);
 		OwnedCounters::Add(g_totals.head_self, 1);
 		if (LeadEnabled()) [[unlikely]] {
-			slot.lead.prepared = LeadNow();
+			slot.lead.prepared   = LeadNow();
+			slot.lead.prepare_ns = slot.lead.prepared - lead_start;
 		}
 		if (stats_start != 0) {
 			CommitStats::NoteHead(CommitStats::Now() - stats_start, 0);
@@ -1874,6 +1878,12 @@ void Engine::SummaryLine::Print() {
 	m_last_fallbacks = fallbacks;
 }
 
+void Engine::NoteReleased() noexcept {
+	if (LeadEnabled()) [[unlikely]] {
+		m_released_ns = LeadNow();
+	}
+}
+
 void Engine::Commit(Slot& slot) {
 	std::optional<PassLead::DrawSample> lead;
 	if (LeadEnabled()) [[unlikely]] {
@@ -1882,6 +1892,8 @@ void Engine::Commit(Slot& slot) {
 		                   slot.kind == DrawKind::Index ? &slot.index_args : nullptr, slot.lead);
 		if (auto* state = CpGaps::t_state; state != nullptr) {
 			state->lead.AddOwnTime(lead->times.started - start);
+			state->lead.SetBlockThreads(
+			    {.preparing = m_workers != nullptr ? m_workers->gate.HotCount() : 1u});
 		}
 	}
 	Profiler::ScopedFrameWait commit_time(Profiler::FrameWait::DrawPrepCommit);

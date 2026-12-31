@@ -5323,6 +5323,7 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
 	m_barrier_epoch++;
 	if (m_draw_prep != nullptr) {
 		m_draw_prep->NoteStop(1);
+		m_draw_prep->NoteReleased();
 	}
 	// The real parse after the wait: its draws are matched with the speculative slots by the
 	// packets and bytes it consumes from here (the wait packet itself completes first).
@@ -5354,6 +5355,7 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
 	m_barrier_epoch++;
 	if (m_draw_prep != nullptr) {
 		m_draw_prep->NoteStop(2);
+		m_draw_prep->NoteReleased();
 	}
 	return true;
 }
@@ -5509,11 +5511,16 @@ bool CommandProcessor::SequenceSubmission(const CpSeq::Intake& intake) {
 	auto& sequencer = *m_sequencer;
 	if (intake.graphics && intake.frame_fence != 0) {
 		// The frame fence: GuestGpu::FrameFencePassed's predicate, or a start past its timeout.
-		if (!sequencer.Wait([&] {
-			    return sequencer.CompletedBelow() > intake.frame_fence ||
-			           sequencer.Started() >= intake.sequence;
-		    })) {
+		const auto passed = [&] {
+			return sequencer.CompletedBelow() > intake.frame_fence ||
+			       sequencer.Started() >= intake.sequence;
+		};
+		const bool waits = !passed();
+		if (!sequencer.Wait(passed)) {
 			return false;
+		}
+		if (waits && m_draw_prep != nullptr) {
+			m_draw_prep->NoteReleased();
 		}
 		// The previous submission may still execute: its pending writes stay.
 		const auto executed = sequencer.Executed();
