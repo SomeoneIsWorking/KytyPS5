@@ -7,6 +7,7 @@
 #include "common/readerEpochs.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/eagerReadbackPages.h"
+#include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/syncEpoch.h"
@@ -342,7 +343,8 @@ public:
 	// Caller holds the mapped-range lock. Cache/tracker iteration remains on the GPU thread.
 	void               SynchronizeBdaBuffers(const RangeSet& mapped_ranges);
 	// Map/unmap callers may run outside the GPU thread, under the mapped-range lock.
-	void               InvalidateBdaSynchronization() noexcept;
+	// `added`: a newly registered buffer or GPU mapping, whose pages the next pass has not seen.
+	void               InvalidateBdaSynchronization(GuestRange added = {}) noexcept;
 	void               RunGarbageCollector();
 	// KYTY_VRAM_STATS report lines (vramStats.h): guest buffers by age, the largest buffers of
 	// every kind, the guest address span they cover, the GC thresholds (GPU thread).
@@ -422,8 +424,9 @@ private:
 	[[nodiscard]] uint64_t VerifyBdaFullScan(const RangeSet& mapped_ranges, uint64_t fault_epoch,
 	                                         uint64_t structure_epoch);
 	// KYTY_BDA_DIRTY_LOG pass (SynchronizeBdaBuffersNow): synchronizes the ranges the tracker
-	// logged since the last pass (m_bda_dirtied) and the recorded hot runs, instead of every
-	// mapped buffer. False (nothing done) when a recorded hot run's buffer is gone.
+	// logged since the last pass and the added buffers and mappings (both in m_bda_dirtied), and
+	// the recorded hot runs, instead of every mapped buffer. False (nothing done) when the hot run
+	// list has grown too long and a full scan should rebuild it.
 	[[nodiscard]] bool SynchronizeBdaDirtied(const RangeSet& mapped_ranges);
 	// The BDA synchronization pass itself (SynchronizeBdaBuffers decides whether it runs).
 	void SynchronizeBdaBuffersNow(const RangeSet& mapped_ranges);
@@ -1009,22 +1012,27 @@ private:
 	// every page of a mapped buffer was clean or hot; one can only have turned CPU-dirty since
 	// through a transition that advanced the fault epoch, and each such transition logged its
 	// range before advancing it, under its region lock and before changing the page's bits. A
-	// full scan runs when the log overflowed, the buffers changed (structure epoch), or no full
-	// scan with the log has run yet (m_bda_log_baseline).
+	// buffer registered or a range mapped since the last pass may hold pages that were CPU-dirty
+	// all along: its range joins the logged ones (m_bda_added). A full scan runs when the log
+	// overflowed or no full scan with the log has run yet (m_bda_log_baseline).
 	bool                                              m_bda_dirty_log    = false;
 	bool                                              m_bda_log_baseline = false;
 	int                                               m_bda_log_verify   = 0;
 	RangeSet                                          m_bda_dirtied;
+	// Added since the last pass, together with their structure epoch (any thread).
+	std::mutex                                        m_bda_added_mutex;
+	RangeSet                                          m_bda_added;
 	struct BdaLogTotals {
 		uint64_t passes                = 0;
 		uint64_t ranges                = 0;
+		uint64_t buffers               = 0;
 		uint64_t overflows             = 0;
 		uint64_t verify_checks         = 0;
 		uint64_t verify_mismatch_pages = 0;
 	};
 	BdaLogTotals                                      m_bda_log_totals;
-	// Upload bytes of the last dirty-log pass (FaultCost::NoteBdaPass, the live cost log).
-	uint64_t                                          m_bda_last_pass_bytes = 0;
+	// What the last dirty-log pass did (the live cost log).
+	FaultCost::BdaPassWork                            m_bda_last_pass;
 	// KYTY_BDA_SYNC_EPOCH (SynchronizeBdaBuffers): the sync, BDA structure and fault epochs taken
 	// before the last completed pass (GPU thread; 0: none yet), and the outcomes (tests read them).
 	bool     m_bda_epoch_skip        = false;

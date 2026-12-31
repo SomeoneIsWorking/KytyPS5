@@ -1195,9 +1195,10 @@ Buffer* BufferCache::GetBdaPageTableBuffer() {
 
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
-	InvalidateBdaSynchronization();
-	EnsureBdaPageTableInitialized();
 	auto& buffer = m_slot_buffers[id];
+	InvalidateBdaSynchronization(insert ? GuestRange {buffer.CpuAddress(), buffer.Size()}
+	                                    : GuestRange {});
+	EnsureBdaPageTableInitialized();
 	PageTable::PageRange pages {};
 	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
 	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
@@ -5764,9 +5765,13 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
-void BufferCache::InvalidateBdaSynchronization() noexcept {
+void BufferCache::InvalidateBdaSynchronization(GuestRange added) noexcept {
 	// Also without incremental synchronization: KYTY_BDA_SYNC_EPOCH skips a pass only while the
 	// registered buffers and GPU mappings are the ones its last pass scanned.
+	std::scoped_lock lock(m_bda_added_mutex);
+	if (m_bda_dirty_log && added.size != 0) {
+		m_bda_added.Add(added.address, added.size);
+	}
 	auto epoch = m_bda_structure_epoch.load(std::memory_order_relaxed);
 	while (epoch != UINT64_MAX &&
 	       !m_bda_structure_epoch.compare_exchange_weak(epoch, epoch + 1,
@@ -5925,10 +5930,16 @@ void BufferCache::SynchronizeBdaBuffersNow(const RangeSet& mapped_ranges) {
 	                       : m_bda_dirty_log       ? fault_epoch
 	                       : m_bda_hot_sync        ? m_memory_tracker.FaultMutationEpoch()
 	                                               : m_memory_tracker.CpuMutationEpoch();
-	const auto structure_epoch =
-	    m_bda_incremental_sync ? m_bda_structure_epoch.load(std::memory_order_acquire) : 0;
-	const bool structure_holds = m_bda_incremental_sync && cpu_epoch != UINT64_MAX &&
-	                             structure_epoch != UINT64_MAX &&
+	uint64_t structure_epoch = 0;
+	if (m_bda_incremental_sync) {
+		std::scoped_lock lock(m_bda_added_mutex);
+		structure_epoch = m_bda_structure_epoch.load(std::memory_order_acquire);
+		m_bda_added.ForEach(
+		    [this](uint64_t begin, uint64_t end) { m_bda_dirtied.Add(begin, end - begin); });
+		m_bda_added.Clear();
+	}
+	const bool epochs_count = cpu_epoch != UINT64_MAX && structure_epoch != UINT64_MAX;
+	const bool structure_holds = m_bda_incremental_sync && epochs_count &&
 	                             structure_epoch == m_bda_scanned_structure_epoch;
 	using LookupPart = BufferLookupStats::Part;
 	m_bda_pass_kind  = static_cast<uint8_t>(LookupPart::BdaFull);
@@ -5938,13 +5949,13 @@ void BufferCache::SynchronizeBdaBuffersNow(const RangeSet& mapped_ranges) {
 			if (collect) {
 				Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncSkips);
 			}
-			FaultCost::NoteBdaPass(0, 0);
+			FaultCost::NoteBdaPass(0, {});
 			return;
 		}
 		BdaSyncStats stats;
 		m_bda_pass_kind = static_cast<uint8_t>(LookupPart::BdaHot);
 		if (SynchronizeBdaHotRanges(stats)) {
-			FaultCost::NoteBdaPass(1, stats.upload_bytes);
+			FaultCost::NoteBdaPass(1, {.bytes = stats.upload_bytes, .copies = stats.upload_copies});
 			m_bda_pass_upload_bytes += stats.upload_bytes;
 			if (collect) {
 				Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncHotPasses);
@@ -5961,11 +5972,12 @@ void BufferCache::SynchronizeBdaBuffersNow(const RangeSet& mapped_ranges) {
 		}
 		// A recorded buffer is gone although the structure epoch held: scan everything.
 		m_bda_pass_kind = static_cast<uint8_t>(LookupPart::BdaFull);
-	} else if (structure_holds && m_bda_dirty_log && log_complete && m_bda_log_baseline &&
+	} else if (epochs_count && m_bda_dirty_log && log_complete && m_bda_log_baseline &&
 	           (m_bda_pass_kind = static_cast<uint8_t>(LookupPart::BdaLog),
 	            SynchronizeBdaDirtied(mapped_ranges))) {
-		FaultCost::NoteBdaPass(2, m_bda_last_pass_bytes);
-		m_bda_scanned_cpu_epoch = cpu_epoch;
+		FaultCost::NoteBdaPass(2, m_bda_last_pass);
+		m_bda_scanned_cpu_epoch       = cpu_epoch;
+		m_bda_scanned_structure_epoch = structure_epoch;
 		if (m_bda_log_verify != 0) {
 			m_bda_log_totals.verify_checks++;
 			Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncLogVerifyChecks);
@@ -6012,7 +6024,9 @@ void BufferCache::SynchronizeBdaBuffersNow(const RangeSet& mapped_ranges) {
 	}
 	// The log taken above holds nothing this scan did not cover; later transitions log again.
 	m_bda_log_baseline = m_bda_dirty_log;
-	FaultCost::NoteBdaPass(3, stats.upload_bytes);
+	FaultCost::NoteBdaPass(3, {.bytes   = stats.upload_bytes,
+	                           .copies  = stats.upload_copies,
+	                           .buffers = stats.scanned_buffers});
 	if (collect) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncPasses);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncScannedBuffers, stats.scanned_buffers);
@@ -6027,25 +6041,41 @@ bool BufferCache::SynchronizeBdaDirtied(const RangeSet& mapped_ranges) {
 	if (m_bda_hot_ranges.size() > MaxHotRanges) {
 		return false;
 	}
-	for (const auto& range: m_bda_hot_ranges) {
+	// A run whose buffer or mapping is gone is looked for again among what is there now.
+	std::erase_if(m_bda_hot_ranges, [&](const BdaHotRange& range) {
 		const auto* buffer = m_slot_buffers.try_get(range.id);
-		if (buffer == nullptr || buffer->is_deleted || !buffer->IsInBounds(range.address, range.size)) {
+		if (buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(range.address, range.size) &&
+		    mapped_ranges.Contains(range.address, range.size)) {
 			return false;
 		}
-	}
+		m_bda_dirtied.Add(range.address, range.size);
+		return true;
+	});
 	// The logged ranges report the hot runs they turn up (new hot pages, which a write fault
 	// logged when it promoted them); the recorded runs are re-examined as in a hot pass.
 	std::vector<BdaHotRange> found;
 	BdaSyncStats             stats;
 	stats.hot_ranges = &found;
 	uint64_t logged  = 0;
+	uint64_t asked   = 0;
+	// The region lock shows the bits of a transition that logged its range and had yet to set
+	// them; a lock-free look at the buffers alone could miss it, and the range is not logged again.
+	const auto synchronize = [&](uint64_t start, uint64_t finish) {
+		while (start < finish) {
+			const auto end =
+			    std::min(finish, Common::AlignDown(start, TRACKER_REGION_SIZE) + TRACKER_REGION_SIZE);
+			asked++;
+			if (m_memory_tracker.IsRegionCpuModified(start, end - start)) {
+				SynchronizeBuffersInRange(start, end - start, &stats);
+			}
+			start = end;
+		}
+	};
 	{
 		const UploadBatch upload_batch(*this, m_scheduler.CommitterTarget());
 		m_bda_dirtied.ForEach([&](uint64_t begin, uint64_t end) {
 			logged++;
-			mapped_ranges.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
-				SynchronizeBuffersInRange(start, finish - start, &stats);
-			});
+			mapped_ranges.ForEachInRange(begin, end - begin, synchronize);
 		});
 		BdaSyncStats hot_stats;
 		for (const auto& range: m_bda_hot_ranges) {
@@ -6068,7 +6098,11 @@ bool BufferCache::SynchronizeBdaDirtied(const RangeSet& mapped_ranges) {
 	}
 	m_bda_log_totals.passes++;
 	m_bda_log_totals.ranges += logged;
-	m_bda_last_pass_bytes = stats.upload_bytes;
+	m_bda_log_totals.buffers += stats.scanned_buffers;
+	m_bda_last_pass = {.bytes   = stats.upload_bytes,
+	                   .copies  = stats.upload_copies,
+	                   .ranges  = asked,
+	                   .buffers = stats.scanned_buffers};
 	if (Profiler::AggregateEnabled()) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncLogPasses);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncLogRanges, logged);

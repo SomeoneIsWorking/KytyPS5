@@ -9128,6 +9128,7 @@ public:
     constexpr uint64_t buffer_offset = 0x20000;
     constexpr uint64_t buffer_size = 0x10000;
     constexpr uint64_t other_offset = 0x80000;
+    constexpr uint64_t new_buffer_bytes = buffer_size + 0x4000; // whole caching pages
 
     EnsureRuntimeContext();
     const auto context_owner = MakeRenderContext();
@@ -9199,6 +9200,7 @@ public:
       using Totals = decltype(BufferCacheTestAccess::BdaEpochTotals(cache));
       using LogTotals = decltype(BufferCacheTestAccess::BdaLogTotals(cache));
       Totals first{}, skipped{}, advanced{}, second{}, restructured{};
+      std::pair<Libs::Graphics::Buffer *, uint64_t> other{};
       LogTotals log_first{}, log_advanced{}, log_second{}, log_restructured{};
       OnGpuThread(context, [&] {
         context.PrepareBda();
@@ -9218,21 +9220,28 @@ public:
         context.PrepareBda();
         second = totals();
         log_second = BufferCacheTestAccess::BdaLogTotals(cache);
-        (void)cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + other_offset, buffer_size, false, false); // new buffer
+        // A new buffer. Its last pages were CPU-dirty before any pass and lie past the bytes this
+        // read uploads: only the pass after it can upload them.
+        other = cache.ObtainBuffer(BufferCacheTestAccess::Target(cache), base + other_offset,
+                                   buffer_size + 0x100, false, false);
         context.PrepareBda(); // the same epoch, but the structure moved
         restructured = totals();
         log_restructured = BufferCacheTestAccess::BdaLogTotals(cache);
       });
       if (BufferCacheTestAccess::BdaDirtyLog(cache)) {
-        // The first pass is a full scan; the writes before a pass with unchanged buffers are
-        // then synchronized from the log, and the pass after the new buffer is a full scan.
+        // The first pass is a full scan; writes and new buffers are then synchronized from the
+        // log, which visits the buffers that changed and no other.
         Require(name, "logged passes",
                 log_first.passes == 0 && log_advanced.passes >= 1 &&
                     log_second.passes == log_advanced.passes + 1 &&
-                    log_restructured.passes == log_second.passes && log_second.ranges >= 2 &&
+                    log_restructured.passes == log_second.passes + 1 && log_second.ranges >= 2 &&
                     log_restructured.verify_mismatch_pages == 0,
-                "the passes after CPU writes with unchanged buffers did not synchronize from the "
+                "the passes after CPU writes and after a new buffer did not synchronize from the "
                 "dirtied-range log, or its verify mode found a missed page");
+        Require(name, "logged visits",
+                log_second.buffers == log_advanced.buffers + 1 &&
+                    log_restructured.buffers == log_second.buffers + 1,
+                "a logged pass visited buffers nothing had changed in");
         Require(name, "logged verify", BufferCacheTestAccess::BdaDirtyLogVerify(cache) == 0 ||
                     log_restructured.verify_checks == log_restructured.passes,
                 "the dirtied-range log's verify mode did not check every logged pass");
@@ -9263,6 +9272,10 @@ public:
       Require(name, "write uploaded after the epoch",
               std::memcmp(words.data(), memory + buffer_offset, buffer_size) == 0,
               "the pass after the epoch advanced did not upload the CPU write");
+      const auto other_words = read_native(*other.first, other.second, new_buffer_bytes);
+      Require(name, "new buffer uploaded",
+              std::memcmp(other_words.data(), memory + other_offset, new_buffer_bytes) == 0,
+              "the pass after a new buffer left pages of it that were never uploaded");
       scheduler.Finish();
       context.UnmapMemory(base, allocation_size);
     }

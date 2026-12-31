@@ -100,6 +100,9 @@ double Median(std::vector<double> values) {
 struct LiveCounters {
 	std::atomic<uint64_t> bda_passes[4] {};
 	std::atomic<uint64_t> bda_bytes[4] {};
+	std::atomic<uint64_t> bda_copies[4] {};
+	std::atomic<uint64_t> bda_buffers[4] {};
+	std::atomic<uint64_t> bda_ranges {0};
 	std::atomic<uint64_t> faults {0};
 	std::atomic<uint64_t> fault_ns {0};
 	std::atomic<uint64_t> protect_calls {0};
@@ -114,6 +117,9 @@ LiveCounters g_live;
 struct LiveSnapshot {
 	uint64_t bda_passes[4] {};
 	uint64_t bda_bytes[4] {};
+	uint64_t bda_copies[4] {};
+	uint64_t bda_buffers[4] {};
+	uint64_t bda_ranges = 0;
 	uint64_t faults = 0, fault_ns = 0;
 	uint64_t protect_calls = 0, protect_pages = 0, protect_ns = 0;
 	uint64_t unprotect_calls = 0, unprotect_pages = 0, unprotect_ns = 0;
@@ -125,6 +131,8 @@ LiveSnapshot TakeLive(uint64_t frames, uint64_t now) {
 	for (int i = 0; i < 4; i++) {
 		s.bda_passes[i] = g_live.bda_passes[i].load(std::memory_order_relaxed);
 		s.bda_bytes[i]  = g_live.bda_bytes[i].load(std::memory_order_relaxed);
+		s.bda_copies[i]  = g_live.bda_copies[i].load(std::memory_order_relaxed);
+		s.bda_buffers[i] = g_live.bda_buffers[i].load(std::memory_order_relaxed);
 	}
 	s.faults          = g_live.faults.load(std::memory_order_relaxed);
 	s.fault_ns        = g_live.fault_ns.load(std::memory_order_relaxed);
@@ -1132,10 +1140,13 @@ void SetPeriodicReporter(PeriodicReporter reporter) noexcept {
 	g_periodic_reporter.store(reporter, std::memory_order_release);
 }
 
-void NoteBdaPass(int kind, uint64_t bytes) noexcept {
+void NoteBdaPass(int kind, const BdaPassWork& work) noexcept {
 	if (kind >= 0 && kind < 4) {
 		g_live.bda_passes[kind].fetch_add(1, std::memory_order_relaxed);
-		g_live.bda_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
+		g_live.bda_bytes[kind].fetch_add(work.bytes, std::memory_order_relaxed);
+		g_live.bda_copies[kind].fetch_add(work.copies, std::memory_order_relaxed);
+		g_live.bda_buffers[kind].fetch_add(work.buffers, std::memory_order_relaxed);
+		g_live.bda_ranges.fetch_add(work.ranges, std::memory_order_relaxed);
 	}
 }
 
@@ -1225,14 +1236,20 @@ void AdvanceFrame() noexcept {
 		{
 			const auto f = static_cast<double>(frames);
 			std::printf("Kyty BDA passes: last %.0f s, per frame: idle %.1f, hot runs %.1f (%.2f MB), dirty log %.1f "
-			            "(%.2f MB), full scan %.2f (%.2f MB)\n",
+			            "(%.2f MB, %.0f ranges, %.0f buffers, %.0f copies), full scan %.2f (%.2f MB, %.0f buffers, "
+			            "%.0f copies)\n",
 			            seconds, static_cast<double>(c.bda_passes[0] - p.bda_passes[0]) / f,
 			            static_cast<double>(c.bda_passes[1] - p.bda_passes[1]) / f,
 			            static_cast<double>(c.bda_bytes[1] - p.bda_bytes[1]) / f / 1e6,
 			            static_cast<double>(c.bda_passes[2] - p.bda_passes[2]) / f,
 			            static_cast<double>(c.bda_bytes[2] - p.bda_bytes[2]) / f / 1e6,
+			            static_cast<double>(c.bda_ranges - p.bda_ranges) / f,
+			            static_cast<double>(c.bda_buffers[2] - p.bda_buffers[2]) / f,
+			            static_cast<double>(c.bda_copies[2] - p.bda_copies[2]) / f,
 			            static_cast<double>(c.bda_passes[3] - p.bda_passes[3]) / f,
-			            static_cast<double>(c.bda_bytes[3] - p.bda_bytes[3]) / f / 1e6);
+			            static_cast<double>(c.bda_bytes[3] - p.bda_bytes[3]) / f / 1e6,
+			            static_cast<double>(c.bda_buffers[3] - p.bda_buffers[3]) / f,
+			            static_cast<double>(c.bda_copies[3] - p.bda_copies[3]) / f);
 		}
 		std::printf("Kyty fault cost: last %.0f s, %.1f fps: %.0f faults/frame at %.1f us in the handler "
 		            "(%.2f ms/frame); protect %.0f calls/frame at %.1f us (%.0f pages/call); unprotect %.0f "

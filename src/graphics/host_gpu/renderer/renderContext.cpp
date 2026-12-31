@@ -324,7 +324,7 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	// generation in the guest address space).
 	CleanVerdict::Invalidate(vaddr, size, Coherence::Source::MapMemory);
 	m_mapped_ranges.Add(vaddr, size);
-	m_buffer_cache.InvalidateBdaSynchronization();
+	m_buffer_cache.InvalidateBdaSynchronization({vaddr, size});
 	SyncEpoch::Advance();
 }
 

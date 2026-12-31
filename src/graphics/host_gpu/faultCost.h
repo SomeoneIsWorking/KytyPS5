@@ -108,7 +108,13 @@ void NoteProtect(bool unprotect, uint64_t pages, uint64_t ns) noexcept;
 
 // BDA synchronization passes (BufferCache::SynchronizeBdaBuffersNow) and their upload bytes:
 // 0 nothing to do, 1 hot runs only, 2 dirty-log pass, 3 full scan.
-void NoteBdaPass(int kind, uint64_t bytes) noexcept;
+struct BdaPassWork {
+	uint64_t bytes   = 0;
+	uint64_t copies  = 0;
+	uint64_t ranges  = 0; // logged ranges asked for CPU-dirty pages, one tracker region at a time
+	uint64_t buffers = 0; // buffers visited
+};
+void NoteBdaPass(int kind, const BdaPassWork& work) noexcept;
 
 // One more line for the periodic live log (other modules' counters; the loader's VRSQRTPS traps).
 using PeriodicReporter = void (*)(double seconds, uint64_t frames);
