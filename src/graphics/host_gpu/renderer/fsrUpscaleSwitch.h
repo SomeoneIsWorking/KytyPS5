@@ -23,9 +23,15 @@ public:
 	}
 	// Before the device is made: another upscaler has the pass.
 	static void TakenOver() { s_taken_over.store(true, std::memory_order_release); }
+	// Before the first frame: this device cannot run FSR, the game's pass draws every frame.
+	static void Refuse() {
+		TakenOver();
+		Start(false);
+		s_expected.store(false, std::memory_order_release);
+	}
 
 	// Any thread: frames with it are about to be made, so what the pass needs of a frame is followed already.
-	// False: another upscaler has the pass.
+	// False: another upscaler has the pass, or the device cannot.
 	static bool Expect(bool on) {
 		if (s_taken_over.load(std::memory_order_acquire)) {
 			return false;
@@ -33,7 +39,7 @@ public:
 		s_expected.store(on, std::memory_order_release);
 		return true;
 	}
-	// Any thread, before the commands of `frame` arrive. False: another upscaler has the pass.
+	// Any thread, before the commands of `frame` arrive. False as for Expect.
 	static bool From(uint32_t frame, bool on) {
 		if (s_taken_over.load(std::memory_order_acquire)) {
 			return false;

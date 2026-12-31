@@ -1349,6 +1349,7 @@ if(BUILD_TESTING)
 	add_test(NAME cpu_placement_vcache_pending
 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache pending)
 	add_test(NAME live_option COMMAND $<TARGET_FILE:live_option_tests>)
+	add_test(NAME live_option_without_fsr COMMAND $<TARGET_FILE:live_option_tests> --device-without-fsr)
 	add_test(NAME live_switch COMMAND $<TARGET_FILE:live_switch_tests>)
 	add_test(NAME guest_probe_retire COMMAND $<TARGET_FILE:guest_probe_tests>)
 	add_test(NAME guest_probe_shared COMMAND $<TARGET_FILE:guest_probe_tests> --shared)

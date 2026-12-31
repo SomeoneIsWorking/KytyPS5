@@ -9,7 +9,7 @@ namespace Libs::Graphics::Fsr {
 // menu later; the present thread follows between two game frames.
 class FrameGenSwitch {
 public:
-	// Any thread. False: another feature has the presents (TakenOver), nothing changes.
+	// Any thread. False: another feature has the presents (TakenOver) or the device cannot (Refuse), nothing changes.
 	static bool Request(bool on) {
 		if (s_taken_over.load(std::memory_order_acquire)) {
 			return false;
@@ -19,6 +19,11 @@ public:
 	}
 	// Before the device is made: DLSS-G or the low latency mode counts and paces the presents in its own way.
 	static void               TakenOver() { s_taken_over.store(true, std::memory_order_release); }
+	// Before the first present: this device cannot run FSR.
+	static void Refuse() {
+		TakenOver();
+		s_requested.store(false, std::memory_order_release);
+	}
 	[[nodiscard]] static bool Requested() { return s_requested.load(std::memory_order_acquire); }
 	[[nodiscard]] static bool Active() { return s_active.load(std::memory_order_acquire); }
 

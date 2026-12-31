@@ -2,6 +2,7 @@
 // relay reads the pad, and the window's fullscreen state between the options menu, F11 and the desktop.
 
 #include "graphics/host_gpu/renderer/frameGenSwitch.h"
+#include "graphics/host_gpu/renderer/fsrDeviceNeeds.h"
 #include "graphics/host_gpu/renderer/fsrUpscaleSwitch.h"
 #include "graphics/presentation/window/fullscreen.h"
 #include "hybrid/kytyGpuOptions.h"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -206,9 +208,34 @@ void Upscaling() {
 	Check(KytyGpuUpscaleFrom(6, 0) == 0 && KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 0) == 0 && Switch::On(6), "DLSS keeps the pass");
 }
 
+// A start with both on, on a device that cannot run FSR.
+void DeviceWithoutFsr() {
+	using Upscale  = Libs::Graphics::Fsr::UpscaleSwitch;
+	using Generate = Libs::Graphics::Fsr::FrameGenSwitch;
+	Upscale::Start(true);
+	Check(KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 1) == 1 && Generate::Request(true), "both asked for");
+	Check(!Libs::Graphics::Fsr::DeviceNeeds::Check(true) && Upscale::On(0) && Generate::Requested(), "a device that can leaves both");
+	Check(Libs::Graphics::Fsr::DeviceNeeds::Check(false), "one that cannot is worth a line in the log");
+	const auto off = [] {
+		Check(!Upscale::On(0) && !Upscale::On(500) && !Upscale::Wanted(), "the game's pass draws every frame");
+		Check(!Generate::Follow([](bool) { return true; }) && !Generate::Active(), "and no frame is generated");
+	};
+	off();
+	Check(KytyGpuSetOption(KYTY_GPU_OPTION_FSR_UPSCALING, 1) == 0 && KytyGpuUpscaleFrom(400, 1) == 0 &&
+	          KytyGpuSetOption(KYTY_GPU_OPTION_FRAME_GENERATION, 1) == 0,
+	      "the menu is told that it cannot");
+	off();
+}
+
 } // namespace
 
-int main() {
+// --device-without-fsr: apart, since a refusal holds to the end of the process.
+int main(int argc, char** argv) {
+	if (argc == 2 && std::string_view(argv[1]) == "--device-without-fsr") {
+		DeviceWithoutFsr();
+		std::printf("LiveOptionTests: passed\n");
+		return 0;
+	}
 	MotionSensors(true);
 	MotionSensors(false);
 	FullscreenState();

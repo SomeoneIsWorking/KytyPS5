@@ -100,7 +100,7 @@ struct GraphicContext {
 	bool                               image_view_min_lod_enabled            = false;
 	bool                               conditional_rendering_enabled         = false;
 	bool                               supports_block_texel_view              = false;
-	// shaderStorageImageReadWithoutFormat (TileManager::TileFromImage).
+	// shaderStorageImageReadWithoutFormat (TileManager::TileFromImage, FSR).
 	bool                               storage_image_read_without_format_enabled = false;
 	// Vulkan 1.2 samplerFilterMinmax: S# FILTER_MODE min/max (SamplerCache).
 	bool                               sampler_filter_minmax_enabled         = false;

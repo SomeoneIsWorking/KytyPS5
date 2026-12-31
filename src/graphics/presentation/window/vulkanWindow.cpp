@@ -40,6 +40,7 @@
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/ffxDevice.h"
 #include "graphics/host_gpu/renderer/fsr.h"
+#include "graphics/host_gpu/renderer/fsrDeviceNeeds.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -2439,6 +2440,10 @@ void WindowContext::CreateVulkan() {
 	// FSR (renderer/ffxDevice.h, fsr.h).
 	Ffx::Device::OnDeviceReady(static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
 	                           static_cast<VkDevice>(graphic_ctx.device));
+	if (Fsr::DeviceNeeds::Check(graphic_ctx.storage_image_read_without_format_enabled)) {
+		Log::WriteToConsoleAndLog(
+		    "FSR: this device cannot read storage images without a format: upscaling and frame generation stay off\n");
+	}
 	if (graphic_ctx.gpu_breadcrumbs_requested) {
 		GpuBreadcrumbs::Initialize(graphic_ctx, graphic_ctx.device_coherent_memory_enabled);
 	}
