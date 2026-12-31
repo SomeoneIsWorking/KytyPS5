@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/sceneDepth.h"
 
 #include "common/assert.h"
+#include "common/liveSwitch.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -41,7 +42,14 @@ const std::string& Path() {
 	return path;
 }
 
-constexpr uint32_t SolidTargets = 3; // colour targets of the solid objects' draws, at least
+// Colour targets of the solid objects' draws. Single see-through layers before the frame's output draw to
+// three, with a camera of their own.
+constexpr uint32_t SolidTargets = 5;
+
+// KYTY_SCENE_DEPTH_ONCE=0 (default on): their depth is reduced after such a layer as well, three times a
+// frame, to measure what that costs. The turns of KYTY_SCENE_TARGETS count three a frame then.
+constexpr uint32_t   LayerTargets = 3;
+Live::Switch       g_once("KYTY_SCENE_DEPTH_ONCE", Live::ParseDefaultOn);
 
 struct TargetsRequest {
 	std::string path;
@@ -207,7 +215,7 @@ bool RenderExecutor::SceneDepthWanted() {
 
 void RenderExecutor::TakeSceneDepth(CommandBuffer& buffer, std::span<const RenderColorInfo> colors, ImageId depth,
                                     std::span<PreparedBindings* const> stages) {
-	if (colors.size() >= SolidTargets) {
+	if (colors.size() >= (g_once.On() ? SolidTargets : LayerTargets)) {
 		m_solids.drawing = true;
 		m_solids.depth   = depth;
 		if (SceneDepth::TargetsWanted()) {

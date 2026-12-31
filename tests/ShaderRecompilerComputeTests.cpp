@@ -30,6 +30,7 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/coarseShading.h"
+#include "graphics/host_gpu/renderer/sceneDepthCells.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/uploadDma.h"
@@ -984,6 +985,13 @@ struct RenderExecutorTestAccess {
                                        CommandBuffer &buffer,
                                        RenderDepthInfo &depth) {
     executor.ResolveRenderDepthTarget(buffer, depth);
+  }
+
+  static void TakeSceneDepth(RenderExecutor &executor, CommandBuffer &buffer, uint32_t targets,
+                             ImageId depth, PreparedBindings &stage) {
+    const std::vector<RenderColorInfo> colors(targets);
+    const std::array stages{&stage};
+    executor.TakeSceneDepth(buffer, colors, depth, stages);
   }
 
   static bool DepthStencilCopy(RenderExecutor &executor, CommandBuffer &buffer) {
@@ -19670,6 +19678,170 @@ public:
       Require(name, "transparent draw", transparent == all, "not shaded once per 2x2 pixels");
       Require(name, "draws that write depth", before == all && after == all,
               "not shaded once per pixel");
+      scheduler.Finish();
+      context.UnmapMemory(base, allocation_size);
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+  }
+
+  // The depth read for the game's native code: once a frame, when the solid objects' draws into five
+  // targets stop, never after a see-through layer's draw into three. Each cell holds the least and the
+  // greatest depth of its pixels, cells at the edges too.
+  void CheckSceneDepth() {
+    constexpr const char *name = "SceneDepth";
+    constexpr uintptr_t base = 0x0000000209000000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t vertex_offset = 0x1000;
+    constexpr uint64_t user_data_offset = 0x4000;
+    constexpr uint64_t depth_offset = 0x40000;
+    constexpr uint64_t htile_offset = 0x60000;
+    constexpr uint32_t width = 77;
+    constexpr uint32_t height = 43;
+
+    // One triangle over the picture whose depth differs at each pixel.
+    std::vector<u32> vertex_code;
+    AppendVMovLiteral(&vertex_code, 1, 0xbf800000u);
+    AppendVMovLiteral(&vertex_code, 2, 0x40400000u);
+    AppendVMovLiteral(&vertex_code, 7, std::bit_cast<u32>(0.1f));
+    AppendVMovLiteral(&vertex_code, 8, std::bit_cast<u32>(0.9f));
+    AppendVMovLiteral(&vertex_code, 9, std::bit_cast<u32>(0.5f));
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    vertex_code.push_back(EncodeVop2(0x01, 7, Vgpr(7), 8));
+    vertex_code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    vertex_code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    vertex_code.push_back(EncodeVop2(0x01, 7, Vgpr(7), 9));
+    AppendVMovU32(&vertex_code, 0, 0);
+    AppendVMovLiteral(&vertex_code, 6, 0x3f800000u);
+    vertex_code.push_back(EncodeExp0(0x0c, 0xf));
+    vertex_code.push_back(EncodeExp1(3, 4, 7, 6));
+    vertex_code.push_back(EncodeExp0(0x20, 0xf));
+    vertex_code.push_back(EncodeExp1(0, 0, 0, 0));
+    AppendEnd(&vertex_code);
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memset(memory, 0, allocation_size);
+    auto *user_data = reinterpret_cast<ShaderUserData *>(memory + user_data_offset);
+    std::memcpy(memory + vertex_offset, vertex_code.data(), vertex_code.size() * sizeof(u32));
+    ShaderMapUserData(base + vertex_offset,
+                      {.type = Prospero::ShaderBinaryType::kGs,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+
+    const auto context_owner = MakeRenderContext();
+    auto &context = *context_owner;
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync(Libs::Graphics::ServiceKind::Harness, [&] {
+      GraphicsInitJmpTables();
+      CommandProcessor processor(context, 0);
+      processor.Reset();
+      processor.BufferInit();
+      context.MapMemory(base, allocation_size);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &executor = context.GetRenderExecutor();
+      auto &registers = processor.GetCtx();
+      auto &shaders = processor.GetShCtx();
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, width / 2.0f, width / 2.0f, height / 2.0f, height / 2.0f, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, width, height);
+      registers.SetWindowScissor(0, 0, width, height, false);
+      registers.SetGenericScissor(0, 0, width, height, false);
+      registers.SetViewportScissor(0, 0, 0, width, height, false);
+      HW::DepthRenderTarget depth_target{};
+      depth_target.z_info = HW::DepthZInfo::Decode(0x22900983u);
+      depth_target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
+      depth_target.z_read_base_addr = base + depth_offset;
+      depth_target.z_write_base_addr = base + depth_offset;
+      depth_target.htile_data_base_addr = base + htile_offset;
+      depth_target.size = {width - 1, height - 1, true};
+      registers.SetDepthRenderTarget(depth_target);
+      HW::DepthControl depth_control{};
+      depth_control.z_enable = true;
+      depth_control.z_write_enable = true;
+      depth_control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
+      registers.SetDepthControl(depth_control);
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      shaders.SetEsShaderBase(base + vertex_offset);
+      RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                         {.vertex_count = 3, .instance_count = 1});
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      Require(name, "depth target", static_cast<bool>(depth.image_id), "no target");
+      const auto texels = ReadCachedTexel(name, context, depth.image_id, {}, {width, height, 1});
+      const auto image = context.GetTextureCache().GetImage(depth.image_id).info.extent;
+      Require(name, "depth size", image.width == width && image.height == height, "not as set");
+
+      // A stage that reads a view's constants: the projection and the camera's own place.
+      alignas(16) std::array<float, 144> view{};
+      view[32] = 1.0f;
+      view[32 + 5] = 16.0f / 9.0f;
+      view[32 + 11] = -1.0f;
+      PreparedBindings stage;
+      stage.buffer_sources.push_back(
+          {.address = reinterpret_cast<uint64_t>(view.data()), .size = sizeof(view)});
+
+      SceneDepthCells::About about;
+      std::vector<float> cells(4096);
+      uint64_t seen = 0;
+      // How many depths are read when `targets` are drawn to and then one.
+      const auto reads_after = [&](uint32_t targets, float camera) {
+        view[48 + 12] = camera;
+        SceneDepthCells::Latest(UINT64_MAX, about, {});
+        auto &command = scheduler.Current();
+        RenderExecutorTestAccess::TakeSceneDepth(executor, command, targets, depth.image_id, stage);
+        RenderExecutorTestAccess::TakeSceneDepth(executor, command, targets, depth.image_id, stage);
+        RenderExecutorTestAccess::TakeSceneDepth(executor, command, 1, depth.image_id, stage);
+        RenderExecutorTestAccess::TakeSceneDepth(executor, command, 1, depth.image_id, stage);
+        scheduler.Finish();
+        const auto floats = SceneDepthCells::Latest(seen, about, cells);
+        const auto reads = floats == 0 ? 0 : about.number - seen;
+        seen += reads;
+        cells.resize(floats == 0 ? cells.size() : floats);
+        return reads;
+      };
+      Require(name, "see-through layer of three targets", reads_after(3, 1.0f) == 0, "its depth was read");
+      Require(name, "solid objects of five targets", reads_after(5, 2.0f) == 1, "not read once");
+      Require(name, "camera", about.camera[16 + 12] == 2.0f && about.width == width && about.height == height,
+              "not the solid objects'");
+      constexpr uint32_t columns = (width + 7) / 8;
+      constexpr uint32_t rows = (height + 7) / 8;
+      Require(name, "cells", cells.size() == size_t{columns} * rows * 2, "wrong count");
+      const auto check_cells = [&](const char *how) {
+        for (uint32_t cell = 0; cell < columns * rows; cell++) {
+          float least = 2.0f;
+          float greatest = -1.0f;
+          for (uint32_t y = cell / columns * 8; y < std::min(cell / columns * 8 + 8, height); y++) {
+            for (uint32_t x = cell % columns * 8; x < std::min(cell % columns * 8 + 8, width); x++) {
+              const auto value = std::bit_cast<float>(texels.at(y * width + x));
+              least = std::min(least, value);
+              greatest = std::max(greatest, value);
+            }
+          }
+          Require(name, how, greatest > least && cells[cell * 2] == least && cells[cell * 2 + 1] == greatest,
+                  "not the least and the greatest depth of its pixels");
+        }
+      };
+      check_cells("cells' depths");
+      Require(name, "layer after them", reads_after(3, 3.0f) == 0, "its depth was read");
+      std::printf("[gpu]     %-32s read once, after the solid objects; %u cells exact\n", name,
+                  columns * rows);
       scheduler.Finish();
       context.UnmapMemory(base, allocation_size);
     });
@@ -61412,6 +61584,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--coarse-transparents-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckCoarseTransparents();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--scene-depth-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSceneDepth();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-run-only") == 0) {

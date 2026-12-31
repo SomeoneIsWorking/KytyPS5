@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/sceneDepthCells.h"
 
+#include "common/liveSwitch.h"
 #include "gpu_mesh_shaders/gpu_scene_depth_cells_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -21,6 +22,9 @@ namespace {
 
 // Depths still reduced after the last read.
 constexpr int32_t ReadsLast = 8;
+
+// KYTY_SCENE_DEPTH_UNASKED=1 (default off): reduced without a reader, for replays, which have no game to ask.
+Live::Switch g_unasked("KYTY_SCENE_DEPTH_UNASKED", Live::ParseDefaultOff);
 
 struct Published {
 	std::atomic<int32_t>   wanted {0};
@@ -60,7 +64,7 @@ vk::ImageView DepthView(vk::Device device, const Image& image) {
 } // namespace
 
 bool SceneDepthCells::Wanted() noexcept {
-	return g_published.wanted.load(std::memory_order_relaxed) > 0;
+	return g_published.wanted.load(std::memory_order_relaxed) > 0 || g_unasked.On();
 }
 
 uint32_t SceneDepthCells::Latest(uint64_t after, About& about, std::span<float> cells) {

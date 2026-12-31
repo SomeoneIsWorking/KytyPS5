@@ -12,7 +12,7 @@ struct GraphicContext;
 class Image;
 
 // The depth of the solid objects for tools, before water and other see-through surfaces are drawn.
-// KYTY_SCENE_DEPTH=<path>: once `<path>.request` exists, the depth when drawing into three or more colour
+// KYTY_SCENE_DEPTH=<path>: once `<path>.request` exists, the depth when drawing into five or more colour
 // targets next stops is written to <path>: width and height (uint32), then the rows from the top, a float a
 // pixel as the depth buffer holds it. The request is removed as the copy is recorded.
 // KYTY_SCENE_TARGETS=<path>,<n>: the n-th time such drawing stops, its depth and its colour targets are written to
