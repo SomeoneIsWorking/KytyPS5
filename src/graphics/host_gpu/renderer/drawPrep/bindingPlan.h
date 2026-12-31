@@ -178,7 +178,7 @@ struct VertexRangePlan {
 	std::array<uint8_t, MaxBuffers>  merged_index {}; // per non-empty buffer: its merged range
 };
 
-// P4b-1b dynamic: SetGraphicsDynamicParams' viewports (an empty slot's width already made
+// P4b-1b dynamic: RecordDrawState' viewports (an empty slot's width already made
 // positive, marked in empty_mask) and its scissors before the framebuffer clamp.
 struct DynamicViewportPlan {
 	static constexpr uint32_t MaxViewports = 16;
@@ -311,7 +311,7 @@ enum class RestartDecision : uint8_t { Disabled, Enabled, Scan, Unsupported };
 // below its acquired end); false when none does.
 [[nodiscard]] bool AssignVertexRanges(const ShaderVertexInputInfo& info, VertexRangePlan& ranges,
                                       uint32_t& unassigned);
-// SetGraphicsDynamicParams' viewports and unclamped scissors (P4b-1b); false where a scissor's
+// RecordDrawState' viewports and unclamped scissors (P4b-1b); false where a scissor's
 // clip-rect rule is unsupported (the serial path reports it).
 [[nodiscard]] bool PlanDynamicViewports(const HW::Context& ctx, const vk::PhysicalDeviceLimits& limits,
                                         bool indexed_viewports, DynamicViewportPlan& plan);

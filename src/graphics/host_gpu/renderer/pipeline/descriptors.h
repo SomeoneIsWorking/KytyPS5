@@ -18,6 +18,7 @@
 
 namespace Libs::Graphics {
 
+class RenderContext;
 struct ShaderStageRuntime;
 
 namespace DrawPrep {
@@ -154,6 +155,18 @@ NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
 NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);
 [[nodiscard]] uint32_t
 NativeDescriptorCount(const ShaderRecompiler::IR::DescriptorBinding& binding);
+// Arrays with room for everything appended: the writes point into the other two.
+struct DescriptorArrays {
+	std::vector<vk::DescriptorBufferInfo>& buffers;
+	std::vector<vk::DescriptorImageInfo>&  images;
+	std::vector<vk::WriteDescriptorSet>&   writes;
+};
+// The descriptor writes of a stage's bindings. buffers_only: neither images nor samplers. pushed:
+// the buffers of an earlier push with the same layout still in effect; only changed ones are written.
+void AppendStageDescriptors(RenderContext& context, const PreparedBindings& descriptors,
+                            bool buffers_only, std::vector<uint32_t>& occurrences,
+                            const DescriptorArrays& out,
+                            const std::vector<vk::DescriptorBufferInfo>* pushed);
 [[nodiscard]] vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture,
                                                     uint32_t              element = 0);
 

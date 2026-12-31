@@ -1286,7 +1286,6 @@ private:
 	// The buffer descriptors of the last graphics draw's programs as they are in effect, in
 	// CommitBindings' order; empty when it bound a descriptor set.
 	std::vector<vk::DescriptorBufferInfo> m_pushed_buffers;
-	[[nodiscard]] bool KeepChangedBuffers(vk::WriteDescriptorSet& write, size_t start) const;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
 	std::vector<uint32_t>                 m_image_occurrences;

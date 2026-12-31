@@ -3081,11 +3081,13 @@ private:
 
 // Narrows a continuation's buffer write to the elements that differ from the ones in effect (the
 // last push at this bind point, of the same programs); false when none does.
-bool RenderExecutor::KeepChangedBuffers(vk::WriteDescriptorSet& write, size_t start) const {
-	if (start + write.descriptorCount > m_pushed_buffers.size()) {
+// Cuts `write` to the descriptors that differ from the ones `pushed` before; false: none does.
+static bool KeepChangedBuffers(const std::vector<vk::DescriptorBufferInfo>& pushed,
+                               vk::WriteDescriptorSet& write, size_t start) {
+	if (start + write.descriptorCount > pushed.size()) {
 		return true;
 	}
-	const auto* before = m_pushed_buffers.data() + start;
+	const auto* before = pushed.data() + start;
 	const auto* now    = write.pBufferInfo;
 	uint32_t    first  = 0;
 	uint32_t    end    = write.descriptorCount;
@@ -3102,6 +3104,119 @@ bool RenderExecutor::KeepChangedBuffers(vk::WriteDescriptorSet& write, size_t st
 	write.dstArrayElement = first;
 	write.descriptorCount = end - first;
 	return true;
+}
+
+void AppendStageDescriptors(RenderContext& context, const PreparedBindings& descriptors,
+                            bool buffers_only, std::vector<uint32_t>& occurrences,
+                            const DescriptorArrays& out,
+                            const std::vector<vk::DescriptorBufferInfo>* pushed) {
+	const auto& program = *descriptors.runtime->program;
+	occurrences.assign(descriptors.images.size(), 0);
+	for (const auto& binding: program.bindings.descriptors) {
+		if (buffers_only && (binding.kind == BindingKind::Samplers ||
+		                ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+		                    ShaderRecompiler::IR::ImageResourceClass::None)) {
+			continue;
+		}
+		vk::WriteDescriptorSet write {};
+		write.dstBinding     = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
+		write.descriptorType = NativeDescriptorType(binding.kind);
+		write.descriptorCount   = NativeDescriptorCount(binding);
+		const auto buffer_start = out.buffers.size();
+		const auto image_start  = out.images.size();
+		if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+		    ShaderRecompiler::IR::ImageResourceClass::None) {
+			for (const auto resource: binding.resources) {
+				out.images.push_back(MakeImageInfo(
+				    descriptors.images.at(resource), occurrences.at(resource)++));
+			}
+		} else {
+			switch (binding.kind) {
+				case BindingKind::Buffers:
+					for (const auto resource: binding.resources) {
+						const auto& view = descriptors.buffers.at(resource);
+						EXIT_IF(view.buffer == nullptr);
+						out.buffers.push_back(view);
+					}
+					break;
+				case BindingKind::UniformBuffers: {
+					// KYTY_UNIFORM_BUFFERS: the storage view, its range cut to the uniform
+					// array the shader declares (constant reads stay inside it).
+					const auto max_range = std::min<vk::DeviceSize>(
+					    ShaderRecompiler::IR::UniformBufferBytes,
+					    context.GetGraphics()
+					        .GetPhysicalDeviceProperties()
+					        .limits.maxUniformBufferRange);
+					for (const auto resource: binding.resources) {
+						auto view = descriptors.buffers.at(resource);
+						EXIT_IF(view.buffer == nullptr);
+						view.range = std::min(view.range, max_range);
+						out.buffers.push_back(view);
+					}
+					break;
+				}
+				case BindingKind::BdaPagetable:
+				case BindingKind::FaultBuffer: {
+					auto&       cache      = context.GetBufferCache();
+					const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
+					                             ? cache.GetBdaPageTableBuffer()
+					                             : cache.GetFaultBuffer();
+					out.buffers.emplace_back(bda_buffer->Handle(), 0,
+					                                  bda_buffer->Size());
+					break;
+				}
+				case BindingKind::MipStats: {
+					auto& lod_stats = context.GetLodStats();
+					auto& counters  = descriptors.mip_stats_canary ? lod_stats.CanaryBuffer()
+					                                               : lod_stats.CounterBuffer();
+					out.buffers.emplace_back(counters.Handle(), 0, counters.Size());
+					break;
+				}
+				case BindingKind::FlattenedSrt:
+				case BindingKind::ShaderData:
+				case BindingKind::SharedMemory:
+				case BindingKind::Gds: {
+					const vk::DescriptorBufferInfo* view = &descriptors.gds;
+					if (binding.kind == BindingKind::FlattenedSrt) {
+						view = &descriptors.flattened_srt;
+					} else if (binding.kind == BindingKind::ShaderData) {
+						view = &descriptors.shader_data_buffer;
+					} else if (binding.kind == BindingKind::SharedMemory) {
+						view = &descriptors.shared_memory;
+					}
+					EXIT_IF(view->buffer == nullptr);
+					out.buffers.push_back(*view);
+					break;
+				}
+				case BindingKind::Samplers:
+					for (const auto resource: binding.resources) {
+						const auto sampler = descriptors.samplers.at(resource);
+						EXIT_IF(sampler == nullptr);
+						out.images.emplace_back(sampler, nullptr,
+						                                 vk::ImageLayout::eUndefined);
+					}
+					break;
+				case BindingKind::Count: EXIT("invalid descriptor binding kind");
+			}
+		}
+		if (out.buffers.size() != buffer_start) {
+			write.pBufferInfo = out.buffers.data() + buffer_start;
+			if (pushed != nullptr && !KeepChangedBuffers(*pushed, write, buffer_start)) {
+				continue;
+			}
+		}
+		if (out.images.size() != image_start) {
+			write.pImageInfo = out.images.data() + image_start;
+		}
+		out.writes.push_back(write);
+	}
+	for (uint32_t i = 0; !buffers_only && i < descriptors.images.size(); i++) {
+		const auto expected =
+		    descriptors.images[i].mip_views.empty()
+		        ? 1u
+		        : static_cast<uint32_t>(descriptors.images[i].mip_views.size());
+		EXIT_IF(occurrences[i] != expected);
+	}
 }
 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
@@ -3280,112 +3395,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		transitions_scope.Stop();
 		CommitStats::StepMark(CommitStats::Step::CbTransitions);
 		const CommitStats::SubScope build_scope(CommitStats::Sub::DescBuild);
-		m_image_occurrences.assign(descriptors.images.size(), 0);
-		for (const auto& binding: program.bindings.descriptors) {
-			if (partial && (binding.kind == BindingKind::Samplers ||
-			                ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
-			                    ShaderRecompiler::IR::ImageResourceClass::None)) {
-				continue;
-			}
-			vk::WriteDescriptorSet write {};
-			write.dstBinding     = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
-			write.descriptorType = NativeDescriptorType(binding.kind);
-			write.descriptorCount   = NativeDescriptorCount(binding);
-			const auto buffer_start = m_descriptor_buffers.size();
-			const auto image_start  = m_descriptor_images.size();
-			if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
-			    ShaderRecompiler::IR::ImageResourceClass::None) {
-				for (const auto resource: binding.resources) {
-					m_descriptor_images.push_back(MakeImageInfo(
-					    descriptors.images.at(resource), m_image_occurrences.at(resource)++));
-				}
-			} else {
-				switch (binding.kind) {
-					case BindingKind::Buffers:
-						for (const auto resource: binding.resources) {
-							const auto& view = descriptors.buffers.at(resource);
-							EXIT_IF(view.buffer == nullptr);
-							m_descriptor_buffers.push_back(view);
-						}
-						break;
-					case BindingKind::UniformBuffers: {
-						// KYTY_UNIFORM_BUFFERS: the storage view, its range cut to the uniform
-						// array the shader declares (constant reads stay inside it).
-						const auto max_range = std::min<vk::DeviceSize>(
-						    ShaderRecompiler::IR::UniformBufferBytes,
-						    m_context.GetGraphics()
-						        .GetPhysicalDeviceProperties()
-						        .limits.maxUniformBufferRange);
-						for (const auto resource: binding.resources) {
-							auto view = descriptors.buffers.at(resource);
-							EXIT_IF(view.buffer == nullptr);
-							view.range = std::min(view.range, max_range);
-							m_descriptor_buffers.push_back(view);
-						}
-						break;
-					}
-					case BindingKind::BdaPagetable:
-					case BindingKind::FaultBuffer: {
-						auto&       cache      = m_context.GetBufferCache();
-						const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
-						                             ? cache.GetBdaPageTableBuffer()
-						                             : cache.GetFaultBuffer();
-						m_descriptor_buffers.emplace_back(bda_buffer->Handle(), 0,
-						                                  bda_buffer->Size());
-						break;
-					}
-					case BindingKind::MipStats: {
-						auto& lod_stats = m_context.GetLodStats();
-						auto& counters  = descriptors.mip_stats_canary ? lod_stats.CanaryBuffer()
-						                                               : lod_stats.CounterBuffer();
-						m_descriptor_buffers.emplace_back(counters.Handle(), 0, counters.Size());
-						break;
-					}
-					case BindingKind::FlattenedSrt:
-					case BindingKind::ShaderData:
-					case BindingKind::SharedMemory:
-					case BindingKind::Gds: {
-						const vk::DescriptorBufferInfo* view = &descriptors.gds;
-						if (binding.kind == BindingKind::FlattenedSrt) {
-							view = &descriptors.flattened_srt;
-						} else if (binding.kind == BindingKind::ShaderData) {
-							view = &descriptors.shader_data_buffer;
-						} else if (binding.kind == BindingKind::SharedMemory) {
-							view = &descriptors.shared_memory;
-						}
-						EXIT_IF(view->buffer == nullptr);
-						m_descriptor_buffers.push_back(*view);
-						break;
-					}
-					case BindingKind::Samplers:
-						for (const auto resource: binding.resources) {
-							const auto sampler = descriptors.samplers.at(resource);
-							EXIT_IF(sampler == nullptr);
-							m_descriptor_images.emplace_back(sampler, nullptr,
-							                                 vk::ImageLayout::eUndefined);
-						}
-						break;
-					case BindingKind::Count: EXIT("invalid descriptor binding kind");
-				}
-			}
-			if (m_descriptor_buffers.size() != buffer_start) {
-				write.pBufferInfo = m_descriptor_buffers.data() + buffer_start;
-				if (partial && !KeepChangedBuffers(write, buffer_start)) {
-					continue;
-				}
-			}
-			if (m_descriptor_images.size() != image_start) {
-				write.pImageInfo = m_descriptor_images.data() + image_start;
-			}
-			m_descriptor_writes.push_back(write);
-		}
-		for (uint32_t i = 0; !partial && i < descriptors.images.size(); i++) {
-			const auto expected =
-			    descriptors.images[i].mip_views.empty()
-			        ? 1u
-			        : static_cast<uint32_t>(descriptors.images[i].mip_views.size());
-			EXIT_IF(m_image_occurrences[i] != expected);
-		}
+		AppendStageDescriptors(m_context, descriptors, partial, m_image_occurrences,
+		                       {m_descriptor_buffers, m_descriptor_images, m_descriptor_writes},
+		                       partial ? &m_pushed_buffers : nullptr);
 
 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
 		EXIT_IF(prepared->shader_data.size() != shader_data_dwords);

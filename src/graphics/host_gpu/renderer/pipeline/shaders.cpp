@@ -525,7 +525,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	if (PipelineDynamicRasterStateEnabled()) {
 		// Core Vulkan 1.3 (no feature bit). The key holds zeroes for these fields; the draw records
-		// the values from the same registers (SetGraphicsDynamicParams).
+		// the values from the same registers (RecordDrawState).
 		dynamic_states.push_back(vk::DynamicState::eCullMode);
 		dynamic_states.push_back(vk::DynamicState::eFrontFace);
 #if !defined(__APPLE__)

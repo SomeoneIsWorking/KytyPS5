@@ -536,7 +536,7 @@ using GraphicsPipelineCreateHook =
 
 // KYTY_PIPELINE_DYNAMIC_STATE (default on): cull mode, front face, the depth-bounds test enable and
 // the depth bounds are dynamic state of every renderer graphics pipeline, recorded per draw by
-// SetGraphicsDynamicParams, instead of pipeline-key fields (=0: baked into each pipeline).
+// RecordDrawState, instead of pipeline-key fields (=0: baked into each pipeline).
 [[nodiscard]] bool PipelineDynamicRasterStateEnabled();
 
 void LogPipelineTrace(const char* phase, uint64_t vertex_program_id, uint64_t pixel_program_id);

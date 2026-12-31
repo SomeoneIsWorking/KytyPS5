@@ -66,6 +66,10 @@ struct DepthTargetPrediction {
 [[nodiscard]] bool PredictRenderDepthTarget(const GraphicContext& graphics, const HW::Context& hw,
                                             DepthTargetPrediction& prediction);
 
+// The tests, clears, bounds and stencil operations of a draw with a depth target: every field of
+// RenderDepthInfo but the description and the image. Any thread.
+void ReadDepthState(const HW::Context& hw, RenderDepthInfo& r);
+
 inline vk::ImageAspectFlags DepthFeedbackAspects(vk::ImageAspectFlags draw_writes,
                                                  const ImageViewInfo& target,
                                                  const ImageViewInfo& sampled) {

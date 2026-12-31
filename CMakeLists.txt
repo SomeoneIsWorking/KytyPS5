@@ -319,6 +319,8 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawBlock/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawBlock/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawPrep/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawPrep/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.cpp"
@@ -1215,6 +1217,19 @@ if(LINUX)
 	target_link_libraries(cp_recorder_tests Threads::Threads)
 endif()
 
+# Draws built into one block, against the same draws recorded one by one (renderer/drawBlock).
+add_executable(draw_block_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/DrawBlockTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawBlock/blockEncoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawBlock/drawValues.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandStream.cpp"
+)
+target_link_libraries(draw_block_tests common fmt::fmt Vulkan::Headers xxhash)
+target_include_directories(draw_block_tests PRIVATE ${inc_headers})
+if(LINUX)
+	target_link_libraries(draw_block_tests Threads::Threads)
+endif()
+
 # P3 op stream (command_processor/cpOps.h): every op kind through the op ring, wrap-around and a
 # producer/consumer thread pair, without a Vulkan device (KYTY_CP_SEQ).
 add_executable(cp_sequencer_tests EXCLUDE_FROM_ALL
@@ -1320,6 +1335,7 @@ if(BUILD_TESTING)
 	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
 	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
 	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
+	add_test(NAME draw_block COMMAND $<TARGET_FILE:draw_block_tests>)
 	add_test(NAME cp_capture COMMAND $<TARGET_FILE:cp_capture_tests>)
 	add_test(NAME cp_sequencer COMMAND $<TARGET_FILE:cp_sequencer_tests>)
 	add_test(NAME image_exact_lookup
@@ -2590,6 +2606,7 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		binding_path_tests
 		cp_recorder_tests
+		draw_block_tests
 		cp_capture_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
