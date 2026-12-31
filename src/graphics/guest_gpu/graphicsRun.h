@@ -228,6 +228,7 @@ private:
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;
+	friend struct GuestGpuTestAccess;
 };
 } // namespace Libs::Graphics
 

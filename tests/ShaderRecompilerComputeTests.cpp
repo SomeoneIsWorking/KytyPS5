@@ -722,6 +722,10 @@ struct TextureCacheTestAccess {
   }
 };
 
+struct GuestGpuTestAccess {
+  static void ProcessCommands(GuestGpu &gpu) { gpu.ProcessCommands(); }
+};
+
 struct RenderExecutorTestAccess {
   static RecordTarget Target(RenderExecutor &executor) {
     return executor.m_context.GetCommandScheduler().CommitterTarget();
@@ -19125,13 +19129,23 @@ public:
           processor.BufferInit();
           const auto pixels = read();
           check(stage, pixels);
-          Require(name, stage, pixels == serial && *label == value,
+          Require(name, stage, pixels == serial,
                   "the draws around the wait differ from the serial draws");
+          // KYTY_LABEL_MODE=split and completion: the completed tick queued the label's write to
+          // this (GPU) thread, which is still inside the test's own command.
+          scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+          GuestGpuTestAccess::ProcessCommands(context.GetGpu());
+          Require(name, stage, *label == value,
+                  "the label is " + std::to_string(*label) + ", not " + std::to_string(value));
           const auto p = totals.prefetch_published.load() - published;
           const auto a = totals.prefetch_adopted.load() - adopted;
           const auto s = totals.prefetch_skipped.load() - skipped;
           const bool mismatch = CpSeq::PrefetchMode() == 2;
-          const uint64_t expected = prefetched ? 1u : 0u;
+          // KYTY_CP_WAIT_JOURNAL passes the wait on the stream's own label, so nothing is prefetched.
+          const auto *journal = std::getenv("KYTY_CP_WAIT_JOURNAL");
+          const bool stops = journal == nullptr || std::strcmp(journal, "0") == 0 ||
+                             CpSeq::VerifyMode() != 0;
+          const uint64_t expected = prefetched && stops ? 1u : 0u;
           const auto *code_cert = std::getenv("KYTY_DRAW_PREP_CODE_CERT");
           const uint64_t commits =
               code_cert == nullptr || std::strcmp(code_cert, "0") != 0 ? 2u : 0u;
