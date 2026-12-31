@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawLead.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
 #include "graphics/host_gpu/renderer/drawPrep/window.h"
@@ -1036,6 +1037,7 @@ struct Engine::Slot {
 	// KYTY_DRAW_RUN_KEY_DIAG: the key's part hashes (only while the switch is on).
 	DrawRun::KeyParts run_parts {};
 	bool              run_parts_valid = false;
+	LeadNote          lead; // only while LeadEnabled()
 };
 
 namespace {
@@ -1204,6 +1206,9 @@ struct Engine::Workers {
 		Phases::Mark(Phases::Phase::RunKey);
 		PlanBindings(slot, plan_context, t_worker_number != 0);
 		Phases::Mark(Phases::Phase::Plan);
+		if (LeadEnabled()) [[unlikely]] {
+			NoteLeadPrepared(slot.plan, slot.lead);
+		}
 		slot.worker_prepared = true;
 		window.Complete(seq);
 		Phases::End(Phases::Phase::Complete);
@@ -1347,6 +1352,10 @@ void Engine::FillSlot(Slot& slot, uint64_t submit_id, const DrawIndexArgs* index
 	slot.after_stop      = 0;
 	slot.speculative     = false;
 	slot.repeat_packet   = RepeatTrace::Enabled() ? RepeatTrace::TakeDrawPacket() : 0;
+	if (LeadEnabled()) [[unlikely]] {
+		slot.lead.parsed   = LeadNow();
+		slot.lead.admitted = m_admitted_ns != 0 ? m_admitted_ns : slot.lead.parsed;
+	}
 }
 
 bool Engine::Submit(uint64_t submit_id, const DrawIndexArgs* index_args,
@@ -1544,6 +1553,9 @@ Engine::Slot& Engine::ReadyHead() {
 		HashForRepeatTrace(slot);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepSelfPrepared);
 		OwnedCounters::Add(g_totals.head_self, 1);
+		if (LeadEnabled()) [[unlikely]] {
+			slot.lead.prepared = LeadNow();
+		}
 		if (stats_start != 0) {
 			CommitStats::NoteHead(CommitStats::Now() - stats_start, 0);
 		}
@@ -1732,6 +1744,7 @@ void Engine::ExecuteIndirect(uint64_t position, const std::function<void()>& dra
 	executor.m_in_engine_commit    = commit;
 	{
 		const CpGaps::DrawCommitScope gap;
+		const auto                    start = LeadEnabled() ? LeadNow() : 0;
 		const ResolveCensus::DrawScope census(
 		    slot.prepared.ok ? slot.prepared.coherence_generation : 0,
 		    slot.prepared.structure_generation, m_renderer.GetBufferCache().Tracker());
@@ -1739,6 +1752,11 @@ void Engine::ExecuteIndirect(uint64_t position, const std::function<void()>& dra
 		CommitStats::BeginDraw();
 		draw();
 		CommitStats::EndDraw();
+		if (start != 0) [[unlikely]] {
+			PassLead::DrawSample lead {.back = PassLead::Back::Indirect};
+			lead.times = {slot.lead.admitted, slot.lead.parsed, slot.lead.prepared, start};
+			FinishLead(lead, true);
+		}
 		if (!executor.m_binding_plan_active) {
 			ResolveCensus::NoteSerial(ResolveCensus::Serial::NoPlan);
 		}
@@ -1857,6 +1875,15 @@ void Engine::SummaryLine::Print() {
 }
 
 void Engine::Commit(Slot& slot) {
+	std::optional<PassLead::DrawSample> lead;
+	if (LeadEnabled()) [[unlikely]] {
+		const auto start = LeadNow();
+		lead = ObserveLead(m_renderer.GetBufferCache(), slot.prepared, slot.plan,
+		                   slot.kind == DrawKind::Index ? &slot.index_args : nullptr, slot.lead);
+		if (auto* state = CpGaps::t_state; state != nullptr) {
+			state->lead.AddOwnTime(lead->times.started - start);
+		}
+	}
 	Profiler::ScopedFrameWait commit_time(Profiler::FrameWait::DrawPrepCommit);
 	const CpGaps::DrawCommitScope gap;
 	const ResolveCensus::DrawScope census(
@@ -1889,7 +1916,8 @@ void Engine::Commit(Slot& slot) {
 	} else {
 		executor.DrawAuto(slot.submit_id, scheduler.Current(), slot.auto_args);
 	}
-	if (!executor.m_binding_plan_active) {
+	const bool plan_used = executor.m_binding_plan_active;
+	if (!plan_used) {
 		ResolveCensus::NoteSerial(ResolveCensus::Serial::NoPlan);
 	}
 	executor.m_in_engine_commit = false;
@@ -1929,6 +1957,9 @@ void Engine::Commit(Slot& slot) {
 	TexelImageLookup::PrintSummary();
 	XFrameReuse::PrintSummary();
 	CommitStats::StepMark(CommitStats::Step::GapCommitTail);
+	if (lead.has_value()) [[unlikely]] {
+		FinishLead(*lead, plan_used);
+	}
 }
 
 void Engine::NoteFence() {

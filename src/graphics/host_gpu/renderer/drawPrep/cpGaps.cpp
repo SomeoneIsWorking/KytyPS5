@@ -11,12 +11,22 @@
 
 namespace Libs::Graphics::CpGaps {
 
-DrawCommitScope::DrawCommitScope() noexcept {
-	static const bool enabled = [] {
+bool PassStatsEnabled() noexcept {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	return static_cast<bool>(Common::Once(enabled_once, [] {
 		const auto* value = std::getenv("KYTY_CP_PASS_STATS");
 		return value != nullptr && std::strcmp(value, "1") == 0;
-	}();
-	if (enabled && t_state != nullptr) {
+	}));
+}
+
+uint64_t SteadyNs() noexcept {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+DrawCommitScope::DrawCommitScope() noexcept {
+	if (PassStatsEnabled() && t_state != nullptr) {
 		m_state = t_state;
 		m_previous = m_state->draw_pass_sample;
 		m_state->draw_pass_sample = &m_sample;
@@ -69,12 +79,6 @@ const char* CatName(Cat cat) noexcept {
 }
 
 namespace {
-
-uint64_t SteadyNs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                 std::chrono::steady_clock::now().time_since_epoch())
-	                                 .count());
-}
 
 struct Report {
 	uint64_t start_ns  = 0;
@@ -193,6 +197,9 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 		            static_cast<double>(pass.shader_byte_reduction) / frames);
 		pass = {};
 	}
+	for (const auto& lead: state.lead.TakeLines()) {
+		std::printf("%s\n", lead.c_str());
+	}
 	std::fflush(stdout);
 	report.frames    = 0;
 }
@@ -290,6 +297,7 @@ void NoteFrame() {
 		RememberFrame(*state, now_tsc);
 	}
 	report.frames++;
+	state->lead.EndFrame();
 	const auto now_ns = SteadyNs();
 	// KYTY_CP_GAP_STATS_INTERVAL_MS (default 10000): the line's period (shorter for live A/B slots).
 	static const uint64_t interval_ns = [] {

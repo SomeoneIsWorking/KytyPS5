@@ -292,16 +292,6 @@ bool PredictTargets(const GraphicContext& graphics, const HW::Context& ctx,
 	return true;
 }
 
-uint32_t IndexElementSize(uint32_t index_type_and_size) {
-	switch (static_cast<Prospero::IndexType>(index_type_and_size)) {
-		case Prospero::IndexType::kIndex16: return 2;
-		case Prospero::IndexType::kIndex32: return 4;
-		case Prospero::IndexType::kIndex8: return 1;
-		default: break;
-	}
-	return 0;
-}
-
 void PlanPipeline(const BindingPlanContext& context, const RegisterSnapshot& registers,
                   const DrawIndexArgs* index_args, const PreparedDraw& prepared,
 	              BindingPlan& plan, bool prefetch_only = false) {
@@ -448,6 +438,16 @@ void PlanVertexRanges(const PreparedDraw& prepared, VertexRangePlan& ranges) {
 }
 
 } // namespace
+
+uint32_t IndexElementSize(uint32_t index_type_and_size) {
+	switch (static_cast<Prospero::IndexType>(index_type_and_size)) {
+		case Prospero::IndexType::kIndex16: return 2;
+		case Prospero::IndexType::kIndex32: return 4;
+		case Prospero::IndexType::kIndex8: return 1;
+		default: break;
+	}
+	return 0;
+}
 
 uint32_t BindingParts() {
 	static const uint32_t parts = [] {

@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/textureSetCensus.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawLead.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
@@ -1630,6 +1631,7 @@ void GuestGpu::Enqueue(Submission submission) {
 		intake.constant_commands = submission.constant_commands;
 		intake.graphics          = submission.type == SubmissionType::Graphics;
 		intake.reset_processor   = submission.reset_processor;
+		intake.admitted_ns       = DrawPrep::LeadEnabled() ? DrawPrep::LeadNow() : 0;
 		m_sequencer->Admit(intake);
 	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
@@ -5516,6 +5518,7 @@ bool CommandProcessor::SequenceSubmission(const CpSeq::Intake& intake) {
 	// caught up meanwhile (the next draw starts a burst, FrameEvent DrawPrepCommitWaitsStart).
 	if (m_draw_prep != nullptr) {
 		m_draw_prep->NoteStop(2);
+		m_draw_prep->NoteSubmission(intake.admitted_ns);
 	}
 	m_last_label_known = false;
 	// The front's part of GuestGpu::Process's first slice.

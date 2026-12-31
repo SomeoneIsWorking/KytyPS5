@@ -37,6 +37,8 @@
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
+#include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/drawLead.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
@@ -19194,6 +19196,57 @@ public:
                 depth_processed == depth_serial,
                 "the command processor's draws with depth differ from the serial draws");
         check_bindings("binding plans with depth", depth_bindings_before);
+        // CpLead (drawPrep/drawLead.h): the two draws without a color target, parsed by the
+        // sequencer and prepared by a worker, once their pipelines exist.
+        if (DrawPrep::LeadEnabled() && DrawPrep::BindingParts() != 0 &&
+            mode == DrawPrep::Mode::Parallel && CpSeq::ConfiguredMode() == CpSeq::Mode::Thread) {
+          CpGaps::AttachThread();
+          registers.SetRenderTargetMask(0);
+          std::vector<std::string> lines;
+          for (int pass = 0; pass < 3; pass++) {
+            shaders.SetPsShaderBase(pixel_addresses[0]);
+            CpSeq::Sequencer sequencer(processor);
+            processor.AttachSequencer(&sequencer);
+            sequencer.Start();
+            processor.BufferInit();
+            CpSeq::Intake intake;
+            intake.sequence = 1;
+            intake.commands = stream;
+            intake.admitted_ns = DrawPrep::LeadNow();
+            sequencer.Admit(intake);
+            // The draws are parsed and prepared before the first commit.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            Pm4Execution execution;
+            bool handoff = false;
+            bool complete = false;
+            for (uint32_t slice = 0; slice < 100000 && !complete && !handoff; slice++) {
+              complete = processor.ResolveSubmission(execution, 1, stream, handoff) ==
+                         Pm4ProcessResult::Complete;
+            }
+            Require(name, "depth-only stream", complete && !handoff,
+                    "the depth-only draws did not complete");
+            sequencer.Stop();
+            processor.DetachSequencer();
+            CpGaps::t_state->lead.EndFrame();
+            lines = CpGaps::t_state->lead.TakeLines();
+          }
+          registers.SetRenderTargetMask(0xf);
+          processor.BufferInit();
+          Require(name, "depth-only lead", lines.size() == 1, "the depth-only draws gave no line");
+          const auto field = [&](const std::string &key) {
+            const auto at = lines[0].find(" " + key + "=");
+            return at == std::string::npos
+                       ? -1.0
+                       : std::strtod(lines[0].c_str() + at + key.size() + 2, nullptr);
+          };
+          Require(name, "depth-only lead",
+                  field("draws") == 2.0 && field("eligible_pct") == 100.0 &&
+                      field("changed_draws") == 0.0 && field("lead_prepared_ms") > 5.0 &&
+                      field("lead_parsed_ms") >= field("lead_prepared_ms") &&
+                      field("lead_admitted_ms") >= field("lead_parsed_ms") &&
+                      field("lead_admitted_ms") < 1000.0,
+                  lines[0]);
+        }
         registers.SetDepthControl({});
         registers.SetDepthRenderTarget({});
         shaders.SetPsShaderBase(pixel_addresses[0]);

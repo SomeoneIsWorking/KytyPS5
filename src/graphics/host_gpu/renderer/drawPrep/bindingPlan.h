@@ -290,6 +290,8 @@ PlannedPipeline(const PipelineCache& cache, const BindingPlan& plan,
 // Shared with the serial draw path (renderDraw.cpp), so the two cannot differ:
 // GetDrawTopology (false: nothing is drawn).
 [[nodiscard]] bool DrawTopology(const HW::UserConfig& user_config, vk::PrimitiveTopology& topology);
+// Bytes per index of a VGT index type; 0 for an unknown one.
+[[nodiscard]] uint32_t IndexElementSize(uint32_t index_type_and_size);
 // ResolvePrimitiveRestart without its index scan: Scan when only the scan can decide (a custom
 // reset index), Unsupported where it stops the emulator.
 enum class RestartDecision : uint8_t { Disabled, Enabled, Scan, Unsupported };

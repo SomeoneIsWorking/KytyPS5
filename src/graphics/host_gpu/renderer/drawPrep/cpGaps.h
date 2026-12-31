@@ -3,6 +3,7 @@
 
 #include "common/onceValue.h"
 #include "graphics/guest_gpu/serviceKind.h"
+#include "graphics/host_gpu/renderer/drawPrep/passLead.h"
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -343,6 +344,7 @@ struct ThreadState {
 	std::array<uint64_t, CatCount> frame_in_commit {};
 	std::array<uint64_t, CatCount> frame_calls {};
 	uint64_t                       frame_tsc = 0;
+	PassLead::Ledger               lead; // the CpLead lines, with the CpPass ones
 };
 inline constinit thread_local ThreadState* t_state = nullptr;
 
@@ -367,6 +369,9 @@ public:
 private:
 	ThreadState* m_state = nullptr;
 };
+
+[[nodiscard]] bool     PassStatsEnabled() noexcept; // KYTY_CP_PASS_STATS=1
+[[nodiscard]] uint64_t SteadyNs() noexcept;
 
 // KYTY_CP_PASS_STATS=1 with KYTY_CP_GAP_STATS=1 records the same inclusive commit
 // boundary by the final draw's attachment signature. Non-draw commits remain unclassified.

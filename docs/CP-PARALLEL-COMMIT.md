@@ -105,6 +105,18 @@ chooses other units: the shared state is the list above, and the caches still ha
 `Ring::WaitPublished` is its headroom; parallel recording only pays once it nears zero.
 `KYTY_CP_GAP_STATS=1` splits the resolver's wall time by cause (cpGaps.h).
 
+`KYTY_CP_PASS_STATS=1` with it adds a `CpLead:` line for each size of depth-only pass (`drawPrep/passLead.h`, `drawLead.h`): what a
+second thread could commit of it. Reads only; the time it takes on the resolver is `own_ms`, outside the commits.
+
+- `eligible_pct`: draws whose buffers are all clean in a buffer or CPU-dirty and at most 16 KB, by the plan of the preparing thread;
+  `eligible_plain_pct` leaves out those with a texture. `back:` counts the others by the first reason met.
+- `lead_prepared_ms`, `lead_parsed_ms`, `lead_admitted_ms`: from the preparation, the parsing and the game's submission of a frame's
+  first draw to its commit, with the least of the interval. `last_prepared_after_ms`: how long after that commit the last draw was prepared.
+- `changed_draws`, `changed_ranges`: totals of the interval, draws whose shader buffers up to 16 KB hold other bytes at the commit than
+  at the end of their preparation. `checked_age_ms` is the mean time between the two; a change outside it is not seen.
+- `saved_ms`: the pass's commits moved to a thread that starts each draw once it is prepared, less the wait for the last of them at the
+  pass's first draw. `saved_plain_ms` moves only draws without a texture.
+
 The game's `DrawPrep 10s` console line ends with the heads the CP prepared itself, the heads it
 waited for (all, and deep: more than two slots in the window) with its spin on them, and the cold
 wakes (`DrawPrep::Totals`). With `KYTY_CPU_RESERVE=cp` every thread the CP thread creates

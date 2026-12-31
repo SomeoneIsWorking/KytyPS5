@@ -96,6 +96,7 @@ struct Intake {
 	std::span<const uint32_t> constant_commands;
 	bool                      graphics        = true; // false: a CPU flip preparation
 	bool                      reset_processor = false;
+	uint64_t                  admitted_ns     = 0; // only for the CpLead lines (passLead.h)
 };
 
 class Sequencer {

@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/coherenceLog.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
+#include "graphics/host_gpu/renderer/drawPrep/passLead.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/drawPrep/window.h"
 #include "graphics/host_gpu/renderer/drawPrep/workerGate.h"
@@ -2062,6 +2063,115 @@ void TestGapLedgerServiceKinds() {
 	}
 }
 
+// CpLead (passLead.h): what keeps a depth-only draw on the command processor.
+void TestLeadRanges() {
+	using namespace PassLead;
+	Check(ClassifyRange({.size = 1u << 20u, .has_buffer = true}) == Back::None,
+	      "lead: a clean range in a buffer goes to the second thread");
+	Check(ClassifyRange({.size = 64}) == Back::NoBuffer, "lead: a clean range without a buffer");
+	Check(ClassifyRange({.size = SmallRange, .cpu_dirty = true}) == Back::None,
+	      "lead: a small dirty range is copied, with or without a buffer");
+	Check(ClassifyRange({.size = SmallRange + 1, .cpu_dirty = true, .has_buffer = true}) ==
+	          Back::LargeDirty,
+	      "lead: a larger dirty range");
+	Check(ClassifyRange({.size = 64, .cpu_dirty = true, .gpu_dirty = true, .has_buffer = true}) ==
+	          Back::ChipWritten,
+	      "lead: a dirty range the GPU wrote too");
+	Check(ClassifyRange({.size = 64, .gpu_dirty = true, .has_buffer = true}) == Back::None,
+	      "lead: a range only the GPU wrote is in its buffer");
+}
+
+// A constant changed after the hash of the preparation is reported; unchanged, larger and
+// unreadable ranges are not.
+void TestLeadConstants() {
+	using namespace PassLead;
+	std::vector<uint8_t> memory(SmallRange + 1, 7);
+	std::vector<uint8_t> constants(256, 3);
+	const auto           at = [](const std::vector<uint8_t>& bytes) {
+		return reinterpret_cast<uint64_t>(bytes.data());
+	};
+	const std::array<GuestRange, 5> ranges {{{at(constants), 128},
+	                                         {at(constants) + 128, 128},
+	                                         {at(memory), memory.size()},
+	                                         {},
+	                                         {1, 64}}};
+	const ReadGuest read = [](uint64_t address, void* data, uint64_t size) {
+		if (address == 1) {
+			return false;
+		}
+		std::memcpy(data, reinterpret_cast<const void*>(address), size);
+		return true;
+	};
+	std::vector<uint64_t> before;
+	std::vector<uint64_t> after;
+	HashRanges(ranges, read, before);
+	HashRanges(ranges, read, after);
+	auto check = CompareHashes(before, after);
+	Check(check.checked == 2 && check.changed == 0, "lead: unchanged constants are not reported");
+	memory[0]      = 8;
+	constants[200] = 4;
+	HashRanges(ranges, read, after);
+	check = CompareHashes(before, after);
+	Check(check.checked == 2 && check.changed == 1, "lead: the changed constant is reported");
+	Check(CompareHashes({}, after).checked == 0, "lead: a draw without earlier hashes");
+}
+
+double LeadField(const std::string& line, const std::string& name) {
+	const auto at = line.find(" " + name + "=");
+	return at == std::string::npos ? NAN : std::strtod(line.c_str() + at + name.size() + 2, nullptr);
+}
+
+// Two frames of three draws of 1 ms: prepared 4 ms ahead (the second thread is done before its
+// turn), then only as each draw's turn comes (it saves nothing until the last draw overlaps).
+void TestLeadAccount() {
+	using namespace PassLead;
+	constexpr uint64_t ms = 1'000'000;
+	Ledger             ledger;
+	const auto         add = [&](uint64_t prepared, uint64_t started, Back back, bool textured,
+                         uint32_t changed) {
+		ledger.Add({.key       = {2048, 2048},
+		            .times     = {.admitted = 10 * ms,
+		                          .parsed   = prepared - ms,
+		                          .prepared = prepared,
+		                          .started  = started,
+		                          .ended    = started + ms},
+		            .back      = back,
+		            .textured  = textured,
+		            .clean     = 2,
+		            .copied    = 4,
+		            .constants = {.checked = 4, .changed = changed}});
+	};
+	add(20 * ms, 24 * ms, Back::None, false, 0);
+	add(20 * ms, 25 * ms, Back::None, true, 2);
+	add(20 * ms, 26 * ms, Back::LargeDirty, false, 0);
+	ledger.EndFrame();
+	add(40 * ms, 40 * ms, Back::None, false, 0);
+	add(41 * ms, 41 * ms, Back::None, false, 0);
+	add(42 * ms, 42 * ms, Back::None, false, 0);
+	ledger.EndFrame();
+	ledger.EndFrame(); // a frame without the pass
+	const auto lines = ledger.TakeLines();
+	Check(lines.size() == 1 && lines[0].starts_with("CpLead: 2048x2048 frames=2 draws=3.0 "),
+	      "lead: one line for the pass");
+	if (lines.size() != 1) {
+		return;
+	}
+	const auto is = [&](const char* name, double value) {
+		return std::abs(LeadField(lines[0], name) - value) < 0.06;
+	};
+	Check(is("commit_ms", 3) && is("eligible_pct", 83.3) && is("eligible_plain_pct", 66.7) &&
+	          is("large-dirty", 0.5) && is("no-buffer", 0),
+	      "lead: eligible draws and the reasons of the others");
+	Check(is("changed_draws", 1) && is("changed_ranges", 2) && is("checked_ranges", 12),
+	      "lead: changed constants");
+	Check(is("lead_prepared_ms", 2) && is("lead_prepared_least", 0) && is("lead_parsed_ms", 3) &&
+	          is("lead_admitted_ms", 22) && is("last_prepared_after_ms", 1),
+	      "lead: from admission, parsing and preparation to the first commit");
+	// First frame: 2 ms moved, done at 22 ms, before 24 ms. Second: 3 ms moved, done 3 ms late.
+	Check(is("saved_ms", 1) && is("saved_plain_ms", 0.5), "lead: what a second thread would save");
+	Check(ledger.TakeLines().empty(), "lead: a printed interval is forgotten");
+}
+
 void TestGapLedgerFlushAndOverflow() {
 	using CpGaps::Cat;
 	CpGaps::Ledger ledger;
@@ -2147,6 +2257,9 @@ int main(int argc, char** argv) {
 	TestGapLedgerExclusive();
 	TestGapLedgerPhasesAndNested();
 	TestGapLedgerServiceKinds();
+	TestLeadRanges();
+	TestLeadConstants();
+	TestLeadAccount();
 	TestGapLedgerFlushAndOverflow();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "DrawPrepTests: %d failure(s)\n", g_failures);
