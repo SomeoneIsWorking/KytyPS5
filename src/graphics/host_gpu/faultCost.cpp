@@ -134,6 +134,7 @@ LiveSnapshot TakeLive(uint64_t frames, uint64_t now) {
 		s.bda_copies[i]  = g_live.bda_copies[i].load(std::memory_order_relaxed);
 		s.bda_buffers[i] = g_live.bda_buffers[i].load(std::memory_order_relaxed);
 	}
+	s.bda_ranges      = g_live.bda_ranges.load(std::memory_order_relaxed);
 	s.faults          = g_live.faults.load(std::memory_order_relaxed);
 	s.fault_ns        = g_live.fault_ns.load(std::memory_order_relaxed);
 	s.protect_calls   = g_live.protect_calls.load(std::memory_order_relaxed);
