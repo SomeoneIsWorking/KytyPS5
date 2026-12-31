@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
+#include "common/prepPhases.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -589,6 +590,7 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
 			stage.shader_data_valid =
 			    PlanShaderData(program, data, stage.shader_data, stage.mip_stats_active);
 		}
+		const auto textures_start = Common::PrepPhases::SubStart();
 		if (BindingPartEnabled(parts, BindingPart::Samplers)) {
 			stage.samplers_valid = PlanSamplers(*context.samplers, program, data, stage);
 		}
@@ -600,6 +602,7 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
 			    PlanTextureHashes(program, data, memo ? context.texture_memo : nullptr, stage);
 			stage.texture_tags_valid = stage.texture_tags_valid && stage.texture_hashes_valid;
 		}
+		Common::PrepPhases::SubAdd(Common::PrepPhases::Sub::PlanTextures, textures_start);
 	};
 	plan_stage(vertex_program, vertex_data, plan.vertex);
 	if (pixel_program != nullptr) {
@@ -626,7 +629,9 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
 		PlanVertexRanges(prepared, plan.vertex_ranges);
 	}
 	if (BindingPartEnabled(parts, BindingPart::Pipeline)) {
+		const auto pipeline_start = Common::PrepPhases::SubStart();
 		PlanPipeline(context, registers, index_args, prepared, plan);
+		Common::PrepPhases::SubAdd(Common::PrepPhases::Sub::PlanPipeline, pipeline_start);
 	}
 	if (BindingPartEnabled(parts, BindingPart::HwCheck)) {
 		plan.hw_checks_quiet = hw_checks_quiet(registers.context, registers.user_config);

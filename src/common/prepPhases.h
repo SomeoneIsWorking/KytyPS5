@@ -16,8 +16,10 @@
 // preparation (DrawPrep::Engine::Workers::PrepareClaimed, on a DrawPrep worker or the command
 // processor stealing a slot) into consecutive phases, plus overlapping sub-buckets inside them
 // (the recorded guest reads, the SRT refresh and descriptor evaluation of the materialization).
-// One "PrepPhases 10s" console line per 10 s: us per slot for each phase and sub-bucket.
-// Timing is per thread (TSC), flushed into shared counters every 128 slots.
+// One "PrepPhases" console line per 10 s and group of draws: us per slot for each phase and
+// sub-bucket, and how many different textures and pixel stages a frame's draws have.
+// KYTY_DRAW_PREP_PHASES_FRAMES=<n>: a line after every n guest frames instead.
+// Timing is per thread (TSC), flushed into shared counters every 16 slots.
 namespace Common::PrepPhases {
 
 enum class Phase : uint8_t {
@@ -44,26 +46,38 @@ enum class Sub : uint8_t {
 	Buffers,    // MaterializeResources: V# evaluation (and fused specialization)
 	Images,     // MaterializeResources: T# evaluation, indirect images
 	Samplers,   // MaterializeResources: S# evaluation, the specialization
+	PlanTextures, // binding plan: sampler lookups, texture keys and memo hints
+	PlanPipeline, // binding plan: the pipeline lookup
+	PlanBuffers,  // the buffer of every range
 	Count
 };
+
+// The draws a slot belongs to, as its binding plan shows them.
+enum class Group : uint8_t { Other, Solid, Prepass, Shadows, Count };
 
 namespace Detail {
 [[nodiscard]] bool ReadEnabled();
 
-struct ThreadState {
-	bool     active = false;
-	uint64_t start  = 0;
-	uint64_t last   = 0;
-	uint64_t slots  = 0;
-	uint64_t total  = 0;
-	uint64_t reads  = 0;
-	uint64_t bytes  = 0;
+struct Sums {
+	uint64_t slots = 0;
+	uint64_t total = 0;
+	uint64_t reads = 0;
+	uint64_t bytes = 0;
 	uint64_t phase[static_cast<size_t>(Phase::Count)] {};
 	uint64_t sub[static_cast<size_t>(Sub::Count)] {};
 };
+struct ThreadState {
+	bool     active = false;
+	Group    group  = Group::Other; // of the open slot
+	uint64_t start  = 0;
+	uint64_t last   = 0;
+	uint64_t slots  = 0;
+	Sums     open; // the slot being timed
+	Sums     groups[static_cast<size_t>(Group::Count)] {};
+};
 inline thread_local ThreadState t_state;
 
-void Flush(ThreadState& state);
+void Close(ThreadState& state);
 } // namespace Detail
 
 [[nodiscard]] inline bool Enabled() {
@@ -86,6 +100,8 @@ inline void Begin() {
 	}
 	auto& s  = Detail::t_state;
 	s.active = true;
+	s.group  = Group::Other;
+	s.open   = {};
 	s.start  = Tsc();
 	s.last   = s.start;
 }
@@ -97,8 +113,18 @@ inline void Mark(Phase phase) {
 		return;
 	}
 	const auto now = Tsc();
-	s.phase[static_cast<size_t>(phase)] += now - s.last;
+	s.open.phase[static_cast<size_t>(phase)] += now - s.last;
 	s.last = now;
+}
+
+// Leaves out the time since the last mark: a diagnostic's own.
+inline void Skip() {
+	auto& s = Detail::t_state;
+	if (s.active) {
+		const auto now = Tsc();
+		s.start += now - s.last;
+		s.last = now;
+	}
 }
 
 // Ends the slot: the time since the last mark belongs to `phase`.
@@ -108,12 +134,17 @@ inline void End(Phase phase) {
 		return;
 	}
 	Mark(phase);
-	s.total += s.last - s.start;
-	s.active = false;
-	if ((++s.slots & 127u) == 0u) {
-		Detail::Flush(s);
-	}
+	s.open.total = s.last - s.start;
+	s.active     = false;
+	Detail::Close(s);
 }
+
+inline void SetGroup(Group group) {
+	Detail::t_state.group = group;
+}
+// What the slot's textures and whole pixel stage came to, as hashes. A frame's different ones
+// are counted.
+void NoteResults(Group group, uint64_t textures, uint64_t pixel_stage);
 
 // Overlapping sub-bucket timing: SubStart() is 0 outside a timed slot.
 [[nodiscard]] inline uint64_t SubStart() {
@@ -121,14 +152,14 @@ inline void End(Phase phase) {
 }
 inline void SubAdd(Sub sub, uint64_t start) {
 	if (start != 0) {
-		Detail::t_state.sub[static_cast<size_t>(sub)] += Tsc() - start;
+		Detail::t_state.open.sub[static_cast<size_t>(sub)] += Tsc() - start;
 	}
 }
 inline void NoteRead(uint64_t size) {
 	auto& s = Detail::t_state;
 	if (s.active) {
-		s.reads++;
-		s.bytes += size;
+		s.open.reads++;
+		s.open.bytes += size;
 	}
 }
 

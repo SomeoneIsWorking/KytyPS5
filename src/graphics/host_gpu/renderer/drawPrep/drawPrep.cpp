@@ -44,6 +44,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <xxhash.h>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -1086,8 +1087,54 @@ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context, bool re
 	                   slot.kind == DrawKind::Index ? &slot.index_args : nullptr, slot.prepared,
 	                   slot.plan);
 	if (resolve) {
+		const auto start = Common::PrepPhases::SubStart();
 		ResolveBuffers(context, slot.prepared, slot.plan);
+		Common::PrepPhases::SubAdd(Common::PrepPhases::Sub::PlanBuffers, start);
 	}
+}
+
+// KYTY_DRAW_PREP_PHASES: the group a planned draw counts for.
+Common::PrepPhases::Group PhaseGroup(const Engine::Slot& slot) {
+	using Common::PrepPhases::Group;
+	const auto& plan = slot.plan;
+	if (slot.kind == DrawKind::Dispatch || !plan.valid || plan.pipeline == nullptr ||
+	    !plan.targets.with_depth) {
+		return Group::Other;
+	}
+	constexpr uint32_t GBufferColors = 5;
+	if (plan.targets.color_count == GBufferColors) {
+		return Group::Solid;
+	}
+	if (plan.targets.color_count != 0) {
+		return Group::Other;
+	}
+	// The sun shadows' maps have no stencil part.
+	return vk::Format::eD32SfloatS8Uint == plan.targets.depth_format ? Group::Prepass : Group::Shadows;
+}
+
+// What the draw's pixel stage came to, for the count of different ones.
+void NotePhaseResults(const Engine::Slot& slot, Common::PrepPhases::Group group) {
+	if (group == Common::PrepPhases::Group::Other || !slot.prepared.pixel_active) {
+		return;
+	}
+	const auto& resources = slot.prepared.pixel_prep.resources;
+	const auto* program   = slot.prepared.pixel_info.stage.program;
+	auto        hash      = XXH3_64bits(&program, sizeof(program));
+	const auto  descriptors = [&](const auto& values) {
+		for (const auto& value: values) {
+			hash = XXH3_64bits_withSeed(value.dwords.data(), sizeof(value.dwords), hash);
+		}
+	};
+	descriptors(resources.images);
+	descriptors(resources.samplers);
+	const auto textures = hash;
+	descriptors(resources.buffers);
+	const auto words = [&](const auto& values) {
+		hash = XXH3_64bits_withSeed(values.data(), values.size() * sizeof(values[0]), hash);
+	};
+	words(resources.user_data);
+	words(resources.flattened_srt);
+	Common::PrepPhases::NoteResults(group, textures, hash);
 }
 
 // A slot's preparation: a draw's programs (Prepare) or a dispatch's (PrepareDispatch).
@@ -1211,6 +1258,13 @@ struct Engine::Workers {
 			NoteLeadPrepared(slot.plan, lead_start, slot.lead);
 		}
 		slot.worker_prepared = true;
+		const bool phases = Phases::Enabled();
+		const auto group  = phases ? PhaseGroup(slot) : Phases::Group::Other;
+		if (phases) [[unlikely]] {
+			Phases::SetGroup(group);
+			NotePhaseResults(slot, group); // the slot is the commit's after Complete
+			Phases::Skip();
+		}
 		window.Complete(seq);
 		Phases::End(Phases::Phase::Complete);
 	}
