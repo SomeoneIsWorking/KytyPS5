@@ -13,6 +13,7 @@
 #include "gpu_dcc_shaders/gpu_dcc_occlusion_batch_spv.h"
 #include "gpu_dcc_shaders/gpu_dcc_occlusion_spv.h"
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
+#include "graphics/guest_gpu/capture/drawLeaveOut.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
 #include "graphics/guest_gpu/command_processor/cpSequencer.h"
@@ -19210,6 +19211,31 @@ public:
                 depth_processed == depth_serial,
                 "the command processor's draws with depth differ from the serial draws");
         check_bindings("binding plans with depth", depth_bindings_before);
+        // KYTY_CP_REPLAY_LEAVE_OUT (capture/drawLeaveOut.h): these draws belong to the pass with
+        // one written color target and this depth size, and to no other.
+        {
+          CpCapture::DrawLeaveOut leave_out;
+          const auto drops = [&](const std::string &passes) {
+            const auto parsed = CpCapture::DrawLeaveOut::Parse(passes);
+            Require(name, "draws left out", parsed.has_value(), "did not read " + passes);
+            leave_out.Set(*parsed);
+            return leave_out.Drops(registers, false);
+          };
+          const auto size = "@" + std::to_string(extent) + "x" + std::to_string(extent);
+          const auto mask = registers.GetRenderTargetMask();
+          const bool with_color = drops("5@8x8,1" + size) && !drops("0" + size) &&
+                                  !drops("1@" + std::to_string(extent) + "x" +
+                                         std::to_string(extent + 1));
+          registers.SetRenderTargetMask(0);
+          const bool depth_only = drops("0" + size) && !drops("1" + size);
+          registers.SetRenderTargetMask(mask);
+          Require(name, "draws left out", with_color && depth_only,
+                  "a draw was left out of the wrong pass");
+          Require(name, "draws left out",
+                  !CpCapture::DrawLeaveOut::Parse("") && !CpCapture::DrawLeaveOut::Parse("1@8") &&
+                      !CpCapture::DrawLeaveOut::Parse("1@8x8x"),
+                  "text that names no pass was read as one");
+        }
         // CpLead (drawPrep/drawLead.h): the two draws without a color target, parsed by the
         // sequencer and prepared by a worker, once their pipelines exist.
         if (DrawPrep::LeadEnabled() && DrawPrep::BindingParts() != 0 &&

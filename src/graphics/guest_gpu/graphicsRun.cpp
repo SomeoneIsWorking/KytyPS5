@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/capture/cpCapture.h"
+#include "graphics/guest_gpu/capture/drawLeaveOut.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/assert.h"
@@ -2615,6 +2616,9 @@ static void AttachDrawRegisters(Op& op, Args args, DrawPrep::Engine* engine,
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	if (CpCapture::g_draw_leave_out.Drops(m_ctx, m_front_mode != FrontMode::Prefetch)) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawIndexOp op;
 	op.index_addr                 = reinterpret_cast<uint64_t>(args.index_addr);
 	op.index_count                = args.index_count;
@@ -2969,6 +2973,9 @@ static CpSeq::DrawIndexOp CpuIndirectIndexDraw(uint64_t index_addr, uint32_t ind
 void CommandProcessor::DrawIndirect(uint32_t data_offset,
                                     [[maybe_unused]] IndirectDrawRegisters registers,
                                     uint32_t draw_initiator, bool indexed) {
+	if (CpCapture::g_draw_leave_out.Drops(m_ctx, m_front_mode != FrontMode::Prefetch)) [[unlikely]] {
+		return;
+	}
 	// KYTY_DRAW_PREP_INDIRECT (drawPrep.h): the draw's programs are prepared in a window slot.
 	auto*      engine  = m_draw_prep.get();
 	const bool prepare = m_front_mode == FrontMode::Thread && engine != nullptr &&

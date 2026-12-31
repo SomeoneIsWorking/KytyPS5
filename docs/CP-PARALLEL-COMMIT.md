@@ -116,6 +116,11 @@ second thread could commit of it. Reads only; the time it takes on the resolver 
   at the end of their preparation. `checked_age_ms` is the mean time between the two; a change outside it is not seen.
 - `saved_ms`: the pass's commits moved to a thread that starts each draw once it is prepared, less the wait for the last of them at the
   pass's first draw. `saved_plain_ms` moves only draws without a texture.
+- A capture's replay shows the cost and the eligible draws only. Its feed hands a submission over late and writes the guest's memory with it, so
+  the times, the changes and `saved_ms` need the live game.
+
+`KYTY_CP_REPLAY_LEAVE_OUT=<colours>@<width>x<height>,...` makes a replay drop the indexed draws of whole passes at the parser
+(`capture/drawLeaveOut.h`): the most those passes can cost the resolver. A pass is named by its written colour targets and its depth size.
 
 The game's `DrawPrep 10s` console line ends with the heads the CP prepared itself, the heads it
 waited for (all, and deep: more than two slots in the window) with its spin on them, and the cold

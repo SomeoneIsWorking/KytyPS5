@@ -1,6 +1,7 @@
 #include "hybrid/kytyGpuCpReplay.h"
 
 #include "graphics/guest_gpu/capture/cpReplay.h"
+#include "graphics/guest_gpu/capture/drawLeaveOut.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/vramStats.h"
 #include "graphics/presentation/window.h"
@@ -97,6 +98,20 @@ std::function<void(uint32_t)> FrameMarks(std::function<void(uint32_t)> next) {
 	};
 }
 
+// KYTY_CP_REPLAY_LEAVE_OUT=<colours>@<width>x<height>,...: the passes whose indexed draws are left
+// out (drawLeaveOut.h). False for text that is no such list.
+bool LeaveOutDraws() {
+	const auto* value = std::getenv("KYTY_CP_REPLAY_LEAVE_OUT");
+	if (value == nullptr) {
+		return true;
+	}
+	const auto passes = Libs::Graphics::CpCapture::DrawLeaveOut::Parse(value);
+	if (passes) {
+		Libs::Graphics::CpCapture::g_draw_leave_out.Set(*passes);
+	}
+	return passes.has_value();
+}
+
 } // namespace
 
 extern "C" int KytyGpuCpReplay(const char* capture, const char* feed, const char* output,
@@ -106,6 +121,11 @@ extern "C" int KytyGpuCpReplay(const char* capture, const char* feed, const char
 		return -1;
 	}
 	*result = {};
+	if (!LeaveOutDraws()) {
+		std::snprintf(result->error, sizeof(result->error),
+		              "KYTY_CP_REPLAY_LEAVE_OUT is no <colours>@<width>x<height>,...");
+		return 1;
+	}
 	Capture::ReplayOptions options;
 	options.directory = capture;
 	options.output    = output;
@@ -113,6 +133,7 @@ extern "C" int KytyGpuCpReplay(const char* capture, const char* feed, const char
 	options.on_frame  = FrameMarks(OptionChanges());
 	Libs::Graphics::CommandProcessor::EnableOpDigest();
 	const auto replay      = Capture::Replay(options);
+	Capture::g_draw_leave_out.Print();
 	result->ok             = replay.ok ? 1 : 0;
 	result->frames         = replay.frames;
 	result->submissions    = replay.submissions;
